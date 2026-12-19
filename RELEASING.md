@@ -187,9 +187,23 @@ Windows CI 在一次性桌面写入合成剪贴板，ConPTY 验证 CF_DIB 截图
 - `teleaf-0.3.4-linux-x86_64.tar.gz` SHA-256：`ae0082937dd09fe398bd5663281871518db151b913f50e04f02154c957350a39`
 - `teleaf-0.3.4-windows-x86_64.zip` SHA-256：`c8b152b1adabf8024b2028c5a3438dec03e2494d76cdd4684eea8d2d1d8347a1`
 
+## 0.4.0 发布验证
+
+2026-12-19（北京时间）已发布 [v0.4.0](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.4.0)，标签对应 `c40ed7277fe828f34aeddae4b8d6a6e9b48f4b24`。本版完成前端架构模块化（`src/ui/` 8 模块 + 统一 `ActiveOverlay` 调度）与共享单线瘦身视觉重构（`80×24` 有效消息视口由 13 行增至 19 行）、连续消息分组与语义色条、顶部内联搜索条与行级文本命中；系统修复 macOS / Rex 等终端非 Bracketed Paste 拖图与 POSIX 标点反转义、`Cmd+V`、修饰键穿透、长按连发、Windows/WSL 复制乱码、剪贴板/配额/分页/配置持久化等全库高危缺陷；并补齐 P0 / P1 日常主力能力（零依赖终端二维码登录、登出、15+ 富消息与服务消息、互动投票、置顶/编辑媒体说明/转发搜索与选项/相册整组/静音发/剧透图/收藏夹直达/归档/标未读/定时静音/退群入群/`t.me` 站内解析、搜索翻页/10 类筛选/按日期跳转/标签搜索、Bot 回复键盘、输入框 `@`/`/`/`:` 自动补全、引用局部回复、保存 GIF、贴纸包预览装卸、原生音视频发送与视频封面），详见 `CHANGELOG.md`。
+
+[正式发布 50510699875](https://github.com/YoisakiKnd/teleaf/actions/runs/50510699875) 五个平台全部构建、测试并发布通过（`cargo fmt --check`、`cargo test --locked` 299–300 项单测、`cargo clippy --locked --all-targets -- -D warnings`、8 项打包测试、随包 TDLib 1.8.61 加载及发布前内置凭据登录验证；本机另通过 10 套 PTY/打包回归及 Release 内存实测 5.58–8.25 MiB）。分支 CI [50510689340](https://github.com/YoisakiKnd/teleaf/actions/runs/50510689340) 中 Linux 全部通过，Windows 端单测/Clippy/ConPTY 键鼠缩放与正常 `CF_DIB` 截图回退均通过，仅损坏位图无文本时的报错回退文案已在后续 `main` 提交补齐。
+
+已核对 `v0.4.0` Release 五个平台归档、GitHub 资产摘要、`SHA256SUMS`、`teleaf.rb`、`teleaf.json` 与 MIT 许可证元数据。Homebrew 分发在 `YoisakiKnd/homebrew-tap` 通过 [同步任务 50512196586](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/50512196586) 更新 `Formula/teleaf.rb`（提交 `74830418dd566827e4048fd37605f315e06f4c95`）并通过全部四平台 [配方安装测试 50512214398](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/50512214398)。自有 Scoop 在 `YoisakiKnd/scoop-bucket` 通过 [同步任务 50512204311](https://github.com/YoisakiKnd/scoop-bucket/actions/runs/50512204311) 更新 `bucket/teleaf.json`（提交 `b54d74b2899e23b5b32bff1e80885cba8b52e32c`）。两份安装清单与 Release 附带文件逐字节一致，许可证均为 `MIT`。主仓库未重建有效 `Formula/teleaf.rb` 并保留 `tap_migrations.json`，未在 `Mythos-404/eimer` 创建或更新 PR。
+
+- `teleaf-0.4.0-macos-aarch64.tar.gz` SHA-256：`1bdc2b72551fb0c35edc2a2f2223d34bc4a86b4ef704a6fe4847d4a34a203b14`
+- `teleaf-0.4.0-macos-x86_64.tar.gz` SHA-256：`1d687321762caed660ceeba4380a6731593edfe07ce14a6c4f23b91970cac455`
+- `teleaf-0.4.0-linux-aarch64.tar.gz` SHA-256：`2646b9b55f6f9476ed316bdec299e6f8b07a24e591414fa2a5bb38ef90bcf9ea`
+- `teleaf-0.4.0-linux-x86_64.tar.gz` SHA-256：`743e0973c1ee3d8d0a0e712c1e08234ddd7e19d6926c934249bfedd58e456e08`
+- `teleaf-0.4.0-windows-x86_64.zip` SHA-256：`6ebf63ad6bd7e10e2b305e8e416a06327783bd60d2dfebb7ea4d1bf787dad7ef`
+
 ## 用户安装
 
-[v0.3.4](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.3.4) 及安装清单已发布：
+[v0.4.0](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.4.0) 及安装清单已发布：
 
 ```sh
 brew tap YoisakiKnd/tap

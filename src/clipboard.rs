@@ -256,18 +256,26 @@ fn read_local(_: &AtomicBool) -> Result<Content, String> {
     // arboard reads PNG / CF_DIBV5 on Windows. Some screenshot tools only
     // provide CF_DIB, or an invalid PNG alongside a valid bitmap.
     #[cfg(windows)]
-    if let Ok(Some(image)) = windows::read_dib() {
-        return stage_pixels(
-            image.width() as usize,
-            image.height() as usize,
-            image.as_bytes(),
-            image.color(),
-        )
-        .map(Content::Image);
-    }
-    let text = clipboard
-        .get_text()
-        .map_err(|_| "剪贴板没有可用图片、文件或文字；可拖入文件路径".to_owned())?;
+    let dib_error = match windows::read_dib() {
+        Ok(Some(image)) => {
+            return stage_pixels(
+                image.width() as usize,
+                image.height() as usize,
+                image.as_bytes(),
+                image.color(),
+            )
+            .map(Content::Image);
+        }
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    let text = clipboard.get_text().map_err(|_| {
+        #[cfg(windows)]
+        if let Some(error) = dib_error {
+            return error;
+        }
+        "剪贴板没有可用图片、文件或文字；可拖入文件路径".to_owned()
+    })?;
     if text.len() > 262144 {
         return Err("剪贴板文字过长，请减少到 256 KiB 以内".into());
     }
