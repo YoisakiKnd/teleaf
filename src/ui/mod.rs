@@ -1488,7 +1488,7 @@ pub(crate) mod tests {
                 prefix.modifier.contains(Modifier::REVERSED),
                 body.modifier.contains(Modifier::REVERSED)
             );
-            let badge = &buffer[(rect.right() - 2, rect.y)];
+            let badge = &buffer[(rect.right() - 2, rect.y + 1)];
             assert_eq!(badge.bg, palette().primary().bg.unwrap());
             assert_eq!(badge.fg, palette().primary().fg.unwrap());
         }
