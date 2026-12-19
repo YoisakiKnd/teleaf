@@ -21,9 +21,16 @@ pub enum Focus {
 #[derive(Clone)]
 pub struct Entry {
     pub path: PathBuf,
+    pub identity: PathBuf,
     pub directory: bool,
     pub bytes: Option<u64>,
 }
+#[derive(Clone)]
+pub struct SelectedFile {
+    pub file_size: u64,
+    pub photo_summary: Option<String>,
+}
+
 pub struct Picker {
     pub directory: PathBuf,
     pub entries: Vec<Entry>,
@@ -34,15 +41,17 @@ pub struct Picker {
     pub clipboard_images: Vec<Arc<crate::clipboard::TemporaryImage>>,
     pub quick_confirm: bool,
     pub preparing: Option<Preparation>,
-    pub photo_summary: Option<(PathBuf, String)>,
+    pub file_info: std::collections::HashMap<PathBuf, SelectedFile>,
     pub queue_offset: usize,
     pub queue_visible: usize,
     pub consume_path_draft: bool,
     pub photos: bool,
+    pub spoiler: bool,
     pub path: String,
     pub path_cursor: usize,
     pub caption: String,
     pub caption_cursor: usize,
+    pub caption_width: usize,
     pub focus: Focus,
     pub error: Option<String>,
     pub reply_to: Option<i64>,
@@ -70,15 +79,17 @@ impl Picker {
             clipboard_images: vec![],
             quick_confirm: false,
             preparing: None,
-            photo_summary: None,
+            file_info: Default::default(),
             queue_offset: 0,
             queue_visible: 1,
             consume_path_draft: false,
             photos,
+            spoiler: false,
             path: String::new(),
             path_cursor: usize::MAX,
             caption: String::new(),
             caption_cursor: usize::MAX,
+            caption_width: 80,
             focus: Focus::Browser,
             error: None,
             reply_to,
@@ -96,14 +107,21 @@ impl Picker {
                 .filter_map(Result::ok)
                 .take(2000)
                 .filter_map(|entry| {
-                    let kind = entry.file_type().ok()?;
-                    let directory = kind.is_dir() || (kind.is_symlink() && entry.path().is_dir());
-                    (directory || kind.is_file() || kind.is_symlink()).then(|| Entry {
-                        path: entry.path(),
+                    let path = entry.path();
+                    let metadata = fs::metadata(&path).ok()?;
+                    let directory = metadata.is_dir();
+                    if !directory && !metadata.is_file() {
+                        return None;
+                    }
+                    Some(Entry {
+                        identity: if directory {
+                            path.clone()
+                        } else {
+                            fs::canonicalize(&path).ok()?
+                        },
+                        path,
                         directory,
-                        bytes: (!directory)
-                            .then(|| entry.metadata().ok().map(|m| m.len()))
-                            .flatten(),
+                        bytes: (!directory).then_some(metadata.len()),
                     })
                 })
                 .collect();
@@ -117,6 +135,7 @@ impl Picker {
                     0,
                     Entry {
                         path: parent.to_path_buf(),
+                        identity: parent.to_path_buf(),
                         directory: true,
                         bytes: None,
                     },
@@ -145,7 +164,7 @@ impl Picker {
             self.focus = Focus::Browser;
             if entry.directory {
                 self.navigate(entry.path);
-            } else if let Some(index) = self.selected.iter().position(|p| *p == entry.path) {
+            } else if let Some(index) = self.selected.iter().position(|p| *p == entry.identity) {
                 self.remove(index);
             } else if let Err(error) = self.add(vec![entry.path]) {
                 self.error = Some(error);
@@ -154,9 +173,11 @@ impl Picker {
     }
     pub fn add(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
         let mut selected = self.selected.clone();
+        let mut info = self.file_info.clone();
         for path in paths {
             let path = fs::canonicalize(path).map_err(|e| format!("无法读取文件：{e}"))?;
-            if !path.is_file() {
+            let metadata = fs::metadata(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+            if !metadata.is_file() {
                 return Err("请选择文件，目录不能直接发送".into());
             }
             if path.to_str().is_none() {
@@ -164,12 +185,25 @@ impl Picker {
             }
             fs::File::open(&path).map_err(|e| format!("文件无法读取：{e}"))?;
             if !selected.contains(&path) {
+                if selected.len() >= MAX_FILES {
+                    return Err(format!("一次最多选择 {MAX_FILES} 个文件"));
+                }
+                let photo_summary = if photo_paths(std::slice::from_ref(&path)) {
+                    photo_description(&path)
+                } else {
+                    None
+                };
+                info.insert(
+                    path.clone(),
+                    SelectedFile {
+                        file_size: metadata.len(),
+                        photo_summary,
+                    },
+                );
                 selected.push(path);
             }
         }
-        if selected.len() > MAX_FILES {
-            return Err(format!("一次最多选择 {MAX_FILES} 个文件"));
-        }
+        self.file_info = info;
         self.selected = selected;
         self.error = None;
         Ok(())
@@ -181,6 +215,7 @@ impl Picker {
         self.quick_confirm = false;
         if index < self.selected.len() {
             let removed = self.selected.remove(index);
+            self.file_info.remove(&removed);
             self.clipboard_images
                 .retain(|image| fs::canonicalize(&image.path).is_ok_and(|path| path != removed));
         }
@@ -246,7 +281,14 @@ impl Picker {
                 }
             }
             _ if self.focus == Focus::Caption => {
-                if self.caption.len() < 4096 || !matches!(key, KeyCode::Char(_)) {
+                if matches!(key, KeyCode::Up | KeyCode::Down) {
+                    self.caption_cursor = text::move_vertical(
+                        &self.caption,
+                        self.caption_cursor,
+                        self.caption_width,
+                        if key == KeyCode::Up { -1 } else { 1 },
+                    );
+                } else if self.caption.len() < 4096 || !matches!(key, KeyCode::Char(_)) {
                     text::edit(&mut self.caption, &mut self.caption_cursor, key);
                 }
             }
@@ -283,6 +325,14 @@ impl Picker {
     fn validate(&self) -> Result<(), String> {
         if self.selected.is_empty() {
             return Err("先选择文件，再点击发送或按 F8".into());
+        }
+        if self.photos && self.selected.len() > 1 {
+            let audio = native_kind(&self.selected[0]) == Some("audio");
+            if self.selected.iter().any(|p| {
+                native_kind(p) == Some("animation") || (native_kind(p) == Some("audio")) != audio
+            }) {
+                return Err("GIF 请单独发送，音频请单独成组，或按 F5 使用原文件模式".into());
+            }
         }
         if self.caption.chars().count() > 1024 {
             return Err("说明文字最多 1024 个字符".into());
@@ -326,8 +376,8 @@ impl Picker {
         Ok(std::thread::spawn(move || {
             let result = prepare_photos(&paths, budget, &cancelled);
             drop(sources);
-            let _ = sender.send(result);
             busy.store(false, Ordering::Release);
+            let _ = sender.send(result);
         }))
     }
 
@@ -335,7 +385,8 @@ impl Picker {
         self.validate()?;
         let mut contents = vec![];
         for (index, path) in self.selected.iter().enumerate() {
-            let request = if self.photos {
+            let native = native_kind(path).filter(|_| self.photos);
+            let request = if self.photos && native.is_none() {
                 let image = photos.get(index).ok_or("图片尚未准备好")?;
                 let path = image
                     .staged
@@ -354,6 +405,25 @@ impl Picker {
                 actions::send_file(chat_id, path.to_str().ok_or("文件名不是有效的 UTF-8")?)
             };
             let mut content = request["input_message_content"].clone();
+            if let Some(key) = native {
+                let file = content["document"].take();
+                let ty = match key {
+                    "video" => "inputMessageVideo",
+                    "audio" => "inputMessageAudio",
+                    _ => "inputMessageAnimation",
+                };
+                content = json!({"@type":ty,"duration":0,"caption":null});
+                content[key] = file;
+                if key == "video" {
+                    content["supports_streaming"] = json!(
+                        path.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+                    );
+                }
+            }
+            if self.photos && native != Some("audio") {
+                content["has_spoiler"] = json!(self.spoiler);
+            }
             if index == 0 && !self.caption.is_empty() {
                 content["caption"] = crate::markdown::formatted_text(&self.caption);
             }
@@ -398,8 +468,14 @@ fn photo_reader<R: BufRead + Seek>(source: R) -> Result<image::ImageReader<R>, S
     Ok(reader)
 }
 
-fn direct_jpeg(format: Option<image::ImageFormat>, size: (u32, u32), bytes: u64) -> bool {
-    format == Some(image::ImageFormat::Jpeg)
+fn direct_jpeg(
+    orientation: image::metadata::Orientation,
+    format: Option<image::ImageFormat>,
+    size: (u32, u32),
+    bytes: u64,
+) -> bool {
+    orientation == image::metadata::Orientation::NoTransforms
+        && format == Some(image::ImageFormat::Jpeg)
         && size.0.max(size.1) <= PHOTO_EDGE
         && bytes <= DIRECT_JPEG_BYTES
 }
@@ -413,8 +489,16 @@ pub fn photo_description(path: &Path) -> Option<String> {
         .ok()?;
     let reader = photo_reader(Cursor::new(header)).ok()?;
     let format = reader.format();
-    let (w, h) = reader.into_dimensions().ok()?;
-    let mode = if direct_jpeg(format, (w, h), bytes) {
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let orientation = decoder.orientation().ok()?;
+    let (w, h) = if orientation.to_exif() >= 5 {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mode = if direct_jpeg(orientation, format, (w, h), bytes) {
         "直接发送"
     } else {
         "压缩 JPEG"
@@ -453,6 +537,14 @@ impl Write for StagingWriter {
     }
 }
 
+fn native_kind(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" | "mov" | "mkv" | "webm" => Some("video"),
+        "mp3" | "flac" | "m4a" | "ogg" | "wav" => Some("audio"),
+        "gif" => Some("animation"),
+        _ => None,
+    }
+}
 fn prepare_photos(
     paths: &[PathBuf],
     (mut bytes, mut slots): (u64, usize),
@@ -465,6 +557,14 @@ fn prepare_photos(
         if cancelled.load(Ordering::Relaxed) {
             return Err("图片压缩已取消".into());
         }
+        if native_kind(path).is_some() {
+            photos.push(PreparedPhoto {
+                staged: None,
+                width: 0,
+                height: 0,
+            });
+            continue;
+        }
         let file = fs::File::open(path).map_err(|e| format!("无法读取图片：{e}"))?;
         let metadata = file.metadata().map_err(|e| format!("无法读取图片：{e}"))?;
         if !metadata.is_file() || metadata.len() > PHOTO_SOURCE_BYTES {
@@ -476,7 +576,10 @@ fn prepare_photos(
             .into_decoder()
             .map_err(|e| format!("无法读取图片：{e}"))?;
         let (mut width, mut height) = decoder.dimensions();
-        if direct_jpeg(format, (width, height), metadata.len()) {
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        if direct_jpeg(orientation, format, (width, height), metadata.len()) {
             photos.push(PreparedPhoto {
                 staged: None,
                 width,
@@ -492,9 +595,6 @@ fn prepare_photos(
         if slots == 0 || bytes == 0 {
             return Err("图片暂存已满，请等待上传完成".into());
         }
-        let orientation = decoder
-            .orientation()
-            .unwrap_or(image::metadata::Orientation::NoTransforms);
         let source =
             image::DynamicImage::from_decoder(decoder).map_err(|e| format!("无法解码图片：{e}"))?;
         let (target_w, target_h) = if width.max(height) > PHOTO_EDGE {
@@ -569,7 +669,7 @@ fn local_path(value: &str, base: &Path) -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .ok_or("无法获取主目录")?;
-        PathBuf::from(home).join(value.get(2..).unwrap_or(""))
+        PathBuf::from(home).join(value[1..].trim_start_matches(['/', '\\']))
     } else if cfg!(unix)
         && std::env::var_os("WSL_DISTRO_NAME").is_some()
         && value.as_bytes().get(1) == Some(&b':')
@@ -637,9 +737,13 @@ pub fn parse_paths(value: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
             c if quote == Some(c) => quote = None,
             '\'' | '"' if quote.is_none() => quote = Some(c),
             '\\' if quote != Some('\'')
-                && chars
-                    .peek()
-                    .is_some_and(|c| c.is_whitespace() || *c == '\'' || *c == '"') =>
+                && chars.peek().is_some_and(|&c| {
+                    if cfg!(unix) {
+                        c.is_whitespace() || "'\"\\()[]{}&;$#!?*~@+=,<>|\x60".contains(c)
+                    } else {
+                        quote.is_none() && c.is_whitespace()
+                    }
+                }) =>
             {
                 token.push(chars.next().unwrap())
             }
@@ -674,14 +778,90 @@ pub fn pasted_files(value: &str) -> Option<Vec<PathBuf>> {
     let paths = parse_paths(value, &base).ok()?;
     paths.iter().all(|p| p.is_file()).then_some(paths)
 }
-pub fn photo_paths(paths: &[PathBuf]) -> bool {
-    paths.iter().all(|p| {
-        p.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+fn path_prefix(value: &str) -> bool {
+    let value = value.trim_start_matches(['\'', '"']);
+    value.starts_with(['/', '~'])
+        || value.starts_with("file://")
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.as_bytes().get(1) == Some(&b':')
+}
+
+pub fn split_files(value: &str) -> Option<(&str, Vec<PathBuf>)> {
+    if let Some(files) = pasted_files(value) {
+        return Some(("", files));
+    }
+    // A failed multi-file drop must never leave earlier filenames in the caption.
+    let start = value
+        .match_indices(char::is_whitespace)
+        .map(|(i, ws)| i + ws.len())
+        .find(|&i| path_prefix(&value[i..]))?;
+    if path_prefix(value.trim_start()) {
+        return None;
+    }
+    pasted_files(&value[start..]).map(|paths| (value[..start].trim_end(), paths))
+}
+
+pub fn broken_drop(value: &str) -> bool {
+    let value = value.trim();
+    let start = if path_prefix(value) {
+        0
+    } else {
+        value
+            .match_indices(char::is_whitespace)
+            .map(|(i, ws)| i + ws.len())
+            .find(|&i| path_prefix(&value[i..]))
+            .unwrap_or(0)
+    };
+    let value = value[start..].trim_matches(['\'', '"']);
+    ["/Users/", "/home/", "/tmp/", "/var/", "~/", "file://"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+        && value.rsplit_once('.').is_some_and(|(_, ext)| {
             matches!(
-                s.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "webp"
+                ext.to_ascii_lowercase().as_str(),
+                "jpg"
+                    | "jpeg"
+                    | "jfif"
+                    | "png"
+                    | "webp"
+                    | "gif"
+                    | "heic"
+                    | "tiff"
+                    | "bmp"
+                    | "pdf"
+                    | "zip"
+                    | "tar"
+                    | "gz"
+                    | "mp4"
+                    | "mov"
+                    | "mkv"
+                    | "webm"
+                    | "flac"
+                    | "m4a"
+                    | "ogg"
+                    | "mp3"
+                    | "wav"
+                    | "txt"
+                    | "doc"
+                    | "docx"
+                    | "xlsx"
+                    | "pptx"
+                    | "csv"
+                    | "md"
             )
         })
+}
+
+pub fn photo_paths(paths: &[PathBuf]) -> bool {
+    paths.iter().all(|p| {
+        native_kind(p).is_some()
+            || p.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "jpg" | "jfif" | "jpeg" | "png" | "webp"
+                )
+            })
     })
 }
 
@@ -694,7 +874,35 @@ pub fn preview_id(path: &Path) -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) fn rotated_fixture() -> crate::clipboard::TemporaryImage {
+    use image::ImageEncoder;
+    let (input, file) = crate::clipboard::temporary_file("jpg").unwrap();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(file);
+    // Little-endian TIFF with a single orientation tag (6, rotate 90 degrees).
+    encoder
+        .set_exif_metadata(vec![
+            73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .unwrap();
+    encoder
+        .encode(&[90; 8 * 4 * 3], 8, 4, image::ColorType::Rgb8.into())
+        .unwrap();
+    input
+}
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn small_portrait_jpeg_is_baked_before_upload() {
+        let source = rotated_fixture();
+        let photos = prepare_photos(
+            std::slice::from_ref(&source.path),
+            (1_000_000, 1),
+            &AtomicBool::default(),
+        )
+        .unwrap();
+        assert_eq!((photos[0].width, photos[0].height), (4, 8));
+        assert!(photos[0].staged.is_some());
+    }
     use super::*;
     #[test]
     fn keyboard_mode_toggle_works_in_every_attachment_field() {
@@ -781,6 +989,61 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
     #[test]
+    #[cfg(unix)]
+    fn finder_escapes_and_alias_selection() {
+        let dir = fixture("drop");
+        let file = dir.join("图 (1)[a]&#!.jfif");
+        fs::write(&file, b"123").unwrap();
+        let drop = format!(r"{}/图\ \(1\)\[a\]\&\#\!.jfif", dir.display());
+        let text = format!("看看这张图 {drop}");
+        let (caption, files) = split_files(&text).unwrap();
+        let partial = format!("看看 /tmp/teleaf-no-file.jpg {drop}");
+        assert!(split_files(&partial).is_none());
+        assert!(broken_drop(&partial));
+        assert_eq!(caption, "看看这张图");
+        assert!(photo_paths(&files));
+        let alias = dir.join("link");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let mut picker = Picker::new(true, None);
+        picker.navigate(dir.clone());
+        picker.add(files).unwrap();
+        let index = picker.entries.iter().position(|e| e.path == alias).unwrap();
+        assert_eq!(picker.entries[index].bytes, Some(3));
+        picker.activate(index);
+        assert!(picker.selected.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn native_media_bypasses_photo_compression_and_f5_preserves_documents() {
+        let folder = fixture("native");
+        for (exts, ty, key) in [
+            ("MP4 mov mkv webm", "inputMessageVideo", "video"),
+            ("mp3 flac m4a ogg wav", "inputMessageAudio", "audio"),
+            ("gif", "inputMessageAnimation", "animation"),
+        ] {
+            for ext in exts.split_whitespace() {
+                let path = folder.join(format!("media.{ext}"));
+                fs::write(&path, b"test").unwrap();
+                let mut p = Picker::new(true, None);
+                p.add(vec![path.clone()]).unwrap();
+                assert!(photo_paths(&p.selected));
+                let req = p.request(1).unwrap();
+                let c = &req["input_message_content"];
+                assert_eq!(c["@type"], ty);
+                assert_eq!(
+                    c[key]["path"],
+                    path.canonicalize().unwrap().to_str().unwrap()
+                );
+                p.set_photos(false);
+                assert_eq!(
+                    p.request(1).unwrap()["input_message_content"]["@type"],
+                    "inputMessageDocument"
+                );
+            }
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
     fn grouped_photos_keep_order_caption_reply_and_validate_before_upload() {
         let folder = fixture("album");
         let a = folder.join("a.png");
@@ -793,9 +1056,11 @@ mod tests {
         picker.add(vec![a.clone(), b.clone(), a.clone()]).unwrap();
         assert_eq!(picker.selected.len(), 2);
         picker.caption = "中😀 **说明**".into();
+        picker.spoiler = true;
         let request = picker.request(17).unwrap();
         assert_eq!(request["@type"], "sendMessageAlbum");
         assert_eq!(request["reply_to"]["message_id"], 91);
+        assert_eq!(request["input_message_contents"][1]["has_spoiler"], true);
         let caption = &request["input_message_contents"][0]["caption"];
         assert_eq!(caption["text"], "中😀 说明");
         assert_eq!(caption["entities"][0]["offset"], 4);

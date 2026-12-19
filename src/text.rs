@@ -5,6 +5,9 @@ use unicode_segmentation::UnicodeSegmentation;
 pub fn grapheme_width(grapheme: &str) -> usize {
     use ratatui::buffer::CellWidth;
 
+    if grapheme == "\t" {
+        return 4;
+    }
     if grapheme.chars().any(char::is_control) {
         return 0;
     }
@@ -118,7 +121,7 @@ pub fn edit(text: &mut String, position: &mut usize, key: KeyCode) -> bool {
         KeyCode::End => {
             *position = text[*position..]
                 .find('\n')
-                .map(|i| *position + i)
+                .map(|i| cursor(text, *position + i))
                 .unwrap_or(text.len())
         }
         KeyCode::Backspace if prev < *position => {
@@ -156,10 +159,7 @@ pub fn prev_word(text: &str, position: usize) -> usize {
     let Some(&(_, last)) = graphemes.last() else {
         return 0;
     };
-    let is_word = |g: &str| {
-        g.chars()
-            .any(|c| c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()))
-    };
+    let is_word = |g: &str| g.chars().any(|c| c.is_alphanumeric() || c == '_');
     let target_word = is_word(last);
     let mut start = graphemes.last().unwrap().0;
     while let Some(&(i, g)) = graphemes.last() {
@@ -189,10 +189,7 @@ pub fn next_word(text: &str, position: usize) -> usize {
     let Some(&(_, first)) = iter.peek() else {
         return text.len();
     };
-    let is_word = |g: &str| {
-        g.chars()
-            .any(|c| c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace()))
-    };
+    let is_word = |g: &str| g.chars().any(|c| c.is_alphanumeric() || c == '_');
     let target_word = is_word(first);
     let mut end = pos;
     for (i, g) in iter {
@@ -237,6 +234,20 @@ pub fn move_vertical(text: &str, position: usize, width: usize, delta: isize) ->
             return row.start + i;
         }
         used += size;
+    }
+    row_cursor_end(text, &list, target)
+}
+
+pub fn row_cursor_end(text: &str, rows: &[Row], index: usize) -> usize {
+    let row = rows[index];
+    if rows
+        .get(index + 1)
+        .is_some_and(|next| next.start == row.end)
+    {
+        return text[row.start..row.end]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(row.start, |(i, _)| row.start + i);
     }
     row.end
 }
@@ -321,6 +332,20 @@ pub fn hit(text: &str, row: Row, column: usize, masked: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wraps_tabs_words_and_crlf_keep_cursor_boundaries() {
+        assert_eq!(move_vertical("abcd", 4, 2, -1), 1);
+        assert_eq!(width("\t中"), 6);
+        let mut value = "看，中文😀".to_string();
+        let mut pos = value.len();
+        delete_prev_word(&mut value, &mut pos);
+        delete_prev_word(&mut value, &mut pos);
+        assert_eq!(value, "看，");
+        assert_eq!(next_word(&value, 0), 3);
+        pos = 0;
+        edit(&mut "a\r\nb".into(), &mut pos, KeyCode::End);
+        assert_eq!(pos, 1);
+    }
     #[test]
     fn emoji_presentation_uses_the_same_columns_in_wrap_hit_and_ellipsis() {
         let pencil = "✏️";

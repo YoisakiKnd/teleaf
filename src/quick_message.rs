@@ -70,6 +70,15 @@ fn submission(pending: Pending, target: i64) -> Value {
 }
 
 pub fn start(app: &mut App, worker: &TdWorker, action: Action) {
+    if action == Action::Repeat
+        && app
+            .active_thread
+            .as_ref()
+            .is_some_and(|t| t.discussion_chat.is_none() || t.thread_id <= 0)
+    {
+        app.notice = Some("讨论串仍在加载，请稍后重试".into());
+        return;
+    }
     if app.quick_message.pending.is_some() {
         app.notice = Some("上一条快捷操作正在处理，请稍候".into());
         return;
@@ -97,7 +106,15 @@ pub fn start(app: &mut App, worker: &TdWorker, action: Action) {
     };
     let request = target.map_or_else(
         || json!({"@type":"getMe", "@extra":extra(pending)}),
-        |target| submission(pending, target),
+        |target| {
+            let mut request = submission(pending, target);
+            if action == Action::Repeat
+                && let Some(scope) = app.store.message_scope
+            {
+                request["topic_id"] = scope.json();
+            }
+            request
+        },
     );
     app.quick_message.pending = Some(pending);
     if send_request(app, worker, request) {
@@ -260,6 +277,15 @@ pub fn observe(app: &mut App, value: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeat_routes_to_the_selected_topic() {
+        let mut app = crate::ui::tests::fixture();
+        let (worker, requests) = TdWorker::test_pair();
+        let scope = crate::store::MessageScope::Forum(17);
+        app.store.message_scope = Some(scope);
+        start(&mut app, &worker, Action::Repeat);
+        assert_eq!(request(&requests)["topic_id"], scope.json());
+    }
     use super::*;
     use crate::{
         InputMode, interaction,

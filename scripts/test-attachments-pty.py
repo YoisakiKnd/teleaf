@@ -27,15 +27,11 @@ with tempfile.TemporaryDirectory(prefix='tg-attachments-smoke-') as folder:
     )
     terminal = Terminal(folder, args=('--demo',), width=110, height=40)
     try:
-        terminal.wait('离线演示')
-        for _ in range(40):
-            terminal.read(.1)
-            if '点击打开离线演示会话'.encode() in plain(terminal.output): break
-        else: raise AssertionError('Demo chat list was not ready')
+        terminal.wait_demo_ready()
         terminal.click(10,3)
         terminal.wait('图片直接放在这条消息里')
         terminal.read(.5)
-        terminal.click(50,36)
+        terminal.click(50,38)
         terminal.paste('draft-to-preserve')
         terminal.send(b'\x0f') # Ctrl+O while composing
         terminal.wait('发送原文件')
@@ -68,10 +64,10 @@ with tempfile.TemporaryDirectory(prefix='tg-attachments-smoke-') as folder:
         terminal.click(48,26) # First thumbnail above the composer
         terminal.wait('贴纸已提交')
         terminal.read(.3)
-        terminal.click(68,21) # GIF tab above the status row
+        terminal.click(65,23) # GIF tab above the status row
         terminal.wait('已保存的 GIF')
         terminal.read(.3)
-        terminal.click(78,21) # Installed pack tab above the status row
+        terminal.click(75,23) # Installed pack tab above the status row
         terminal.wait('演示贴纸包')
         terminal.read(.3)
         terminal.send(b'/')

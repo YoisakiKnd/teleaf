@@ -6,6 +6,11 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
+mod bots;
+pub use bots::Keyboard;
+mod rich;
+pub use rich::PollInfo;
+use rich::{Detail, caption_start};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct PinnedBanner {
@@ -51,6 +56,9 @@ impl MessageScope {
     }
 }
 
+pub fn scoped_draft(update: &Value) -> bool {
+    !update["topic_id"].is_null() || integer(update.get("message_thread_id")) > 0
+}
 fn message_scope(message: &Value) -> Option<MessageScope> {
     let topic = &message["topic_id"];
     match kind(topic) {
@@ -75,6 +83,12 @@ pub struct ForumTopic {
 
 #[derive(Clone)]
 pub struct Chat {
+    pub keyboard: Option<Box<Keyboard>>,
+    pub markup_id: i64,
+    pub markup_requested: bool,
+    pub bot_commands: Vec<(String, String)>,
+    pub is_marked_as_unread: bool,
+    pub blocked: bool,
     pub id: i64,
     pub title: String,
     pub unread: i64,
@@ -97,6 +111,7 @@ pub struct Chat {
     pub bio: String,
     pub pinned_message: Option<PinnedBanner>,
     pub is_forum: bool,
+    pub is_channel: bool,
     pub topics: Vec<ForumTopic>,
     pub active_topic: Option<(i64, String)>,
     pub peer: Option<ChatPeer>,
@@ -167,6 +182,8 @@ impl UserStatus {
 
 #[derive(Default)]
 struct SenderMetadata {
+    username: String,
+    bot: bool,
     name: Option<String>,
     status: UserStatus,
 }
@@ -309,6 +326,11 @@ pub struct Message {
 #[derive(Clone, Default)]
 pub struct MessageInfo {
     pub text_message: bool,
+    pub is_service: bool,
+    pub caption_start: Option<usize>,
+    pub caption_above: bool,
+    pub timestamp: i64,
+    pub media_placeholder: bool,
     pub stamp: Option<crate::calendar::Stamp>,
     pub edited: bool,
     pub pinned: bool,
@@ -322,6 +344,12 @@ pub struct MessageInfo {
 
 #[derive(Clone, Default)]
 pub struct MessageExtras {
+    pub via_bot_user_id: i64,
+    pub set_id: i64,
+    pub poll: Option<Box<PollInfo>>,
+    pub detail: Option<Box<Detail>>,
+    pub view_count: u32,
+    pub forward_count: u32,
     pub reply: Option<Reply>,
     pub forwarded_from: Option<ForwardOrigin>,
     pub reactions: Vec<Reaction>,
@@ -337,7 +365,13 @@ impl MessageExtras {
     }
 
     fn is_empty(&self) -> bool {
-        self.reply.is_none()
+        self.poll.is_none()
+            && self.set_id == 0
+            && self.via_bot_user_id == 0
+            && self.detail.is_none()
+            && self.view_count == 0
+            && self.forward_count == 0
+            && self.reply.is_none()
             && self.forwarded_from.is_none()
             && self.reactions.is_empty()
             && self.entities.is_empty()
@@ -350,6 +384,12 @@ impl MessageExtras {
 impl MessageInfo {
     pub fn extras(&self) -> &MessageExtras {
         static EMPTY: MessageExtras = MessageExtras {
+            via_bot_user_id: 0,
+            set_id: 0,
+            poll: None,
+            detail: None,
+            view_count: 0,
+            forward_count: 0,
             reply: None,
             forwarded_from: None,
             reactions: Vec::new(),
@@ -397,6 +437,10 @@ impl LinkPreview {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InlineButtonKind {
+    CopyText(String),
+    WebApp(String),
+    LoginUrl(String),
+    SwitchInline(String),
     Url(String),
     Callback(String),
     Other,
@@ -413,6 +457,7 @@ pub enum LinkItem {
     Url(String),
     InstantView(String),
     Mention(String),
+    Tag(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -503,6 +548,8 @@ impl Message {
         std::mem::size_of::<Self>()
             + usize::from(self.info.extras.is_some()) * std::mem::size_of::<MessageExtras>()
             + self.text.capacity()
+            + extras.poll.as_deref().map_or(0, PollInfo::bytes)
+            + extras.detail.as_deref().map_or(0, Detail::bytes)
             + self.author_signature.capacity()
             + match &extras.forwarded_from {
                 Some(ForwardOrigin::Hidden(name)) => name.capacity(),
@@ -560,7 +607,11 @@ impl Message {
                             .map(|btn| {
                                 btn.text.capacity()
                                     + match &btn.kind {
-                                        InlineButtonKind::Url(s)
+                                        InlineButtonKind::CopyText(s)
+                                        | InlineButtonKind::SwitchInline(s)
+                                        | InlineButtonKind::LoginUrl(s)
+                                        | InlineButtonKind::WebApp(s)
+                                        | InlineButtonKind::Url(s)
                                         | InlineButtonKind::Callback(s) => s.capacity(),
                                         InlineButtonKind::Other => 0,
                                     }
@@ -594,6 +645,11 @@ impl Message {
                 items.push(item);
             }
         };
+        if let Some(Detail::Location { lat, lon, .. }) = self.info.extras().detail.as_deref() {
+            push(LinkItem::Url(format!(
+                "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}"
+            )))
+        }
         let preview = self.info.extras().link_preview.as_ref();
         let add_url = |url: &str, push: &mut dyn FnMut(LinkItem)| {
             if crate::text::is_telegraph(url)
@@ -618,6 +674,15 @@ impl Message {
                         if url.len() <= crate::text::MAX_WEB_URL_BYTES {
                             add_url(&url, &mut push);
                         }
+                    }
+                }
+                EntityKind::Hashtag | EntityKind::Cashtag => {
+                    if let Some(raw) = self
+                        .text
+                        .get(entity.start..entity.end)
+                        .filter(|s| s.starts_with(['#', '$']) && s.len() > 1)
+                    {
+                        push(LinkItem::Tag(raw.chars().take(256).collect()));
                     }
                 }
                 EntityKind::Mention => {
@@ -651,6 +716,13 @@ impl Message {
     pub fn status(&self, read_outbox: i64) -> String {
         self.status_formatted(read_outbox, false)
     }
+    pub fn has_spoiler(&self) -> bool {
+        self.info
+            .extras()
+            .entities
+            .iter()
+            .any(|e| matches!(e.kind, EntityKind::Spoiler))
+    }
     pub fn status_formatted(&self, read_outbox: i64, compact: bool) -> String {
         let mut parts = Vec::with_capacity(4);
         if let Some(stamp) = self.info.stamp {
@@ -660,11 +732,18 @@ impl Message {
             parts.push(if compact { "顶" } else { "置顶" }.into());
         }
         if self.info.edited {
-            parts.push(if compact { "编辑" } else { "已编辑" }.into());
+            parts.push(if compact { "✎" } else { "已编辑" }.into());
         }
         match &self.info.sending {
             Sending::Pending => parts.push(if compact { "…" } else { "发送中" }.into()),
-            Sending::Failed { .. } => parts.push(if compact { "失败" } else { "发送失败" }.into()),
+            Sending::Failed { .. } => parts.push(
+                if compact {
+                    "⚠ 失败"
+                } else {
+                    "发送失败"
+                }
+                .into(),
+            ),
             Sending::Sent if self.outgoing => {
                 parts.push(if self.id > 0 && self.id <= read_outbox {
                     if compact { "✓✓" } else { "✓✓ 已读" }.into()
@@ -674,7 +753,19 @@ impl Message {
             }
             _ => {}
         }
-        parts.join(" · ")
+        if compact {
+            let extras = self.info.extras();
+            for (icon, count) in [("👁", extras.view_count), ("↗", extras.forward_count)] {
+                if count >= 1000 {
+                    parts.push(format!("{icon} {:.1}k", f64::from(count) / 1000.0));
+                } else if count > 0 {
+                    parts.push(format!("{icon} {count}"));
+                }
+            }
+            parts.join(" ")
+        } else {
+            parts.join(" · ")
+        }
     }
 }
 
@@ -1073,7 +1164,11 @@ impl Store {
                             Some(ForwardOrigin::Sender(sender)) => Some(sender),
                             _ => None,
                         };
-                        sender.into_iter().chain(origin)
+                        let bot = message.info.extras().via_bot_user_id;
+                        sender
+                            .into_iter()
+                            .chain(origin)
+                            .chain((bot > 0).then_some(Sender::User(bot)))
                     }),
             )
         {
@@ -1177,9 +1272,13 @@ impl Store {
             format!("用户 {id}")
         };
         let mut changed = self.save_sender(Sender::User(id), name);
-        if let Some(chat) = self.active_chat.and_then(|chat| self.chats.get_mut(&chat))
-            && chat.peer == Some(ChatPeer::Private(id))
-            && user.get("usernames").is_some()
+        let entry = self.touch_sender(Sender::User(id));
+        entry.username = crate::sync::chat_username(user);
+        entry.bot = kind(&user["type"]) == "userTypeBot";
+        for chat in self
+            .chats
+            .values_mut()
+            .filter(|chat| chat.peer == Some(ChatPeer::Private(id)))
         {
             let handle = crate::sync::chat_username(user);
             changed |= chat.username != handle;
@@ -1413,14 +1512,12 @@ impl Store {
 
     pub fn extend_context(&mut self, values: &[Value], from: i64) -> bool {
         let active = self.active_chat;
-        let mut count = 0;
         let mut newest = from;
         // TDLib returns newest first. Insert in chronological order so trimming retains the newer edge.
         for value in values.iter().take(50).rev() {
             if !self.message_in_window(value) {
                 continue;
             }
-            count += 1;
             if let Some(id) = value["id"].as_i64().filter(|id| *id > from) {
                 newest = newest.max(id);
                 self.add_message(value, false);
@@ -1430,17 +1527,30 @@ impl Store {
             .filter(|_| self.message_scope.is_none())
             .and_then(|chat| self.chat(chat))
             .map_or(0, |chat| chat.latest_message_id);
-        if (latest > 0 && newest >= latest) || (latest == 0 && count < 50) {
+        if (latest > 0 && newest >= latest) || values.is_empty() || newest == from {
             self.context_window = false;
         }
         newest > from
     }
 
+    pub fn archived(&self, id: i64) -> bool {
+        self.chat(id)
+            .is_some_and(|c| c.orders.contains_key(&ChatList::Archive))
+    }
     pub fn merge_open_chat(&mut self, id: i64, value: &Value, fresh_draft: bool) {
         let Some(chat) = self.chats.get_mut(&id) else {
             self.add_chat(value);
             return;
         };
+        if let Some(id) = value["reply_markup_message_id"].as_i64() {
+            chat.set_markup_id(id);
+        }
+        if let Some(marked) = value["is_marked_as_unread"].as_bool() {
+            chat.is_marked_as_unread = marked
+        }
+        if let Some(block) = value.get("block_list") {
+            chat.blocked = kind(block) == "blockListMain"
+        }
         if let Some(peer) = parse_peer(value) {
             chat.peer = Some(peer);
         }
@@ -1494,7 +1604,7 @@ impl Store {
         }
         self.messages.clear();
         self.messages.push(message);
-        for distance in 1..values.len().min(500) {
+        'fill: for distance in 1..values.len().min(500) {
             for index in [origin.checked_sub(distance), origin.checked_add(distance)]
                 .into_iter()
                 .flatten()
@@ -1509,8 +1619,7 @@ impl Store {
                 {
                     bytes += message.retained_bytes();
                     if bytes > budget {
-                        bytes -= message.retained_bytes();
-                        break;
+                        break 'fill;
                     }
                     self.messages.push(message);
                 }
@@ -1577,6 +1686,54 @@ impl Store {
                 | "animations"
         );
         match update_kind {
+            "updateChatReplyMarkup" => {
+                if let Some(chat) = self.chat_mut(update) {
+                    chat.set_markup_id(integer(update.get("reply_markup_message_id")));
+                    return true;
+                }
+            }
+            "updateUserFullInfo" => {
+                if let Some(chat) = self
+                    .active_chat
+                    .and_then(|id| self.chats.get_mut(&id))
+                    .filter(|c| c.peer == Some(ChatPeer::Private(integer(update.get("user_id")))))
+                {
+                    chat.cache_commands(&update["user_full_info"]);
+                    return true;
+                }
+            }
+            "updateChatIsMarkedAsUnread" | "updateChatBlockList" => {
+                let Some(chat) = self.chat_mut(update) else {
+                    return false;
+                };
+                if update_kind == "updateChatBlockList" {
+                    chat.blocked = kind(&update["block_list"]) == "blockListMain"
+                } else {
+                    chat.is_marked_as_unread = update["is_marked_as_unread"] == true
+                }
+                return true;
+            }
+            "updatePoll" => {
+                let Some(p) = PollInfo::parse(&update["poll"]) else {
+                    return false;
+                };
+                let mut changed = false;
+                for msg in self.messages.iter_mut().chain(&mut self.search_results) {
+                    if msg
+                        .poll()
+                        .is_some_and(|old| old.poll_id == p.poll_id && old != p.as_ref())
+                    {
+                        msg.text = format!("[投票] {}", p.question);
+                        msg.info.extras_mut().poll = Some(p.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.trim_window(false);
+                    trim_messages(&mut self.search_results, 2 * 1024 * 1024, true);
+                }
+                return changed;
+            }
             "updateUser" | "user" => {
                 let user = if update_kind == "user" {
                     Some(update)
@@ -1618,8 +1775,21 @@ impl Store {
                     .values_mut()
                     .filter(|chat| chat.peer == Some(peer))
                 {
-                    changed |= chat.member_count != count;
-                    chat.member_count = count;
+                    if let Some(count) = count.filter(|n| *n > 0) {
+                        changed |= chat.member_count != Some(count);
+                        chat.member_count = Some(count);
+                    }
+                    if update_kind == "updateSupergroup" {
+                        let username = crate::sync::chat_username(group);
+                        let forum = group["is_forum"].as_bool().unwrap_or(chat.is_forum);
+                        let channel = group["is_channel"].as_bool().unwrap_or(chat.is_channel);
+                        changed |= chat.username != username
+                            || chat.is_forum != forum
+                            || chat.is_channel != channel;
+                        chat.username = username;
+                        chat.is_forum = forum;
+                        chat.is_channel = channel;
+                    }
                 }
                 return changed;
             }
@@ -1765,7 +1935,9 @@ impl Store {
                 }
             }
             "updateChatDraftMessage" => {
-                if let Some(chat) = self.chat_mut(update) {
+                if !scoped_draft(update)
+                    && let Some(chat) = self.chat_mut(update)
+                {
                     chat.draft_preview = bounded_text(
                         update.pointer("/draft_message/input_message_text/text/text"),
                         160,
@@ -1791,8 +1963,17 @@ impl Store {
                         .chain(&mut self.search_results)
                         .filter(|m| m.id == id)
                     {
-                        if !reactions.is_empty() || message.info.extras.is_some() {
-                            message.info.extras_mut().reactions = reactions.clone();
+                        let views = interaction_count(update, "view_count");
+                        let forwards = interaction_count(update, "forward_count");
+                        if views > 0
+                            || forwards > 0
+                            || !reactions.is_empty()
+                            || message.info.extras.is_some()
+                        {
+                            let extras = message.info.extras_mut();
+                            extras.view_count = views;
+                            extras.forward_count = forwards;
+                            extras.reactions.clone_from(&reactions);
                             message.info.prune_extras();
                         }
                         if reply_count > 0
@@ -1808,17 +1989,15 @@ impl Store {
             }
             "message" if !self.context_window => self.add_message(update, false),
             "updateNewMessage" | "updateMessageSendSucceeded" => {
-                if kind(update) == "updateMessageSendSucceeded"
-                    && update["message"]["chat_id"].as_i64() == self.active_chat
-                    && let Some(old_id) = update.get("old_message_id")
-                {
-                    let old_id = integer(Some(old_id));
-                    self.messages.retain(|message| message.id != old_id);
-                }
+                let had_old =
+                    update_kind == "updateMessageSendSucceeded" && self.remove_old_message(update);
                 if let Some(message) = update.get("message") {
                     if let Some(chat) = self.chat_mut(message) {
                         chat.latest_message_id =
                             chat.latest_message_id.max(integer(message.get("id")));
+                        if message["is_outgoing"] != true {
+                            chat.apply_markup(integer(message.get("id")), &message["reply_markup"]);
+                        }
                     }
                     if update_kind == "updateNewMessage"
                         && let (Some(chat), Some(sender)) = (
@@ -1830,20 +2009,16 @@ impl Store {
                             .retain(|action| (action.chat, action.sender) != (chat, sender));
                         self.refresh_typing(chat);
                     }
-                    if !self.context_window
-                        || self.messages.iter().any(|current| {
-                            Some(current.id) == message["id"].as_i64()
-                                || Some(current.id) == update["old_message_id"].as_i64()
-                        })
-                    {
+                    if had_old || self.can_insert(message) {
                         self.add_message(message, false);
                     }
                 }
             }
             "updateMessageSendFailed" => {
                 if update["message"]["chat_id"].as_i64() == self.active_chat {
-                    let old_id = integer(update.get("old_message_id"));
-                    self.messages.retain(|message| message.id != old_id);
+                    if !self.remove_old_message(update) && !self.can_insert(&update["message"]) {
+                        return false;
+                    }
                     self.add_message(&update["message"], false);
                     if let Some(message) = self
                         .messages
@@ -1852,7 +2027,8 @@ impl Store {
                         && !matches!(message.info.sending, Sending::Failed { .. })
                     {
                         message.info.sending = Sending::Failed {
-                            can_retry: false,
+                            can_retry: update["message"]["sending_state"]["can_retry"] == true
+                                || update["sending_state"]["can_retry"] == true,
                             reason: bounded_text(update.pointer("/error/message"), 160),
                         };
                     }
@@ -1888,7 +2064,7 @@ impl Store {
                         .as_ref()
                         .is_some_and(|keyboard| !keyboard.is_empty())
                     {
-                        trim_messages(&mut self.messages, 6 * 1024 * 1024, false);
+                        self.trim_window(false);
                         trim_messages(&mut self.search_results, 2 * 1024 * 1024, true);
                     }
                 }
@@ -1937,31 +2113,48 @@ impl Store {
                         .filter(|message| message.id == id)
                     {
                         let new_content = update.get("new_content");
-                        message.text = content_text(new_content);
+                        let c = &update["new_content"];
+                        let detail = Detail::parse(c);
+                        let poll = PollInfo::parse(&c["poll"]);
+                        message.info.is_service =
+                            matches!(detail.as_deref(), Some(Detail::Service { .. }));
+                        message.info.caption_start = caption_start(c);
+                        message.info.caption_above = c["show_caption_above_media"] == true;
+                        message.text = detail.as_ref().map_or_else(
+                            || content_text(new_content),
+                            |d| d.display(message.outgoing),
+                        );
+                        message.info.media_placeholder = media_placeholder(&update["new_content"]);
                         message.info.text_message = kind(&update["new_content"]) == "messageText";
                         let entities = parse_entities(new_content, &message.text);
                         let link_preview = new_content.and_then(parse_link_preview);
                         let media_meta = new_content.and_then(parse_media_meta);
                         if !entities.is_empty()
+                            || detail.is_some()
+                            || poll.is_some()
+                            || c["sticker"]["set_id"].is_string()
+                            || c["sticker"]["set_id"].is_number()
                             || link_preview.is_some()
                             || media_meta.is_some()
                             || message.info.extras.is_some()
                         {
                             let extras = message.info.extras_mut();
                             extras.entities = entities;
+                            extras.poll = poll;
+                            extras.set_id = integer(c.pointer("/sticker/set_id"));
+                            extras.detail = detail;
                             extras.link_preview = link_preview;
                             extras.media_meta = media_meta;
                             message.info.prune_extras();
                         }
                         message.media = new_content.and_then(media_ref);
                     }
-                    trim_messages(&mut self.messages, 6 * 1024 * 1024, false);
+                    self.trim_window(false);
                     trim_messages(&mut self.search_results, 2 * 1024 * 1024, true);
                 }
             }
-            "updateDeleteMessages" => {
-                if update["from_cache"] != true
-                    && let Some(chat) = self.chat_mut(update)
+            "updateDeleteMessages" if update["from_cache"] != true => {
+                if let Some(chat) = self.chat_mut(update)
                     && chat.pinned_message.as_ref().is_some_and(|pin| {
                         update["message_ids"]
                             .as_array()
@@ -1981,13 +2174,27 @@ impl Store {
             }
             "messages" => {
                 let extra = update.get("@extra").and_then(Value::as_str).unwrap_or("");
-                if extra
-                    .strip_prefix("resend:")
-                    .and_then(|id| id.parse::<i64>().ok())
-                    == self.active_chat
-                {
-                    for message in update["messages"].as_array().into_iter().flatten() {
-                        self.add_message(message, false);
+                if let Some(tag) = extra.strip_prefix("resend:") {
+                    let mut ids = tag.split(':');
+                    if ids.next().and_then(|id| id.parse().ok()) == self.active_chat {
+                        let old = ids
+                            .next()
+                            .and_then(|id| id.parse().ok())
+                            .or_else(|| update["old_message_id"].as_i64());
+                        for message in update["messages"].as_array().into_iter().flatten() {
+                            if !self.message_in_window(message) || message["id"].as_i64().is_none()
+                            {
+                                continue;
+                            }
+                            let had_old =
+                                old.is_some_and(|id| self.messages.iter().any(|m| m.id == id));
+                            if had_old {
+                                self.messages.retain(|m| Some(m.id) != old);
+                            }
+                            if had_old || self.can_insert(message) {
+                                self.add_message(message, false);
+                            }
+                        }
                     }
                 }
                 if let Some(id) = extra
@@ -2116,8 +2323,14 @@ impl Store {
             id,
             Chat {
                 id,
+                keyboard: None,
+                markup_id: integer(value.get("reply_markup_message_id")),
+                markup_requested: false,
+                bot_commands: Vec::new(),
                 title: bounded_text(value.get("title"), 128),
                 unread: integer(value.get("unread_count")),
+                is_marked_as_unread: value["is_marked_as_unread"] == true,
+                blocked: kind(&value["block_list"]) == "blockListMain",
                 preview: preview(value.get("last_message")),
                 read_outbox: integer(value.get("last_read_outbox_message_id")),
                 read_inbox: integer(value.get("last_read_inbox_message_id")),
@@ -2142,6 +2355,7 @@ impl Store {
                 username: bounded_text(value.get("username"), 64),
                 bio: bounded_text(value.get("bio"), 512),
                 pinned_message: value.get("pinned_message").and_then(parse_pin_banner),
+                is_channel: value["type"]["is_channel"] == true,
                 is_forum: value["is_forum"] == true
                     || value.pointer("/view_as_topics").and_then(Value::as_bool) == Some(true),
                 topics: value["topics"]
@@ -2254,6 +2468,35 @@ impl Store {
         }
     }
 
+    fn can_insert(&self, message: &Value) -> bool {
+        !self.context_window
+            || self
+                .messages
+                .iter()
+                .any(|m| Some(m.id) == message["id"].as_i64())
+    }
+    fn remove_old_message(&mut self, update: &Value) -> bool {
+        let Some(old) = update["old_message_id"].as_i64() else {
+            return false;
+        };
+        if update["message"]["chat_id"].as_i64() != self.active_chat {
+            return false;
+        }
+        let had_old = self.messages.iter().any(|m| m.id == old);
+        if had_old {
+            self.messages.retain(|m| m.id != old);
+        }
+        had_old
+    }
+    fn trim_window(&mut self, keep_oldest: bool) {
+        if trim_messages(&mut self.messages, 6 * 1024 * 1024, keep_oldest) {
+            if keep_oldest {
+                self.context_window = true;
+            } else {
+                self.history_exhausted = false;
+            }
+        }
+    }
     fn add_message(&mut self, value: &Value, from_history: bool) {
         if !self.message_in_window(value) {
             return;
@@ -2271,7 +2514,7 @@ impl Store {
             Err(index) => self.messages.insert(index, message),
         }
         // Keep one bounded window; when browsing older history, retain the older edge.
-        trim_messages(&mut self.messages, 6 * 1024 * 1024, from_history);
+        self.trim_window(from_history);
     }
 
     pub fn set_downloading(&mut self, id: i32, downloading: bool) {
@@ -2279,7 +2522,7 @@ impl Store {
             if message
                 .media
                 .as_ref()
-                .is_some_and(|media| media.file_id == id)
+                .is_some_and(|media| media.detail_file().0 == id)
                 && let Some(meta) = message
                     .info
                     .extras
@@ -2308,27 +2551,26 @@ impl Store {
             .chain(self.search_results.iter_mut())
         {
             if let Some(media) = &mut message.media {
-                if media.file_id == id {
-                    if media.path != path {
-                        media.path = path.clone();
-                        changed = true;
-                    }
-                    if let Some(meta) = message
+                if media.file_id == id && media.path != path {
+                    media.path = path.clone();
+                    changed = true;
+                }
+                if media.detail_file().0 == id
+                    && let Some(meta) = message
                         .info
                         .extras
                         .as_deref_mut()
                         .and_then(|extras| extras.media_meta.as_mut())
-                        && (meta.downloaded_bytes != downloaded
-                            || meta.downloading != downloading
-                            || (size > 0 && meta.size_bytes != size))
-                    {
-                        if size > 0 {
-                            meta.size_bytes = size;
-                        }
-                        meta.downloaded_bytes = downloaded;
-                        meta.downloading = downloading;
-                        changed = true;
+                    && (meta.downloaded_bytes != downloaded
+                        || meta.downloading != downloading
+                        || (size > 0 && meta.size_bytes != size))
+                {
+                    if size > 0 {
+                        meta.size_bytes = size;
                     }
+                    meta.downloaded_bytes = downloaded;
+                    meta.downloading = downloading;
+                    changed = true;
                 }
                 if let Some(detail) = &mut media.detail
                     && detail.file_id == id
@@ -2405,7 +2647,12 @@ pub fn search_message_preview(value: &Value) -> String {
 }
 
 fn parse_message(value: &Value) -> Option<Message> {
-    let text = content_text(value.get("content"));
+    let c = &value["content"];
+    let detail = Detail::parse(c);
+    let text = detail.as_ref().map_or_else(
+        || content_text(value.get("content")),
+        |d| d.display(value["is_outgoing"] == true),
+    );
     let content = value.get("content");
     let entities = parse_entities(content, &text);
     let media = content.and_then(media_ref);
@@ -2435,6 +2682,11 @@ fn parse_message(value: &Value) -> Option<Message> {
         media,
         info: MessageInfo {
             text_message: kind(&value["content"]) == "messageText",
+            is_service: matches!(detail.as_deref(), Some(Detail::Service { .. })),
+            caption_start: caption_start(c),
+            caption_above: c["show_caption_above_media"] == true,
+            timestamp: integer(value.get("date")),
+            media_placeholder: media_placeholder(&value["content"]),
             stamp: crate::calendar::local(integer(value.get("date"))),
             edited: integer(value.get("edit_date")) > 0,
             pinned: value["is_pinned"] == true,
@@ -2456,6 +2708,12 @@ fn parse_message(value: &Value) -> Option<Message> {
             reply_count,
             can_get_thread,
             extras: MessageExtras {
+                via_bot_user_id: integer(value.get("via_bot_user_id")),
+                set_id: integer(c.pointer("/sticker/set_id")),
+                poll: PollInfo::parse(&c["poll"]),
+                detail,
+                view_count: interaction_count(value, "view_count"),
+                forward_count: interaction_count(value, "forward_count"),
                 forwarded_from: parse_forward_origin(&value["forward_info"]["origin"]),
                 reply: value
                     .get("reply_to")
@@ -2572,6 +2830,18 @@ fn parse_inline_keyboard(markup: Option<&Value>) -> Vec<Vec<InlineButton>> {
                         "inlineKeyboardButtonTypeCallback" => {
                             InlineButtonKind::Callback(bounded_text(btype.get("data"), 256))
                         }
+                        "inlineKeyboardButtonTypeCopyText" => {
+                            InlineButtonKind::CopyText(bounded_text(btype.get("text"), 256))
+                        }
+                        "inlineKeyboardButtonTypeWebApp" => {
+                            InlineButtonKind::WebApp(link_url(btype.get("url"), 4096))
+                        }
+                        "inlineKeyboardButtonTypeLoginUrl" => {
+                            InlineButtonKind::LoginUrl(link_url(btype.get("url"), 4096))
+                        }
+                        "inlineKeyboardButtonTypeSwitchInline" => {
+                            InlineButtonKind::SwitchInline(bounded_text(btype.get("query"), 256))
+                        }
                         _ => InlineButtonKind::Other,
                     };
                     Some(InlineButton { text, kind })
@@ -2582,6 +2852,12 @@ fn parse_inline_keyboard(markup: Option<&Value>) -> Vec<Vec<InlineButton>> {
         .collect()
 }
 
+fn interaction_count(message: &Value, key: &str) -> u32 {
+    message["interaction_info"][key]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or_default()
+}
 fn parse_reactions(interaction_info: Option<&Value>) -> Vec<Reaction> {
     interaction_info
         .and_then(|info| info.pointer("/reactions/reactions"))
@@ -2612,7 +2888,7 @@ fn parse_reactions(interaction_info: Option<&Value>) -> Vec<Reaction> {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())?;
                     Some(Reaction {
-                        emoji: emoji.chars().take(8).collect(),
+                        emoji: emoji.chars().take(32).collect(),
                         custom_emoji_id: None,
                         count,
                         chosen,
@@ -2647,7 +2923,7 @@ fn caption_prefix(content_kind: &str) -> Option<&'static str> {
     })
 }
 
-fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<TextEntity> {
+pub(crate) fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<TextEntity> {
     let Some(content) = content else {
         return Vec::new();
     };
@@ -2667,8 +2943,12 @@ fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<TextEntity> {
     };
     let mut result = Vec::new();
     for item in list.iter().take(64) {
-        let offset = integer(item.get("offset")).max(0) as usize;
-        let length = integer(item.get("length")).max(0) as usize;
+        let (Ok(offset), Ok(length)) = (
+            usize::try_from(integer(item.get("offset"))),
+            usize::try_from(integer(item.get("length"))),
+        ) else {
+            continue;
+        };
         if length == 0 {
             continue;
         }
@@ -2718,10 +2998,20 @@ fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<TextEntity> {
 
 fn parse_media_meta(content: &Value) -> Option<MediaMeta> {
     let (file_name, file, duration_secs) = match kind(content) {
+        "messageAudio" => (
+            bounded_text(content.pointer("/audio/file_name"), 128),
+            content.pointer("/audio/audio")?,
+            integer(content.pointer("/audio/duration")).max(0) as u32,
+        ),
         "messageDocument" => (
             bounded_text(content.pointer("/document/file_name"), 128),
             content.pointer("/document/document")?,
             0u32,
+        ),
+        "messageVideoNote" => (
+            String::new(),
+            content.pointer("/video_note/video")?,
+            integer(content.pointer("/video_note/duration")).max(0) as u32,
         ),
         "messageVideo" => (
             bounded_text(content.pointer("/video/file_name"), 128),
@@ -2735,7 +3025,7 @@ fn parse_media_meta(content: &Value) -> Option<MediaMeta> {
         ),
         _ => return None,
     };
-    let size_bytes = integer(file.get("size").or_else(|| file.get("expected_size"))).max(0) as u64;
+    let size_bytes = file_size(file);
     let downloaded_bytes = integer(file.pointer("/local/downloaded_size")).max(0) as u64;
     let downloading = file.pointer("/local/is_downloading_active") == Some(&Value::Bool(true));
     Some(MediaMeta {
@@ -2756,7 +3046,8 @@ fn bounded_text(value: Option<&Value>, limit: usize) -> String {
         .collect()
 }
 
-fn trim_messages(messages: &mut Vec<Message>, budget: usize, keep_oldest: bool) {
+fn trim_messages(messages: &mut Vec<Message>, budget: usize, keep_oldest: bool) -> bool {
+    let before = messages.len();
     let mut bytes: usize = messages.iter().map(Message::retained_bytes).sum();
     while messages.len() > 500 || bytes > budget {
         let message = if keep_oldest {
@@ -2771,6 +3062,7 @@ fn trim_messages(messages: &mut Vec<Message>, budget: usize, keep_oldest: bool) 
         };
         bytes -= message.retained_bytes();
     }
+    messages.len() != before
 }
 
 fn file_size(file: &Value) -> u64 {
@@ -2812,6 +3104,7 @@ fn media_ref(content: &Value) -> Option<MediaRef> {
             .max_by_key(|size| integer(size.get("width")) * integer(size.get("height")).max(1))
             .and_then(|size| size.get("photo")),
         "messageAnimation" => content.pointer("/animation/animation"),
+        "messageVideo" => content.pointer("/video/video"),
         "messageSticker"
             if content
                 .pointer("/sticker/format/@type")
@@ -2865,8 +3158,15 @@ fn media_ref(content: &Value) -> Option<MediaRef> {
                 .and_then(static_thumbnail)
                 .unwrap_or(&no_thumbnail),
         ),
+        "messageAudio" => (MediaKind::Document, content.pointer("/audio/audio")?),
         "messageDocument" => (MediaKind::Document, content.pointer("/document/document")?),
-        "messageVideo" => (MediaKind::Video, content.pointer("/video/video")?),
+        "messageVideoNote" => (MediaKind::Video, content.pointer("/video_note/video")?),
+        "messageVideo" => (
+            MediaKind::Video,
+            static_thumbnail(&content["video"])
+                .filter(|f| integer(f.get("id")) > 0)
+                .unwrap_or(content.pointer("/video/video")?),
+        ),
         "messageVoiceNote" => (MediaKind::Voice, content.pointer("/voice_note/voice")?),
         _ => return None,
     };
@@ -2978,7 +3278,7 @@ fn string(value: Option<&Value>) -> String {
     value.and_then(Value::as_str).unwrap_or("").to_owned()
 }
 
-fn integer(value: Option<&Value>) -> i64 {
+pub(crate) fn integer(value: Option<&Value>) -> i64 {
     value
         .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
         .unwrap_or(0)
@@ -2993,6 +3293,14 @@ fn preview(message: Option<&Value>) -> String {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn media_placeholder(content: &Value) -> bool {
+    matches!(kind(content), "messageAudio" | "messageDocument")
+        && content
+            .pointer("/caption/text")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
 }
 
 fn content_text(content: Option<&Value>) -> String {
@@ -3012,16 +3320,130 @@ fn content_text(content: Option<&Value>) -> String {
         "messageSticker" => format!("[贴纸] {}", string(content.pointer("/sticker/emoji"))),
         "messageVideo" => "[视频] ".into(),
         "messageVoiceNote" => "[语音消息]".into(),
-        "messageAudio" => "[音频]".into(),
+        "messageAudio" => {
+            let name = ["performer", "title"]
+                .into_iter()
+                .map(|k| bounded_text(content["audio"].get(k), 64))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" — ");
+            if name.is_empty() {
+                "[音频]".into()
+            } else {
+                format!("[音频] {name}")
+            }
+        }
         "messageAnimation" => "[GIF]".into(),
         "messageDocument" => format!("[文件] {}", string(content.pointer("/document/file_name"))),
-        other if !other.is_empty() => format!("[{other}]"),
-        _ => "[未知消息]".into(),
+        "messagePoll" => rich::poll_question(content),
+        "messageVideoNote" => "[圆形视频]".into(),
+        _ => Detail::parse(content).map_or_else(|| "[暂不支持的消息]".into(), |d| d.display(false)),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_metadata_updates_preserve_known_counts() {
+        let mut store = Store::default();
+        store.add_chat(&json!({"id":1,"type":{"@type":"chatTypeSupergroup","supergroup_id":5}}));
+        store.add_chat(&json!({"id":2,"type":{"@type":"chatTypePrivate","user_id":6}}));
+        for count in [28, 0] {
+            store.apply(&json!({"@type":"updateSupergroup","supergroup":{"id":5,"member_count":count,"is_forum":true,"is_channel":true,"usernames":{"active_usernames":["group"]}}}));
+        }
+        let group = store.chat(1).unwrap();
+        assert!(group.is_channel && group.is_forum);
+        assert_eq!(group.member_count, Some(28));
+        assert_eq!(group.username, "group");
+        store.apply_user(
+            &json!({"usernames":{"active_usernames":["user"]}}),
+            6,
+            false,
+        );
+        assert_eq!(store.chat(2).unwrap().username, "user");
+    }
+    fn row(id: i64) -> Value {
+        json!({"@type":"message","id":id,"chat_id":1,"content":{"@type":"messageText","text":{"text":"x"}}})
+    }
+    #[test]
+    fn bounded_history_reopens_the_evicted_edge() {
+        let mut store = Store {
+            active_chat: Some(1),
+            ..Default::default()
+        };
+        for id in 1..=501 {
+            store.add_message(&row(id), true);
+        }
+        assert!(store.context_window);
+        assert_eq!(store.messages.last().unwrap().id, 500);
+        store.history_exhausted = true;
+        store.add_message(&row(501), false);
+        assert!(!store.history_exhausted);
+        assert_eq!(store.messages.first().unwrap().id, 2);
+    }
+    #[test]
+    fn short_scoped_page_keeps_loading_until_no_progress() {
+        let mut store = Store {
+            active_chat: Some(1),
+            ..Default::default()
+        };
+        for scope in [MessageScope::Forum(3), MessageScope::Discussion(3)] {
+            store.set_message_scope(Some(scope));
+            store.context_window = true;
+            let mut m = row(12);
+            m["topic_id"] = scope.json();
+            assert!(store.extend_context(std::slice::from_ref(&m), 10));
+            assert!(store.context_window);
+            assert!(!store.extend_context(&[m], 12));
+            assert!(!store.context_window);
+        }
+        store.set_message_scope(None);
+        store.add_chat(&json!({"id":1,"last_message":{"id":999}}));
+        store.context_window = true;
+        assert!(!store.extend_context(&[], 10));
+        assert!(!store.context_window);
+    }
+    #[test]
+    fn send_results_only_replace_in_window_and_cache_eviction_is_not_deletion() {
+        let mut store = Store {
+            active_chat: Some(1),
+            ..Default::default()
+        };
+        store.add_message(&row(1), false);
+        store.context_window = true;
+        store.apply(
+            &json!({"@type":"updateMessageSendSucceeded","old_message_id":1,"message":row(2)}),
+        );
+        assert_eq!(store.messages[0].id, 2);
+        store
+            .apply(&json!({"@type":"updateMessageSendFailed","old_message_id":6,"message":row(7)}));
+        store.apply(&json!({"@type":"messages","@extra":"resend:1","messages":[row(9)]}));
+        assert_eq!(store.messages.len(), 1);
+        let mut m = row(3);
+        m["sending_state"] = json!({"can_retry":true});
+        store.apply(&json!({"@type":"updateMessageSendFailed","old_message_id":2,"message":m}));
+        assert!(store.messages[0].retryable());
+        store.search_results = store.messages.clone();
+        store.apply(&json!({"@type":"updateDeleteMessages","from_cache":true,"chat_id":1,"message_ids":[3]}));
+        assert_eq!(store.messages.len(), 1);
+        assert_eq!(store.search_results.len(), 1);
+        let request = crate::actions::resend(1, 3);
+        store.apply(&json!({"@type":"messages","@extra":request["@extra"],"messages":[row(4)]}));
+        assert_eq!(store.messages.len(), 1);
+        assert_eq!(store.messages[0].id, 4);
+    }
+    #[test]
+    fn audio_has_download_and_post_metadata() {
+        let mut m = row(1);
+        m["content"] = json!({"@type":"messageAudio","audio":{"performer":"a","title":"b","duration":12,"audio":{"id":4,"size":0,"expected_size":200}}});
+        m["interaction_info"] = json!({"view_count":3,"forward_count":2});
+        let msg = parse_message(&m).unwrap();
+        assert_eq!(msg.media.unwrap().file_id, 4);
+        let extras = msg.info.extras();
+        assert_eq!(extras.media_meta.as_ref().unwrap().size_bytes, 200);
+        assert_eq!((extras.view_count, extras.forward_count), (3, 2));
+        assert!(msg.text.contains("a — b"));
+    }
     use super::*;
     use serde_json::json;
 

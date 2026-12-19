@@ -178,7 +178,7 @@ pub struct ProxyState {
     initialized: bool,
     list: Option<(u64, Option<ProxyIntent>)>,
     change: Option<(u64, ProxyChange)>,
-    ping: Option<(u64, i32)>,
+    ping: Option<(u64, i32, Instant)>,
     connecting_since: Option<Instant>,
 }
 
@@ -317,16 +317,44 @@ fn valid_proxy_host(host: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')))
 }
 
+pub fn explicit_scheme(raw: &str) -> bool {
+    [
+        "tg://",
+        "http://",
+        "https://",
+        "socks5://",
+        "socks5h://",
+        "socks://",
+        "t.me/proxy?",
+        "t.me/socks?",
+    ]
+    .iter()
+    .any(|prefix| {
+        raw.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
+}
 pub fn parse_proxy_url(raw: &str) -> Option<ParsedProxy> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return None;
     }
-    if let Some(query) = trimmed
-        .strip_prefix("tg://proxy?")
-        .or_else(|| trimmed.strip_prefix("https://t.me/proxy?"))
-        .or_else(|| trimmed.strip_prefix("http://t.me/proxy?"))
+    let trimmed = trimmed.split('#').next()?;
+    if let Some((prefix, query)) = trimmed.split_once('?')
+        && matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "tg://proxy"
+                | "tg://socks"
+                | "https://t.me/proxy"
+                | "https://t.me/socks"
+                | "http://t.me/proxy"
+                | "http://t.me/socks"
+                | "t.me/proxy"
+                | "t.me/socks"
+        )
     {
+        let socks = prefix.to_ascii_lowercase().ends_with("socks");
+        let mut password = String::new();
         let mut server = String::new();
         let mut port = 0u16;
         let mut secret = String::new();
@@ -337,40 +365,37 @@ pub fn parse_proxy_url(raw: &str) -> Option<ParsedProxy> {
             match key {
                 "server" => server = percent_decode(val).chars().take(128).collect(),
                 "port" => port = val.parse().unwrap_or(0),
-                "secret" => secret = percent_decode(val).chars().take(128).collect(),
+                "secret" if !socks => secret = percent_decode(val).chars().take(128).collect(),
+                "user" if socks => secret = percent_decode(val).chars().take(128).collect(),
+                "pass" if socks => password = percent_decode(val).chars().take(128).collect(),
                 _ => {}
             }
         }
-        if valid_proxy_host(&server) && port > 0 && !secret.is_empty() {
+        if valid_proxy_host(&server) && port > 0 && (socks || !secret.is_empty()) {
             return Some(ParsedProxy {
-                kind: ProxyKind::Mtproto,
+                kind: if socks {
+                    ProxyKind::Socks5
+                } else {
+                    ProxyKind::Mtproto
+                },
                 server,
                 port,
                 user_or_secret: secret,
-                password: String::new(),
+                password,
             });
         }
         return None;
     }
 
-    let (kind, rest) = if let Some(rest) = trimmed
-        .strip_prefix("socks5://")
-        .or_else(|| trimmed.strip_prefix("socks5h://"))
-        .or_else(|| trimmed.strip_prefix("socks://"))
-    {
-        (ProxyKind::Socks5, rest)
-    } else if let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    {
-        (ProxyKind::Http, rest)
-    } else if !trimmed.contains("://") {
-        (ProxyKind::Http, trimmed)
-    } else {
-        return None;
+    let (kind, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => match scheme.to_ascii_lowercase().as_str() {
+            "socks" | "socks5" | "socks5h" => (ProxyKind::Socks5, rest),
+            "http" | "https" => (ProxyKind::Http, rest),
+            _ => return None,
+        },
+        None => (ProxyKind::Http, trimmed),
     };
-
-    let authority = rest.split('/').next()?.trim();
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
     let (auth, hostport) = match authority.rsplit_once('@') {
         Some((a, hp)) => (Some(a), hp),
         None => (None, authority),
@@ -490,7 +515,9 @@ pub fn parse_proxy_entry(value: &Value) -> Option<ProxyEntry> {
 
 impl App {
     pub fn open_proxy_modal(&mut self, worker: &TdWorker) {
-        self.close_overlays();
+        if self.active_overlay() != Some(crate::ui::ActiveOverlay::Settings) {
+            self.close_overlays();
+        }
         self.proxy.open = true;
         self.proxy.form = None;
         self.refresh_proxies(worker);
@@ -523,6 +550,14 @@ impl App {
             return;
         }
         self.proxy.bootstrapped = true;
+        if std::env::var("TG_NO_PROXY").as_deref() != Ok("1")
+            && std::env::var_os("TG_PROXY")
+                .is_some_and(|raw| raw.to_str().and_then(parse_proxy_url).is_none())
+        {
+            self.proxy.paused = send_request(self, worker, network_type("networkTypeNone"));
+            self.proxy_feedback("TG_PROXY 格式无效，按 F9 修正代理或手动选择直连", true);
+            return;
+        }
         self.proxy.startup = startup_proxy(|name| std::env::var(name).ok(), system_proxy);
         if self.proxy.startup.is_some() {
             self.proxy.paused = send_request(self, worker, network_type("networkTypeNone"));
@@ -580,18 +615,31 @@ impl App {
         self.proxy
             .connecting_since
             .map(|since| since + Duration::from_secs(15))
+            .into_iter()
+            .chain(self.proxy.ping.map(|p| p.2))
+            .min()
     }
 
     pub fn expire_proxy_connection(&mut self, now: Instant) -> bool {
+        let mut expired = false;
+        if let Some((_, id, _)) = self.proxy.ping.take_if(|ping| ping.2 <= now) {
+            if let Some(entry) = self.proxy.entries.iter_mut().find(|e| e.id == id) {
+                entry.pinging = false;
+                entry.ping_error = Some("测速超时".into());
+            }
+            self.proxy_feedback("代理测速超时，按 t 重试", true);
+            expired = true;
+        }
         if self
-            .proxy_deadline()
-            .is_some_and(|deadline| deadline <= now)
+            .proxy
+            .connecting_since
+            .is_some_and(|start| start + Duration::from_secs(15) <= now)
         {
             self.proxy.connecting_since = None;
             self.proxy_feedback(PROXY_TIMEOUT, true);
             return true;
         }
-        false
+        expired
     }
 
     fn proxy_feedback(&mut self, message: impl Into<String>, error: bool) {
@@ -709,8 +757,8 @@ impl App {
     }
 
     pub fn ping_selected_proxy(&mut self, worker: &TdWorker) {
-        if self.proxy.ping.is_some() {
-            return;
+        for entry in &mut self.proxy.entries {
+            entry.pinging = false;
         }
         let Some(entry) = self.proxy.entries.get_mut(self.proxy.selected) else {
             return;
@@ -719,7 +767,7 @@ impl App {
         entry.pinging = true;
         entry.ping_error = None;
         let generation = self.next_sync_generation();
-        self.proxy.ping = Some((generation, id));
+        self.proxy.ping = Some((generation, id, Instant::now() + Duration::from_secs(15)));
         let mut request = crate::actions::ping_proxy(id);
         request["@extra"] = json!(format!("proxy-ping:{generation}"));
         send_request(self, worker, request);
@@ -753,20 +801,14 @@ impl App {
                 }
                 key => {
                     let field = form.field;
-                    if let Some((buf, cursor, max_chars)) = form.active_text_mut()
-                        && text::edit(buf, cursor, key)
-                    {
-                        if field == 2 {
-                            buf.retain(|ch| ch.is_ascii_digit());
+                    if let Some((buf, cursor, max_chars)) = form.active_text_mut() {
+                        if let KeyCode::Char(ch) = key
+                            && ((field == 2 && !ch.is_ascii_digit())
+                                || buf.chars().count() >= max_chars)
+                        {
+                            return true;
                         }
-                        if buf.chars().count() > max_chars {
-                            let cut = buf
-                                .char_indices()
-                                .nth(max_chars)
-                                .map_or(buf.len(), |(idx, _)| idx);
-                            buf.truncate(cut);
-                        }
-                        *cursor = (*cursor).min(buf.len());
+                        text::edit(buf, cursor, key);
                     }
                 }
             }
@@ -833,7 +875,7 @@ impl App {
                         entry.ping_ms = old.ping_ms;
                         entry.ping_error.clone_from(&old.ping_error);
                     }
-                    entry.pinging = self.proxy.ping.is_some_and(|(_, id)| id == entry.id);
+                    entry.pinging = self.proxy.ping.is_some_and(|(_, id, _)| id == entry.id);
                 }
                 self.proxy.entries = projection;
                 self.proxy.selected = self
@@ -841,7 +883,12 @@ impl App {
                     .selected
                     .min(self.proxy.entries.len().saturating_sub(1));
                 let Some(intent) = intent else {
-                    return Some((None, true));
+                    let resume = if enabled.is_some() && self.proxy.startup.is_none() {
+                        self.resume_proxy_network()
+                    } else {
+                        None
+                    };
+                    return Some((resume, true));
                 };
                 if intent.automatic.is_some_and(|name| name != "TG_PROXY") && enabled.is_some() {
                     return Some((self.resume_proxy_network(), true));
@@ -858,13 +905,12 @@ impl App {
                     .max_by_key(|(entry, _)| entry.enabled);
                 let request = if let Some((entry, value)) = same {
                     let credentials = value.get("proxy").unwrap_or(value).get("type");
-                    let edit = intent.automatic.is_none()
-                        && (!parsed.user_or_secret.is_empty() || !parsed.password.is_empty())
+                    let edit = matches!(intent.automatic, None | Some("TG_PROXY"))
                         && credentials != Some(&proxy_type_json(&parsed));
                     if edit {
                         self.proxy_change_request(
                             crate::actions::save_proxy(&parsed, Some(entry.id)),
-                            ProxyChange::Save(None),
+                            ProxyChange::Save(intent.automatic),
                         )
                     } else {
                         self.proxy_change_request(
@@ -946,8 +992,14 @@ impl App {
                                 .proxy
                                 .selected
                                 .min(self.proxy.entries.len().saturating_sub(1));
+                            self.proxy.ping.take_if(|ping| ping.1 == id);
                             self.proxy_feedback("已删除代理", false);
-                            return Some((None, true));
+                            let resume = if self.proxy.startup.is_none() {
+                                self.resume_proxy_network()
+                            } else {
+                                None
+                            };
+                            return Some((resume, true));
                         }
                         _ => {}
                     }
@@ -961,7 +1013,10 @@ impl App {
                 Some((resume, true))
             }
             "proxy-ping" => {
-                let Some((_, id)) = self.proxy.ping.take_if(|(id, _)| Some(*id) == generation)
+                let Some((_, id, _)) = self
+                    .proxy
+                    .ping
+                    .take_if(|(id, _, _)| Some(*id) == generation)
                 else {
                     return Some((None, false));
                 };
@@ -998,6 +1053,98 @@ fn network_type(kind: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_retry_and_remove_resume_a_paused_session() {
+        let mut app = crate::ui::tests::fixture();
+        let (worker, commands) = TdWorker::test_pair();
+        start(&mut app, &worker, "TG_PROXY");
+        respond(&mut app, &request(&commands), json!({"@type":"error"}));
+        assert!(app.proxy.paused);
+        app.refresh_proxies(&worker);
+        let resume = respond(
+            &mut app,
+            &request(&commands),
+            json!({"@type":"addedProxies","proxies":[saved_proxy(1,7890,true)]}),
+        )
+        .0
+        .unwrap();
+        assert_eq!(resume["@type"], "setNetworkType");
+        assert!(!app.proxy.paused);
+        app.proxy.paused = true;
+        app.ping_selected_proxy(&worker);
+        let ping = request(&commands);
+        app.remove_selected_proxy(&worker);
+        let resume = respond(&mut app, &request(&commands), json!({"@type":"ok"}))
+            .0
+            .unwrap();
+        assert_eq!(resume["@type"], "setNetworkType");
+        assert!(app.proxy.ping.is_none());
+        assert!(!respond(&mut app, &ping, json!({"@type":"seconds","seconds":0.1})).1);
+    }
+    #[test]
+    fn proxy_urls_and_field_pastes_keep_credentials_separate() {
+        let mut app = crate::ui::tests::fixture();
+        app.proxy.open = true;
+        app.proxy.form = Some(ProxyForm::from_parsed(
+            parse_proxy_url("SOCKS5://localhost:9000?x=1#test").unwrap(),
+        ));
+        app.proxy.form.as_mut().unwrap().field = 4;
+        crate::paste_text(&mut app, "pass:1234");
+        let form = app.proxy.form.as_ref().unwrap();
+        assert_eq!(form.password, "pass:1234");
+        assert_eq!(form.server, "localhost");
+        crate::paste_text(
+            &mut app,
+            "TG://SOCKS?server=localhost&port=80&user=a&pass=b#tag",
+        );
+        let form = app.proxy.form.as_ref().unwrap();
+        assert_eq!(form.user_or_secret, "a");
+        assert_eq!(form.password, "b");
+        assert!(form.kind == ProxyKind::Socks5);
+        assert!(!explicit_scheme("2001:db8::1234"));
+        assert!(parse_proxy_url("t.me/socks?server=localhost&port=80").is_some());
+    }
+    #[test]
+    fn credentials_can_be_cleared_manually_or_replaced_from_tg_proxy() {
+        for automatic in [None, Some("TG_PROXY")] {
+            let mut app = crate::ui::tests::fixture();
+            let parsed = parse_proxy_url(if automatic.is_none() {
+                "socks5://127.0.0.1:7890"
+            } else {
+                "socks5://new:pass@127.0.0.1:7890"
+            })
+            .unwrap();
+            let list = app.proxy_list_request(Some(ProxyIntent { parsed, automatic }));
+            let mut old = saved_proxy(1, 7890, true);
+            old["proxy"]["type"]["password"] = json!("old");
+            let edit = respond(
+                &mut app,
+                &list,
+                json!({"@type":"addedProxies","proxies":[old]}),
+            )
+            .0
+            .unwrap();
+            assert_eq!(edit["@type"], "editProxy");
+            assert_eq!(
+                edit["proxy"]["type"]["password"],
+                if automatic.is_none() { "" } else { "pass" }
+            );
+        }
+    }
+    #[test]
+    fn ping_is_replaceable_and_times_out_once() {
+        let mut app = crate::ui::tests::fixture();
+        let (worker, commands) = TdWorker::test_pair();
+        app.proxy.entries = vec![parse_proxy_entry(&saved_proxy(1, 7890, true)).unwrap()];
+        app.ping_selected_proxy(&worker);
+        let old = request(&commands);
+        app.ping_selected_proxy(&worker);
+        assert!(!respond(&mut app, &old, json!({"@type":"seconds","seconds":0.1})).1);
+        let deadline = app.proxy_deadline().unwrap();
+        assert!(app.expire_proxy_connection(deadline));
+        assert!(!app.proxy.entries[0].pinging);
+        assert!(!app.expire_proxy_connection(deadline));
+    }
     use super::*;
 
     #[test]

@@ -266,6 +266,13 @@ impl MediaManager {
         }
     }
 
+    pub fn theme_changed(&mut self) {
+        if self.picker.protocol_type() == ProtocolType::Halfblocks {
+            self.retain_cache(|_, _| false);
+            self.animation_image = None;
+            self.inline_animation_images.fill_with(|| None);
+        }
+    }
     pub fn begin_frame(&mut self) {
         self.frame_pinning = true;
         self.visible.clear();
@@ -348,7 +355,7 @@ impl MediaManager {
                 let mut pixels = image::RgbaImage::new(max_width, max_height);
                 image::imageops::replace(&mut pixels, &image.into_rgba8(), 0, 0);
                 let id = std::process::id().wrapping_shl(8) | 33;
-                let tmux = is_tmux();
+                let tmux = crate::terminal::is_tmux();
                 ratatui_image::protocol::kitty::Kitty::new(
                     image::DynamicImage::ImageRgba8(pixels),
                     canvas,
@@ -357,6 +364,11 @@ impl MediaManager {
                 )
                 .map(Protocol::Kitty)
             } else {
+                let image = if self.picker.protocol_type() == ProtocolType::Halfblocks {
+                    opaque(image)
+                } else {
+                    image
+                };
                 self.picker.new_protocol(image, size, Resize::Fit(None))
             };
             self.animation_image = encoded.ok().map(|image| (file, index, size, image));
@@ -378,6 +390,9 @@ impl MediaManager {
             (u32::from(full_size.width) * u32::from(font.width).max(1)).min(256),
             (u32::from(full_size.height) * u32::from(font.height).max(1)).min(192),
         );
+        if let Some(slot) = self.inline_animations.changed_slot(file, path, bounds) {
+            self.inline_animation_images[slot] = None;
+        }
         let (slot, index) = self.inline_animations.request(file, path, bounds)?;
         if self.inline_animation_images[slot].as_ref().is_none_or(
             |(cached_file, frame, area, _)| {
@@ -394,7 +409,7 @@ impl MediaManager {
                     u32::from(size.width),
                     u32::from(size.height) * 2,
                 ));
-                ratatui_image::protocol::halfblocks::Halfblocks::new(pixels, size)
+                ratatui_image::protocol::halfblocks::Halfblocks::new(opaque(pixels), size)
                     .map(SlicedProtocol::Halfblocks)
             } else if self.is_kitty {
                 let canvas_width = u32::from(size.width) * u32::from(font.width).max(1);
@@ -406,8 +421,13 @@ impl MediaManager {
                     canvas_height,
                 ));
                 let id = std::process::id().wrapping_shl(8) | (34 + slot as u32);
-                ratatui_image::protocol::kitty::Kitty::new(pixels, size, id, is_tmux())
-                    .map(SlicedProtocol::Kitty)
+                ratatui_image::protocol::kitty::Kitty::new(
+                    pixels,
+                    size,
+                    id,
+                    crate::terminal::is_tmux(),
+                )
+                .map(SlicedProtocol::Kitty)
             } else {
                 let canvas_width = u32::from(size.width) * u32::from(font.width).max(1);
                 let canvas_height = u32::from(size.height) * u32::from(font.height).max(1);
@@ -705,8 +725,13 @@ fn prepare(
         decoder
             .set_limits(limits)
             .map_err(|error| error.to_string())?;
-        let image =
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut image =
             image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+        image.apply_orientation(orientation);
+        let (width, height) = (image.width(), image.height());
         let (image, cropped_view) = if picker.protocol_type() == ProtocolType::Halfblocks {
             let (w, h) = bounded_pixels(width, height, 768, 768 * 768);
             let image = if (w, h) == (width, height) {
@@ -789,7 +814,7 @@ fn prepare(
             u32::from(size.width),
             u32::from(size.height) * 2,
         ));
-        let halfblocks = ratatui_image::protocol::halfblocks::Halfblocks::new(pixels, size)
+        let halfblocks = ratatui_image::protocol::halfblocks::Halfblocks::new(opaque(pixels), size)
             .map_err(|error| error.to_string())?;
         let bytes = usize::from(size.width)
             * usize::from(size.height)
@@ -835,15 +860,20 @@ fn prepare(
         canvas_height,
     ));
     if picker.protocol_type() == ProtocolType::Kitty {
-        ratatui_image::protocol::kitty::Kitty::new(pixels, size, kitty_id, is_tmux())
-            .map(|image| {
-                if view.inline {
-                    Encoded::Inline(SlicedProtocol::Kitty(image), bytes)
-                } else {
-                    Encoded::Regular(Protocol::Kitty(image), bytes)
-                }
-            })
-            .map_err(|e| e.to_string())
+        ratatui_image::protocol::kitty::Kitty::new(
+            pixels,
+            size,
+            kitty_id,
+            crate::terminal::is_tmux(),
+        )
+        .map(|image| {
+            if view.inline {
+                Encoded::Inline(SlicedProtocol::Kitty(image), bytes)
+            } else {
+                Encoded::Regular(Protocol::Kitty(image), bytes)
+            }
+        })
+        .map_err(|e| e.to_string())
     } else if view.inline {
         // Already fitted and padded: protocol constructors must not resample.
         SlicedProtocol::new_with_resize(picker, pixels, size, Resize::Crop(None))
@@ -857,10 +887,18 @@ fn prepare(
     }
 }
 
-fn is_tmux() -> bool {
-    std::env::var_os("TMUX").is_some()
-        || std::env::var("TERM").is_ok_and(|s| s.starts_with("tmux"))
-        || std::env::var("TERM_PROGRAM").as_deref() == Ok("tmux")
+fn opaque(image: image::DynamicImage) -> image::DynamicImage {
+    let mut rgba = image.into_rgba8();
+    let background = crate::theme::background_rgb();
+    for pixel in rgba.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for (channel, bg) in pixel.0.iter_mut().zip(background) {
+            *channel =
+                ((u16::from(*channel) * alpha + u16::from(bg) * (255 - alpha) + 127) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    image::DynamicImage::ImageRgba8(rgba)
 }
 
 fn reserve_decoded(decoded: &mut Decoded, incoming: usize) {
@@ -913,7 +951,23 @@ fn bounded_pixels(width: u32, height: u32, edge: u32, pixels: u64) -> (u32, u32)
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    // Large debug-mode encodes can starve each other's worker deadlines
+    // when libtest runs every high-DPI and large-source fixture in parallel.
+    static LARGE_IMAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[test]
+    fn preview_uses_rotated_jpeg_dimensions() {
+        let input = crate::attachments::rotated_fixture();
+        let mut decoded = Decoded::new();
+        let job = Job {
+            key: (1, 10, 10, View::default()),
+            path: input.path.display().to_string(),
+            kitty_id: 0,
+        };
+        prepare(&Picker::halfblocks(), &job, &mut decoded, 0).unwrap();
+        let image = &decoded.back().unwrap().image;
+        assert_eq!((image.width(), image.height()), (4, 8));
+    }
     #[test]
     fn closing_preview_and_switching_chats_release_cache_without_evicting_visible_frames() {
         let path =
@@ -1078,6 +1132,7 @@ mod tests {
 
     #[test]
     fn visible_images_survive_budget_pressure_and_settle_without_reload_loops() {
+        let _guard = LARGE_IMAGE.lock().unwrap_or_else(|err| err.into_inner());
         let path = std::env::temp_dir().join(format!("tg-pinned-{}.png", std::process::id()));
         image::RgbImage::from_pixel(16, 16, image::Rgb([200, 100, 30]))
             .save(&path)
@@ -1164,6 +1219,7 @@ mod tests {
 
     #[test]
     fn large_native_zoom_crops_original_before_downsampling_and_bounds_decoded_bytes() {
+        let _guard = LARGE_IMAGE.lock().unwrap_or_else(|err| err.into_inner());
         let path = std::env::temp_dir().join(format!("tg-zoom-detail-{}.png", std::process::id()));
         image::RgbImage::from_pixel(2048, 2048, image::Rgb([200, 100, 30]))
             .save(&path)
@@ -1199,6 +1255,7 @@ mod tests {
 
     #[test]
     fn native_cache_evicts_by_memory_budget_and_caps_large_font_canvas() {
+        let _guard = LARGE_IMAGE.lock().unwrap_or_else(|err| err.into_inner());
         let path =
             std::env::temp_dir().join(format!("tg-native-budget-{}.png", std::process::id()));
         image::RgbImage::from_fn(96, 96, |x, y| image::Rgb([x as u8, y as u8, 50]))
@@ -1243,6 +1300,7 @@ mod tests {
 
     #[test]
     fn decoded_cache_reduces_large_16_bit_images_to_bounded_rgba8() {
+        let _guard = LARGE_IMAGE.lock().unwrap_or_else(|err| err.into_inner());
         let path =
             std::env::temp_dir().join(format!("tg-decode-budget-{}.png", std::process::id()));
         image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(

@@ -26,16 +26,90 @@ enum Command {
     Clear,
 }
 
+#[derive(Default)]
+struct Pending {
+    commands: VecDeque<Command>,
+    closed: bool,
+}
+#[derive(Default)]
+struct Queue {
+    pending: std::sync::Mutex<Pending>,
+    wake: std::sync::Condvar,
+}
+struct Sender(std::sync::Arc<Queue>, bool);
+struct Receiver(std::sync::Arc<Queue>);
+fn channel(by_chat: bool) -> (Sender, Receiver) {
+    let queue = std::sync::Arc::<Queue>::default();
+    (Sender(queue.clone(), by_chat), Receiver(queue))
+}
+fn enqueue(queue: &mut VecDeque<Command>, command: Command, by_chat: bool) {
+    let key = |c: &Command| match *c {
+        Command::Show { group, chat, .. } | Command::Remove { group, chat } => Some((group, chat)),
+        Command::Clear => None,
+    };
+    if let Some((group, chat)) = key(&command) {
+        queue.retain(|old| key(old).is_none_or(|(g, c)| g != group && (!by_chat || c != chat)));
+    } else {
+        queue.clear();
+    }
+    // The displayed set holds at most 128 groups. Under sustained churn, a
+    // single Clear subsumes every older removal, including in-flight shows.
+    if queue.len() >= 256 {
+        queue.clear();
+        queue.push_back(Command::Clear);
+    }
+    queue.push_back(command);
+}
+impl Sender {
+    fn send(&self, command: Command) -> Result<(), Command> {
+        let mut pending = self.0.pending.lock().unwrap();
+        if pending.closed {
+            return Err(command);
+        }
+        enqueue(&mut pending.commands, command, self.1);
+        self.0.wake.notify_one();
+        Ok(())
+    }
+}
+impl Receiver {
+    fn recv_timeout(&self, timeout: Duration) -> Result<Command, ()> {
+        let pending = self.0.pending.lock().unwrap();
+        let (mut pending, _) = self
+            .0
+            .wake
+            .wait_timeout_while(pending, timeout, |q| q.commands.is_empty() && !q.closed)
+            .unwrap();
+        if let Some(command) = pending.commands.pop_front() {
+            return Ok(command);
+        }
+        // Close under the same lock so concurrent dispatch restarts the worker.
+        pending.closed = true;
+        Err(())
+    }
+}
+impl Drop for Sender {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().closed = true;
+        self.0.wake.notify_one();
+    }
+}
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().closed = true;
+    }
+}
+
 pub struct State {
     pub enabled: bool,
     started: i64,
+    clock_offset: i64,
     seen: VecDeque<(i64, i64)>,
     displayed: VecDeque<(i64, i64, i64)>,
     viewed: Option<i64>,
     backend: Backend,
     terminal_queue: VecDeque<Command>,
     setup_error: Option<String>,
-    worker: Option<std::sync::mpsc::SyncSender<Command>>,
+    worker: Option<Sender>,
     errors: Option<std::sync::mpsc::Receiver<String>>,
     account: String,
     #[cfg(target_os = "linux")]
@@ -52,7 +126,9 @@ impl Default for State {
             && match std::env::var("TG_NOTIFICATIONS").as_deref() {
                 Ok("0") => false,
                 Ok("1") => true,
-                _ => backend.defaults_on(),
+                _ => crate::config::Preferences::load()
+                    .notifications_enabled
+                    .unwrap_or_else(|| backend.defaults_on()),
             };
         Self {
             enabled,
@@ -61,6 +137,7 @@ impl Default for State {
             viewed: None,
             terminal_queue: VecDeque::new(),
             started: timestamp(),
+            clock_offset: 0,
             seen: VecDeque::new(),
             displayed: VecDeque::new(),
             worker: None,
@@ -121,6 +198,18 @@ impl State {
     }
 
     pub fn update(&mut self, update: &Value, store: &Store, ready: bool) {
+        if let Some(server) = (if update["@type"] == "updateOption" && update["name"] == "unix_time"
+        {
+            update["value"]["value"].as_i64()
+        } else if update["@extra"] == "notification-clock" {
+            update["value"].as_i64()
+        } else {
+            None
+        })
+        .filter(|t| *t > 0)
+        {
+            self.clock_offset = server.saturating_sub(timestamp());
+        }
         if ready {
             if self.enabled
                 && self.backend == Backend::Native
@@ -169,14 +258,15 @@ impl State {
             return vec![];
         };
         let mut commands = vec![];
-        if let Some((_, last, _)) = self.displayed.iter().find(|(id, _, _)| *id == group)
-            && update["removed_notification_ids"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id.as_i64() == Some(*last)))
-        {
-            self.displayed.retain(|(id, _, _)| *id != group);
-            commands.push(Command::Remove { group, chat });
-        }
+        let removed = self
+            .displayed
+            .iter()
+            .find(|(id, _, _)| *id == group)
+            .is_some_and(|(_, last, _)| {
+                update["removed_notification_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_i64() == Some(*last)))
+            });
         let is_mention = update["type"]["@type"].as_str() == Some("notificationGroupTypeMentions");
         let total_count = update["total_count"].as_i64().unwrap_or(0).max(0);
         let sound_id = update["notification_sound_id"]
@@ -204,8 +294,8 @@ impl State {
             let date = notification["date"].as_i64().unwrap_or(0);
             if self.viewed == Some(chat)
                 || latest.is_some()
-                || date < self.started
-                || now.saturating_sub(date) > 120
+                || date < self.started.saturating_add(self.clock_offset)
+                || now.saturating_add(self.clock_offset).saturating_sub(date) > 120
             {
                 continue;
             }
@@ -227,6 +317,10 @@ impl State {
                 }
                 _ => continue,
             }
+        }
+        if removed && latest.is_none() {
+            self.displayed.retain(|(id, _, _)| *id != group);
+            commands.push(Command::Remove { group, chat });
         }
         if let Some((id, is_silent, payload)) = latest {
             let by_chat = self.backend.replaces_by_chat();
@@ -291,41 +385,23 @@ impl State {
     }
 
     fn dispatch(&mut self, command: Command) {
-        use std::sync::mpsc::{self, TrySendError};
+        use std::sync::mpsc;
         if self.backend == Backend::Off {
             return;
         }
         if matches!(self.backend, Backend::Terminal(_)) {
-            let target = |command: &Command| match *command {
-                Command::Show { group, chat, .. } | Command::Remove { group, chat } => {
-                    Some((group, chat))
-                }
-                Command::Clear => None,
-            };
-            let pending = target(&command);
-            self.terminal_queue
-                .retain(|old| match (target(old), pending) {
-                    (Some((old_group, old_chat)), Some((group, chat))) => {
-                        old_group != group && old_chat != chat
-                    }
-                    (Some(_), None) | (None, None) => false,
-                    (None, Some(_)) => true,
-                });
-            if self.terminal_queue.len() == 16 {
-                self.terminal_queue.pop_front();
-            }
-            self.terminal_queue.push_back(command);
+            enqueue(&mut self.terminal_queue, command, true);
             return;
         }
         let command = if let Some(worker) = &self.worker {
-            match worker.try_send(command) {
-                Ok(()) | Err(TrySendError::Full(_)) => return,
-                Err(TrySendError::Disconnected(command)) => command,
+            match worker.send(command) {
+                Ok(()) => return,
+                Err(command) => command,
             }
         } else {
             command
         };
-        let (sender, receiver) = mpsc::sync_channel(16);
+        let (sender, receiver) = channel(self.backend.replaces_by_chat());
         let (errors, error_receiver) = mpsc::sync_channel(1);
         let thread_errors = errors.clone();
         let account = self.account.clone();
@@ -367,7 +443,7 @@ impl State {
             self.errors = Some(error_receiver);
             return;
         }
-        let _ = sender.try_send(command);
+        let _ = sender.send(command);
         self.worker = Some(sender);
         self.errors = Some(error_receiver);
     }
@@ -421,8 +497,8 @@ pub fn test_notification() -> Result<&'static str, String> {
         }
         Backend::Hook(argv) => transport::run_hook(&argv, &command, Duration::from_secs(2))?,
         Backend::Native => {
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            sender.send(command).map_err(|e| e.to_string())?;
+            let (sender, receiver) = channel(false);
+            sender.send(command).map_err(|_| "通知队列已关闭")?;
             drop(sender);
             #[cfg(target_os = "linux")]
             native::run(receiver, "teleaf-test", &Default::default())?;
@@ -506,10 +582,11 @@ fn masked_formatted_text(value: &Value, limit: usize) -> String {
         return clean(raw, limit);
     };
     let mut spoiler_ranges: Vec<(usize, usize)> = Vec::new();
-    for entity in entities.iter().take(64) {
-        if entity.pointer("/type/@type").and_then(Value::as_str) != Some("textEntityTypeSpoiler") {
-            continue;
-        }
+    for entity in entities
+        .iter()
+        .filter(|e| e["type"]["@type"] == "textEntityTypeSpoiler")
+        .take(64)
+    {
         let offset = entity["offset"].as_u64().unwrap_or(0) as usize;
         let len = entity["length"].as_u64().unwrap_or(0) as usize;
         if len > 0 {
@@ -735,7 +812,7 @@ mod native;
 mod native;
 #[cfg(not(any(windows, target_os = "linux")))]
 mod native {
-    pub(super) fn run(_: std::sync::mpsc::Receiver<super::Command>, _: &str) -> Result<(), String> {
+    pub(super) fn run(_: super::Receiver, _: &str) -> Result<(), String> {
         Err("这个平台暂不支持桌面通知".into())
     }
 }
@@ -745,6 +822,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn withdrawals_survive_saturation_and_group_updates_replace_atomically() {
+        let (sender, receiver) = channel(false);
+        for group in 1..=90 {
+            sender.send(Command::Remove { group, chat: 5 }).unwrap();
+        }
+        for group in 1..=90 {
+            assert!(
+                matches!(receiver.recv_timeout(Duration::ZERO),Ok(Command::Remove{group:g,..}) if g==group)
+            );
+        }
+        let (mut state, store, mut update) = fixture();
+        state.clock_offset = -500;
+        state.started += 500;
+        assert_eq!(state.commands(&update, &store, 610).len(), 1);
+        update["removed_notification_ids"] = json!([1]);
+        update["added_notifications"][0]["id"] = json!(2);
+        assert!(matches!(
+            state.commands(&update, &store, 610).as_slice(),
+            [Command::Show { .. }]
+        ));
+    }
     #[test]
     fn state_starts_without_notification_worker() {
         let state = State::default();

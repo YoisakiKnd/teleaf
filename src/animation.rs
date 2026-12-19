@@ -2,7 +2,7 @@
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage, codecs::gif::GifDecoder};
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -138,7 +138,9 @@ impl Player {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
             // Discard a result that already arrived, or cancel the worker's next frame.
-            let _ = job.result.try_recv();
+            if !matches!(job.result.try_recv(), Err(TryRecvError::Empty)) {
+                self.job = None;
+            }
         }
         self.target = None;
         self.frames = None;
@@ -255,6 +257,7 @@ impl Drop for Player {
 pub struct InlinePool {
     slots: [Player; MAX_INLINE_SLOTS],
     seen: [bool; MAX_INLINE_SLOTS],
+    deferred: Vec<(i32, String, (u32, u32))>,
 }
 
 impl Default for InlinePool {
@@ -264,12 +267,14 @@ impl Default for InlinePool {
                 Player::with_limits(INLINE_SLOT_BUDGET, INLINE_MAX_FRAMES)
             }),
             seen: [false; MAX_INLINE_SLOTS],
+            deferred: Vec::new(),
         }
     }
 }
 
 impl InlinePool {
     pub fn begin_frame(&mut self) {
+        self.deferred.clear();
         self.seen = [false; MAX_INLINE_SLOTS];
     }
 
@@ -287,9 +292,14 @@ impl InlinePool {
         } else if let Some(index) = self.slots.iter().position(|slot| !slot.is_requested()) {
             index
         } else {
-            let index = self.seen.iter().position(|seen| !*seen)?;
-            self.slots[index].stop();
-            index
+            // Earlier rows may be new when scrolling upward. Keep the old slots
+            // until all visible rows have had a chance to claim them.
+            if self.deferred.len() < MAX_INLINE_SLOTS
+                && !self.deferred.iter().any(|(id, ..)| *id == file)
+            {
+                self.deferred.push((file, path.to_owned(), bounds));
+            }
+            return None;
         };
         self.seen[slot_index] = true;
         let allow_spawn = self.active_decodes() < MAX_INLINE_DECODES;
@@ -299,6 +309,13 @@ impl InlinePool {
             .map(|frame| (slot_index, frame))
     }
 
+    pub fn changed_slot(&self, file: i32, path: &str, bounds: (u32, u32)) -> Option<usize> {
+        self.slots.iter().position(|s| {
+            s.target.as_ref().is_some_and(|t| {
+                t.file == file && (t.path != Path::new(path) || t.bounds != bounds)
+            })
+        })
+    }
     pub fn image(&self, slot: usize) -> Option<DynamicImage> {
         self.slots.get(slot)?.image()
     }
@@ -311,12 +328,16 @@ impl InlinePool {
                 evicted.push(index);
             }
         }
+        for (&index, (file, path, bounds)) in evicted.iter().zip(self.deferred.drain(..)) {
+            self.slots[index].request_with_spawn(file, &path, bounds, false);
+        }
         self.kick_pending();
         evicted
     }
 
     pub fn stop_all(&mut self) -> bool {
         let mut stopped = false;
+        self.deferred.clear();
         self.seen = [false; MAX_INLINE_SLOTS];
         for slot in &mut self.slots {
             if slot.is_requested() {
@@ -416,7 +437,7 @@ fn decode_gif(target: &Target, cancel: &AtomicBool) -> Result<Frames, &'static s
         .take(frame_limit(size, target.budget, target.max_frames))
     {
         if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            break;
+            return Err(ERROR);
         }
         let frame = frame.map_err(|_| ERROR)?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
@@ -441,7 +462,7 @@ fn decode_gif(target: &Target, cancel: &AtomicBool) -> Result<Frames, &'static s
             duration: Duration::from_millis(duration),
         });
     }
-    if frames.is_empty() {
+    if frames.is_empty() || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
         Err(ERROR)
     } else {
         Ok(Frames { size, frames })
@@ -500,7 +521,7 @@ fn decode_video(
     let size @ (width, height) = target.bounds;
     let limit = frame_limit(size, target.budget, target.max_frames);
     let filter = format!(
-        "fps={FRAMERATE},scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+        "fps={FRAMERATE},scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba"
     );
     let mut child = Command::new(program)
         .args([
@@ -531,7 +552,9 @@ fn decode_video(
             "-threads",
             "1",
             "-f",
-            "rawvideo",
+            "image2pipe",
+            "-c:v",
+            "pam",
             "-pix_fmt",
             "rgba",
             "pipe:1",
@@ -541,21 +564,55 @@ fn decode_video(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| ERROR)?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let frame_size = frame_bytes(size);
+    let stdout = child.stdout.take().expect("piped stdout");
+    // PAM frames carry their fitted dimensions, so letterboxing need not occupy
+    // the frame budget. Only accept bounded, fixed-size RGBA frames from ffmpeg.
     let reader = thread::spawn(move || {
         let mut frames = Vec::with_capacity(limit);
+        let mut actual = None;
+        let mut stream = BufReader::new(stdout);
         for _ in 0..limit {
-            let mut rgba = vec![0; frame_size].into_boxed_slice();
-            if stdout.read_exact(&mut rgba).is_err() {
+            if stream.fill_buf().ok()?.is_empty() {
                 break;
             }
+            let mut header = String::new();
+            while !header.ends_with("ENDHDR\n") {
+                if (&mut stream)
+                    .take(256_u64.checked_sub(header.len() as u64)?)
+                    .read_line(&mut header)
+                    .ok()?
+                    == 0
+                {
+                    return None;
+                }
+            }
+            let mut lines = header.lines();
+            if lines.next()? != "P7" {
+                return None;
+            }
+            let w = lines.next()?.strip_prefix("WIDTH ")?.parse::<u32>().ok()?;
+            let h = lines.next()?.strip_prefix("HEIGHT ")?.parse::<u32>().ok()?;
+            if w == 0
+                || h == 0
+                || w > width
+                || h > height
+                || actual.is_some_and(|s| s != (w, h))
+                || lines.next()? != "DEPTH 4"
+            {
+                return None;
+            }
+            actual = Some((w, h));
+            let mut rgba = vec![0; frame_bytes((w, h))].into_boxed_slice();
+            stream.read_exact(&mut rgba).ok()?;
             frames.push(Frame {
                 rgba,
                 duration: Duration::from_millis(1000 / FRAMERATE),
             });
         }
-        frames
+        Some(Frames {
+            size: actual?,
+            frames,
+        })
     });
     let deadline = Instant::now() + DECODE_TIMEOUT;
     let success = loop {
@@ -573,8 +630,8 @@ fn decode_video(
         let _ = child.wait();
     }
     let frames = reader.join().map_err(|_| ERROR)?;
-    if success && !frames.is_empty() {
-        Ok(Frames { size, frames })
+    if success {
+        frames.ok_or(ERROR)
     } else {
         Err(ERROR)
     }
@@ -655,6 +712,60 @@ pub(crate) mod tests {
         assert!(pool.deadline().is_none());
     }
 
+    #[test]
+    fn upward_scroll_retains_intersecting_slots() {
+        let mut pool = InlinePool::default();
+        for id in 1..=4 {
+            pool.request(id, "unused", (2, 2));
+        }
+        pool.finish_frame();
+        pool.begin_frame();
+        for id in 0..=3 {
+            pool.request(id, "unused", (2, 2));
+        }
+        assert_eq!(pool.finish_frame(), vec![3]);
+        assert_eq!(
+            pool.slots
+                .each_ref()
+                .map(|p| p.target.as_ref().unwrap().file),
+            [1, 2, 3, 0]
+        );
+    }
+    #[test]
+    fn ffmpeg_keeps_fitted_frame_dimensions() {
+        let Some(program) = find_ffmpeg() else { return };
+        let (file, stream) = crate::clipboard::temporary_file("mp4").unwrap();
+        drop(stream);
+        if !Command::new(&program)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=64x32:d=0.3",
+                "-c:v",
+                "mpeg4",
+                "-y",
+            ])
+            .arg(&file.path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+        let target = Target {
+            file: 1,
+            path: file.path.clone(),
+            bounds: (32, 32),
+            budget: FRAME_BUDGET,
+            max_frames: MAX_FRAMES,
+        };
+        let result = decode_video(Some(&program), &target, &AtomicBool::default()).unwrap();
+        assert_eq!(result.size, (32, 16));
+        assert!(!result.frames.is_empty());
+    }
     #[test]
     fn missing_ffmpeg_provides_static_fallback_hint() {
         let target = Target {

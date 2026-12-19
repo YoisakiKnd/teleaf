@@ -11,8 +11,7 @@ for width, height in [(110, 40), (80, 24)]:
     with tempfile.TemporaryDirectory(prefix='tg-quick-messages-') as folder:
         terminal = Terminal(folder, args=('--demo',), width=width, height=height)
         try:
-            terminal.wait('离线演示')
-            terminal.read(.4)
+            terminal.wait_demo_ready()
             terminal.click(10, 3)
             terminal.wait('点击输入框，再点击发送。')
             terminal.read(.4)
@@ -24,7 +23,7 @@ for width, height in [(110, 40), (80, 24)]:
             terminal.wait('消息操作')
             terminal.send(b'S')
             terminal.wait('已收藏到收藏夹')  # Cached Saved Messages chat ID
-            terminal.click(width - 25, height - 4)
+            terminal.click(width - 25, height - 2)
             terminal.paste('draft-survives-SD')
             terminal.send(b'\t\r')  # Browse selected message with an unsent draft
             terminal.wait('消息操作')
@@ -32,7 +31,7 @@ for width, height in [(110, 40), (80, 24)]:
             terminal.wait('已复读到当前会话')
             terminal.send(b'\x1b')
             terminal.read(.2)
-            terminal.click(width - 25, height - 4)
+            terminal.click(width - 25, height - 3)
             terminal.send(b'\r')
             assert b'draft-survives-SD' in terminal.read(.6), 'Quick action lost composer draft'
             assert not (Path(folder) / 'config.json').exists(), 'Demo touched account configuration'

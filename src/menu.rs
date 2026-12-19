@@ -17,7 +17,9 @@ pub enum Scope {
 #[derive(Clone, Copy, Default)]
 pub struct Permissions {
     pub edit: bool,
-    pub delete: bool,
+    pub pin: bool,
+    pub delete_for_all: bool,
+    pub delete_for_self: bool,
     pub forward: bool,
     pub copy: bool,
 }
@@ -44,6 +46,66 @@ pub struct Item {
 }
 
 const CHAT: &[Item] = &[
+    Item {
+        action: Action::Saved,
+        label: "打开收藏夹",
+        key: '\0',
+    },
+    Item {
+        action: Action::Archive,
+        label: "归档会话",
+        key: '\0',
+    },
+    Item {
+        action: Action::MarkUnread,
+        label: "标为未读",
+        key: '\0',
+    },
+    Item {
+        action: Action::MuteDuration,
+        label: "定时静音",
+        key: '\0',
+    },
+    Item {
+        action: Action::Join,
+        label: "加入群组或频道",
+        key: '\0',
+    },
+    Item {
+        action: Action::Leave,
+        label: "退出群组",
+        key: '\0',
+    },
+    Item {
+        action: Action::Block,
+        label: "屏蔽用户",
+        key: '\0',
+    },
+    Item {
+        action: Action::Silent,
+        label: "静音发送",
+        key: '\0',
+    },
+    Item {
+        label: "切换聊天分组",
+        key: 'F',
+        action: Action::Folders,
+    },
+    Item {
+        label: "静音/取消静音",
+        key: 'M',
+        action: Action::ToggleMute,
+    },
+    Item {
+        label: "置顶/取消置顶",
+        key: 'P',
+        action: Action::TogglePin,
+    },
+    Item {
+        label: "查看置顶消息",
+        key: 'p',
+        action: Action::JumpToPinned,
+    },
     Item {
         label: "写消息",
         key: 'i',
@@ -92,9 +154,74 @@ const CHAT: &[Item] = &[
 ];
 const MESSAGE: &[Item] = &[
     Item {
+        label: "保存 GIF 到常用",
+        key: '\0',
+        action: Action::SaveGif,
+    },
+    Item {
+        label: "查看贴纸包",
+        key: '\0',
+        action: Action::StickerPack,
+    },
+    Item {
+        label: "显示/隐藏剧透",
+        key: ' ',
+        action: Action::ToggleSpoiler,
+    },
+    Item {
         label: "回复消息",
         key: 'r',
         action: Action::Reply,
+    },
+    Item {
+        action: Action::Poll,
+        label: "投票 / 查看选项",
+        key: '\0',
+    },
+    Item {
+        action: Action::PinMessage,
+        label: "置顶消息",
+        key: '\0',
+    },
+    Item {
+        action: Action::UnpinMessage,
+        label: "取消置顶",
+        key: '\0',
+    },
+    Item {
+        action: Action::CopyLink,
+        label: "复制消息链接",
+        key: '\0',
+    },
+    Item {
+        action: Action::AlbumForward,
+        label: "转发整个相册",
+        key: '\0',
+    },
+    Item {
+        action: Action::AlbumDelete,
+        label: "删除整个相册",
+        key: '\0',
+    },
+    Item {
+        action: Action::AlbumSave,
+        label: "收藏整个相册",
+        key: '\0',
+    },
+    Item {
+        action: Action::AlbumExport,
+        label: "保存整个相册",
+        key: '\0',
+    },
+    Item {
+        label: "查看评论串",
+        key: 'C',
+        action: Action::CommentThread,
+    },
+    Item {
+        label: "跳转到引用消息",
+        key: 'J',
+        action: Action::JumpToQuote,
     },
     Item {
         label: "在聊天中定位",
@@ -115,16 +242,6 @@ const MESSAGE: &[Item] = &[
         label: "多选消息",
         key: 'V',
         action: Action::ToggleMultiSelect,
-    },
-    Item {
-        label: "快速收藏到收藏夹",
-        key: 'S',
-        action: Action::SaveMessage,
-    },
-    Item {
-        label: "复读到当前会话",
-        key: 'D',
-        action: Action::Repeat,
     },
     Item {
         label: "复制文字",
@@ -157,7 +274,17 @@ const MESSAGE: &[Item] = &[
         action: Action::Retry,
     },
     Item {
-        label: "编辑文字",
+        label: "快速收藏到收藏夹",
+        key: 'S',
+        action: Action::SaveMessage,
+    },
+    Item {
+        label: "复读到当前会话",
+        key: 'D',
+        action: Action::Repeat,
+    },
+    Item {
+        label: "编辑文字或说明",
         key: 'e',
         action: Action::Edit,
     },
@@ -167,7 +294,7 @@ const MESSAGE: &[Item] = &[
         action: Action::Forward,
     },
     Item {
-        label: "为双方删除",
+        label: "删除消息",
         key: 'd',
         action: Action::Delete,
     },
@@ -183,7 +310,9 @@ pub fn permissions(app: &App) -> Option<Permissions> {
     if app.demo {
         return Some(Permissions {
             edit: message.outgoing,
-            delete: true,
+            pin: true,
+            delete_for_all: true,
+            delete_for_self: true,
             forward: true,
             copy: true,
         });
@@ -200,53 +329,123 @@ pub fn items(app: &App) -> impl Iterator<Item = Item> + '_ {
         Scope::Message { .. } => MESSAGE,
         Scope::Selection => SELECTION,
     };
-    entries.iter().copied().filter(|item| {
-        if let Scope::Message { chat, message } = app.menu_scope
-            && (Some(chat) != app.store.active_chat || Some(message) != app.selected_message)
-        {
-            return false;
-        }
-        let message = app.selected_message();
-        match item.action {
-            Action::ClearMentions => app
-                .store
-                .active_chat
-                .and_then(|id| app.store.chat(id))
-                .is_some_and(|chat| chat.mention_count > 0),
-            Action::Copy => {
-                crate::selection::active(app) || message.is_some_and(|m| !m.text.is_empty())
+    let chat = app.store.active_chat.and_then(|id| app.store.chat(id));
+    entries
+        .iter()
+        .copied()
+        .map(move |mut item| {
+            if let Some(c) = chat {
+                item.label = match item.action {
+                    Action::Archive if app.store.archived(c.id) => "取消归档",
+                    Action::MarkUnread if c.is_marked_as_unread || c.unread > 0 => "标为已读",
+                    Action::Block if c.blocked => "取消屏蔽",
+                    Action::Leave if c.is_channel => "取消订阅频道",
+                    Action::Silent if app.silent_send => "关闭静音发送",
+                    _ => item.label,
+                };
             }
-            Action::Preview | Action::OpenExternal => message.is_some_and(|m| m.media.is_some()),
-            Action::SaveFileAs => message
-                .and_then(|m| m.media.as_ref())
-                .and_then(|media| media.detail_file().1)
-                .is_some(),
-            Action::Retry => message.is_some_and(|m| m.retryable()),
-            Action::Edit => {
-                message.is_some_and(|m| m.info.text_message && m.media.is_none())
-                    && permissions(app).is_some_and(|p| p.edit)
+            item
+        })
+        .filter(move |item| {
+            if let Scope::Message { chat, message } = app.menu_scope
+                && (Some(chat) != app.store.active_chat || Some(message) != app.selected_message)
+            {
+                return false;
             }
-            Action::Delete => permissions(app).is_some_and(|p| p.delete),
-            Action::Forward => permissions(app).is_some_and(|p| p.forward),
-            Action::SaveMessage => {
-                crate::quick_message::eligible(app) && permissions(app).is_some_and(|p| p.forward)
+            let message = app.selected_message();
+            match item.action {
+                Action::Saved => true,
+                Action::SaveGif => message.is_some_and(|m| {
+                    m.info.extras().set_id == 0
+                        && m.media.as_ref().is_some_and(|media| {
+                            media.kind == crate::store::MediaKind::Animation
+                                && media.detail_file().0 > 0
+                        })
+                }),
+                Action::StickerPack => message.is_some_and(|m| m.info.extras().set_id != 0),
+                Action::Join | Action::Leave => matches!(
+                    chat.and_then(|c| c.peer),
+                    Some(
+                        crate::store::ChatPeer::BasicGroup(_)
+                            | crate::store::ChatPeer::Supergroup(_)
+                    )
+                ),
+                Action::Block => matches!(
+                    chat.and_then(|c| c.peer),
+                    Some(crate::store::ChatPeer::Private(_))
+                ),
+                Action::Poll => message.is_some_and(|m| m.poll().is_some()),
+                Action::CopyLink => matches!(
+                    chat.and_then(|c| c.peer),
+                    Some(crate::store::ChatPeer::Supergroup(_))
+                ),
+                Action::PinMessage | Action::UnpinMessage => {
+                    permissions(app).is_some_and(|p| p.pin)
+                        && message
+                            .is_some_and(|m| m.info.pinned == (item.action == Action::UnpinMessage))
+                }
+                Action::AlbumForward
+                | Action::AlbumDelete
+                | Action::AlbumSave
+                | Action::AlbumExport => {
+                    app.multi_select.is_empty()
+                        && message.is_some_and(|m| m.info.media_album_id != 0)
+                }
+                Action::ToggleSpoiler => message.is_some_and(crate::store::Message::has_spoiler),
+                Action::JumpToPinned => app.pinned_target().is_some(),
+                Action::JumpToQuote => app.quote_target().is_some(),
+                Action::CommentThread => {
+                    message.is_some_and(|m| m.info.can_get_thread) && app.active_thread.is_none()
+                }
+                Action::Folders => true,
+                Action::ClearMentions => app
+                    .store
+                    .active_chat
+                    .and_then(|id| app.store.chat(id))
+                    .is_some_and(|chat| chat.mention_count > 0),
+                Action::Copy => {
+                    crate::selection::active(app) || message.is_some_and(|m| !m.text.is_empty())
+                }
+                Action::Preview | Action::OpenExternal => {
+                    message.is_some_and(|m| m.media.is_some())
+                }
+                Action::SaveFileAs => message
+                    .and_then(|m| m.media.as_ref())
+                    .and_then(|media| media.detail_file().1)
+                    .is_some(),
+                Action::Retry => message.is_some_and(|m| m.retryable()),
+                Action::Edit => {
+                    message.is_some_and(|m| m.editable_text())
+                        && permissions(app).is_some_and(|p| p.edit)
+                }
+                Action::Delete => {
+                    permissions(app).is_some_and(|p| p.delete_for_self || p.delete_for_all)
+                }
+                Action::Forward => permissions(app).is_some_and(|p| p.forward),
+                Action::SaveMessage => {
+                    crate::quick_message::eligible(app)
+                        && permissions(app).is_some_and(|p| p.forward)
+                }
+                Action::Repeat => {
+                    crate::quick_message::eligible(app) && permissions(app).is_some_and(|p| p.copy)
+                }
+                Action::Reply | Action::React | Action::ToggleMultiSelect => message.is_some(),
+                Action::JumpToMessage => app.show_search && message.is_some(),
+                Action::OpenMessageLink => {
+                    message.is_some_and(|m| !m.links_and_mentions().is_empty())
+                }
+                Action::InlineButtons => {
+                    message.is_some_and(|m| m.inline_buttons().next().is_some())
+                }
+                Action::QuoteBack => app.quote_back.is_some(),
+                Action::ClearSearch => app.show_search,
+                Action::QuickSwitch => true,
+                _ => app.store.active_chat.is_some(),
             }
-            Action::Repeat => {
-                crate::quick_message::eligible(app) && permissions(app).is_some_and(|p| p.copy)
-            }
-            Action::Reply | Action::React | Action::ToggleMultiSelect => message.is_some(),
-            Action::JumpToMessage => app.show_search && message.is_some(),
-            Action::OpenMessageLink => message.is_some_and(|m| !m.links_and_mentions().is_empty()),
-            Action::InlineButtons => message.is_some_and(|m| m.inline_buttons().next().is_some()),
-            Action::QuoteBack => app.quote_back.is_some(),
-            Action::ClearSearch => app.show_search,
-            Action::QuickSwitch => true,
-            _ => app.store.active_chat.is_some(),
-        }
-    })
+        })
 }
 
-fn query(app: &mut App, worker: &TdWorker, pending: Option<Action>) {
+pub(crate) fn query(app: &mut App, worker: &TdWorker, pending: Option<Action>) {
     let (Some(chat), Some(message)) = (app.store.active_chat, app.selected_message) else {
         return;
     };
@@ -303,6 +502,13 @@ pub fn receive(app: &mut App, value: &Value) -> Option<bool> {
     if extra["kind"].as_str() != Some("message-properties") {
         return None;
     }
+    if close_stale(app) {
+        return Some(true);
+    }
+    let highlighted = app
+        .action_menu
+        .and_then(|i| items(app).nth(i))
+        .map(|item| item.action);
     let Some(check) = app.message_check.as_mut() else {
         return Some(false);
     };
@@ -316,22 +522,43 @@ pub fn receive(app: &mut App, value: &Value) -> Option<bool> {
     }
     if value["@type"] == "messageProperties" {
         check.value = Some(Permissions {
+            pin: value["can_be_pinned"] == true,
             edit: value["can_be_edited"].as_bool().unwrap_or(false),
-            delete: value["can_be_deleted_for_all_users"]
+            delete_for_self: value["can_be_deleted_only_for_self"] == true,
+            delete_for_all: value["can_be_deleted_for_all_users"]
                 .as_bool()
                 .unwrap_or(false),
             forward: value["can_be_forwarded"].as_bool().unwrap_or(false),
             copy: value["can_be_copied"].as_bool().unwrap_or(false),
         });
     } else {
-        check.value = Some(Permissions::default());
-        check.pending = None;
+        app.message_check = None;
         app.notice = Some("无法读取消息权限，请重新打开菜单重试".into());
+    }
+    if let Some(action) = highlighted {
+        let index = items(app).position(|item| item.action == action);
+        app.action_menu = index;
     }
     Some(true)
 }
 
+pub fn close_stale(app: &mut App) -> bool {
+    if let Scope::Message { chat, message } = app.menu_scope
+        && app.action_menu.is_some()
+        && (Some(chat), Some(message)) != (app.store.active_chat, app.selected_message)
+    {
+        app.action_menu = None;
+        app.message_check = None;
+        app.quick_message.cancel_preparation();
+        return true;
+    }
+    false
+}
+
 pub fn invalidate(app: &mut App, value: &Value) -> bool {
+    if close_stale(app) {
+        return true;
+    }
     let Some(check) = &app.message_check else {
         return false;
     };
@@ -340,7 +567,7 @@ pub fn invalidate(app: &mut App, value: &Value) -> bool {
         "updateMessageContent" | "updateMessageEdited" => {
             same_chat && value["message_id"].as_i64() == Some(check.message)
         }
-        "updateDeleteMessages" => {
+        "updateDeleteMessages" if value["from_cache"] != true => {
             same_chat
                 && value["message_ids"]
                     .as_array()
@@ -351,12 +578,15 @@ pub fn invalidate(app: &mut App, value: &Value) -> bool {
             value["message"]["chat_id"].as_i64() == Some(check.chat)
                 && value["old_message_id"].as_i64() == Some(check.message)
         }
-        "updateSupergroup" | "updateSupergroupFullInfo" => true,
+        "updateSupergroup" | "updateSupergroupFullInfo" => {
+            matches!(app.store.chat(check.chat).and_then(|chat|chat.peer),Some(crate::store::ChatPeer::Supergroup(id)) if Some(id)==value["supergroup"]["id"].as_i64().or_else(||value["supergroup_id"].as_i64()))
+        }
         _ => false,
     };
     if !affected {
         return false;
     }
+    app.quick_message.cancel_preparation();
     let pending = check.pending.is_some();
     app.message_check = None;
     let visible = app.action_menu.is_some() && matches!(app.menu_scope, Scope::Message { .. });
@@ -368,6 +598,12 @@ pub fn invalidate(app: &mut App, value: &Value) -> bool {
 }
 
 pub fn complete_pending(app: &mut App, worker: &TdWorker) -> bool {
+    if app.has_overlay() || app.input_mode != crate::InputMode::Off {
+        if let Some(check) = &mut app.message_check {
+            check.cancel_pending();
+        }
+        return false;
+    }
     let pending = app.message_check.as_mut().and_then(|check| {
         (check.value.is_some()
             && Some(check.chat) == app.store.active_chat
@@ -381,7 +617,13 @@ pub fn complete_pending(app: &mut App, worker: &TdWorker) -> bool {
 pub fn authorize(app: &mut App, worker: &TdWorker, action: Action) -> bool {
     if !matches!(
         action,
-        Action::Edit | Action::Delete | Action::Forward | Action::SaveMessage | Action::Repeat
+        Action::PinMessage
+            | Action::UnpinMessage
+            | Action::Edit
+            | Action::Delete
+            | Action::Forward
+            | Action::SaveMessage
+            | Action::Repeat
     ) {
         return true;
     }
@@ -394,7 +636,8 @@ pub fn authorize(app: &mut App, worker: &TdWorker, action: Action) -> bool {
     if let Some(permissions) = permissions(app) {
         if match action {
             Action::Edit => permissions.edit,
-            Action::Delete => permissions.delete,
+            Action::PinMessage | Action::UnpinMessage => permissions.pin,
+            Action::Delete => permissions.delete_for_self || permissions.delete_for_all,
             Action::Forward | Action::SaveMessage => permissions.forward,
             Action::Repeat => permissions.copy,
             _ => false,
@@ -426,6 +669,47 @@ pub fn execute(app: &mut App, worker: &TdWorker, action: Action) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asynchronous_permissions_preserve_cursor_and_ignore_other_groups() {
+        let mut app = crate::ui::tests::fixture();
+        app.demo = false;
+        let (worker, requests) = TdWorker::test_pair();
+        open_message(&mut app, &worker);
+        let check = request(&requests);
+        let i = items(&app)
+            .position(|item| item.action == Action::Copy)
+            .unwrap();
+        app.action_menu = Some(i);
+        assert!(!invalidate(
+            &mut app,
+            &json!({"@type":"updateSupergroup","supergroup":{"id":888}})
+        ));
+        let mut props = response(&check, true, true, true);
+        props["can_be_copied"] = json!(true);
+        receive(&mut app, &props);
+        assert_eq!(
+            items(&app).nth(app.action_menu.unwrap()).unwrap().action,
+            Action::Copy
+        );
+        app.message_check = None;
+        app.selected_message = Some(1);
+        assert!(invalidate(&mut app, &Value::Null));
+        assert!(app.action_menu.is_none());
+    }
+    #[test]
+    fn self_only_delete_submits_without_revoke() {
+        let mut app = crate::ui::tests::fixture();
+        app.demo = false;
+        let (worker, requests) = TdWorker::test_pair();
+        interaction::perform(&mut app, &worker, Action::Delete);
+        let check = request(&requests);
+        let mut props = response(&check, false, false, false);
+        props["can_be_deleted_only_for_self"] = json!(true);
+        receive(&mut app, &props);
+        assert!(complete_pending(&mut app, &worker));
+        interaction::perform(&mut app, &worker, Action::Confirm);
+        assert_eq!(request(&requests)["revoke"], false);
+    }
     use super::*;
     use crate::{
         InputMode,
@@ -553,7 +837,9 @@ mod tests {
         ));
         assert!(!app.auth.is_error);
         assert!(app.notice.as_deref().unwrap().contains("权限"));
-        assert!(!permissions(&app).unwrap().delete);
+        assert!(permissions(&app).is_none());
+        interaction::perform(&mut app, &worker, Action::Delete);
+        assert_eq!(request(&requests)["@type"], "getMessageProperties");
     }
 
     #[test]
@@ -568,7 +854,7 @@ mod tests {
             &mut app,
             &json!({"@type":"updateChatPermissions","chat_id":999})
         ));
-        assert!(permissions(&app).unwrap().delete);
+        assert!(permissions(&app).unwrap().delete_for_all);
         app.apply(TdEvent::Update(
             json!({"@type":"updateChatPermissions","chat_id":1}),
         ));

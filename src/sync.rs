@@ -9,9 +9,23 @@ use crate::store::{ChatList, ChatPeer, MessageScope};
 use crate::{App, InputMode, TdWorker, actions, send_request};
 
 type Response = (Option<Value>, bool);
+pub fn internal_link(url: &str) -> bool {
+    url.len() <= crate::text::MAX_WEB_URL_BYTES
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control())
+        && ["tg://", "https://t.me/", "http://t.me/", "t.me/"]
+            .iter()
+            .any(|prefix| url.starts_with(prefix))
+}
+struct Resolution {
+    tag: String,
+    source: Option<i64>,
+    url: String,
+    album: Vec<i64>,
+}
 
 #[derive(Default)]
 pub struct Sync {
+    resolution: Option<Resolution>,
     generation: u64,
     mention: Option<(Option<i64>, String)>,
     instant_view: Option<(String, String)>,
@@ -28,6 +42,8 @@ pub struct Sync {
     history: Option<String>,
     newer: Option<(String, i64)>,
     search: Option<String>,
+    search_next: i64,
+    search_filter: crate::parity::MediaFilter,
     jump: Option<String>,
     pinned: Option<String>,
     chat: Option<String>,
@@ -49,6 +65,9 @@ pub struct Sync {
 
 enum Navigation {
     OpenMention(i64),
+    OpenPost(i64, i64),
+    Date(i64, i64),
+    SaveAlbum(i64, Vec<i64>),
     OpenDiscussion { chat: i64, root: i64 },
 }
 
@@ -77,12 +96,13 @@ struct ChatToggle {
     previous: Option<bool>,
 }
 
+type DraftKey = (i64, Option<MessageScope>);
 #[derive(Default)]
 struct DraftSync {
     fingerprint: u64,
     deadline: Option<Instant>,
-    pending: VecDeque<(i64, u64)>,
-    failed: VecDeque<i64>,
+    pending: VecDeque<(DraftKey, u64)>,
+    failed: VecDeque<DraftKey>,
     cloud_update_seen: bool,
 }
 
@@ -90,7 +110,7 @@ struct FileOperation {
     id: i32,
     generation: u64,
     cancel: bool,
-    started: bool,
+    stopped_during_cancel: bool,
     previous_download: Option<u64>,
 }
 
@@ -267,6 +287,7 @@ impl App {
     }
 
     pub fn reset_chat_requests(&mut self) {
+        self.sync.resolution = None;
         self.sync.mention = None;
         self.sync.callback = None;
         self.sync.topics = None;
@@ -332,6 +353,7 @@ impl App {
     }
 
     fn reset_scoped_timeline(&mut self) {
+        self.revealed_spoilers.clear();
         self.close_preview();
         self.media.switch_chat();
         self.sync.mention = None;
@@ -374,6 +396,7 @@ impl App {
             send_request(self, worker, request);
         }
         self.park_composer();
+        self.active_thread = None;
         self.store
             .set_message_scope(Some(MessageScope::Forum(topic)));
         self.store
@@ -464,6 +487,27 @@ impl App {
 
     pub fn service_navigation(&mut self, worker: &TdWorker) -> bool {
         match self.sync.navigation.take() {
+            Some(Navigation::Date(chat, id)) => {
+                self.store.active_chat == Some(chat) && self.jump_to(worker, id)
+            }
+            Some(Navigation::OpenPost(chat, id)) => {
+                self.close_overlays();
+                self.selected_chat = Some(chat);
+                for r in self.open_selected() {
+                    if r["@type"] != "getChatHistory" {
+                        send_request(self, worker, r);
+                    }
+                }
+                self.jump_to(worker, id)
+            }
+            Some(Navigation::SaveAlbum(to, mut ids)) => {
+                ids.sort_unstable();
+                send_request(
+                    self,
+                    worker,
+                    actions::forward_many(self.store.active_chat.unwrap(), ids, to),
+                )
+            }
             Some(Navigation::OpenMention(chat)) => {
                 self.close_overlays();
                 self.selected_chat = Some(chat);
@@ -738,6 +782,8 @@ impl App {
     }
 
     pub fn tag_search(&mut self, request: &mut Value) {
+        self.sync.search_next = 0;
+        self.sync.search_filter = self.parity.filter;
         self.sync.search = Some(tag(request, self.next_sync_generation()));
         self.sync.jump = None;
         if self.sync.newer.take().is_some() {
@@ -746,6 +792,23 @@ impl App {
         self.cancel_unread_context();
     }
 
+    pub fn search_has_more(&self) -> bool {
+        self.show_search && self.sync.search.is_none() && self.sync.search_next > 0
+    }
+    pub fn more_search(&mut self, worker: &TdWorker) {
+        if !self.search_has_more() {
+            return;
+        }
+        let Some(chat) = self.store.active_chat else {
+            return;
+        };
+        let mut r = actions::search(chat, self.search_query.clone());
+        r["from_message_id"] = json!(self.sync.search_next);
+        r["filter"] = json!({"@type":self.sync.search_filter.tdlib_type()});
+        self.scope_outgoing_request(&mut r);
+        self.sync.search = Some(tag(&mut r, self.next_sync_generation()));
+        send_request(self, worker, r);
+    }
     pub fn clear_message_search(&mut self) {
         self.show_search = false;
         self.store.search_results = Vec::new();
@@ -931,7 +994,122 @@ impl App {
         (None, true)
     }
 
+    pub fn resolve_saved(&mut self, worker: &TdWorker, album: Vec<i64>) {
+        self.resolve(worker, String::new(), album, json!({"@type":"getMe"}));
+    }
+    pub fn start_link(&mut self, worker: &TdWorker, url: String, r: Value) {
+        self.resolve(worker, url, vec![], r)
+    }
+    fn resolve(&mut self, worker: &TdWorker, url: String, album: Vec<i64>, mut r: Value) {
+        let tag = format!("resolve:{}", self.next_sync_generation());
+        r["@extra"] = json!(tag);
+        if send_request(self, worker, r) {
+            self.sync.resolution = Some(Resolution {
+                tag,
+                source: self.store.active_chat,
+                url,
+                album,
+            })
+        }
+    }
+    fn resolved(&mut self, v: &Value, extra: &str) -> Response {
+        let Some(mut pending) = self.sync.resolution.take_if(|r| r.tag == extra) else {
+            return (None, false);
+        };
+        if pending.source != self.store.active_chat {
+            return (None, false);
+        }
+        let id = v["id"].as_i64().unwrap_or_default();
+        let url = &pending.url;
+        let mut request = match v["@type"].as_str().unwrap_or_default() {
+            "user" if id > 0 => json!({"@type":"createPrivateChat","user_id":id,"force":true}),
+            "internalLinkTypePublicChat" => {
+                actions::search_public_chat(v["chat_username"].as_str().unwrap_or_default())
+            }
+            "internalLinkTypeMessage" => json!({"@type":"getMessageLinkInfo","url":url}),
+            "internalLinkTypeChatInvite" => actions::check_chat_invite_link(url),
+            "chatInviteLinkInfo" => {
+                let chat = v["chat_id"].as_i64().unwrap_or_default();
+                if chat != 0 {
+                    self.sync.navigation = Some(Navigation::OpenMention(chat))
+                } else {
+                    let title: String = v["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(128)
+                        .collect();
+                    self.prompt(
+                        crate::operations::Dialog::Invite(pending.url),
+                        format!("确认加入 {title}？"),
+                    )
+                }
+                return (None, true);
+            }
+            "messageLinkInfo"
+                if let (Some(chat), Some(post)) =
+                    (v["chat_id"].as_i64(), v["message"]["id"].as_i64()) =>
+            {
+                self.sync.navigation = Some(Navigation::OpenPost(chat, post));
+                return (None, true);
+            }
+            "chat" if id != 0 => {
+                self.store.merge_open_chat(id, v, true);
+                self.sync.navigation = Some(if pending.album.is_empty() {
+                    Navigation::OpenMention(id)
+                } else {
+                    Navigation::SaveAlbum(id, pending.album)
+                });
+                return (None, true);
+            }
+            "error" => {
+                self.sync_error(v, "操作失败");
+                return (None, true);
+            }
+            _ => {
+                if !url.is_empty() {
+                    crate::interaction::external_link(self, url);
+                }
+                return (None, true);
+            }
+        };
+        pending.tag = format!("resolve:{}", self.next_sync_generation());
+        request["@extra"] = json!(pending.tag);
+        self.sync.resolution = Some(pending);
+        (Some(request), true)
+    }
     pub fn receive_sync(&mut self, value: &Value) -> Option<Response> {
+        if let Some(extra) = value["@extra"].as_str() {
+            if extra.starts_with("resolve:") {
+                return Some(self.resolved(value, extra));
+            }
+            if extra.starts_with("keyboard:") {
+                if let Some(chat) = self
+                    .store
+                    .active_chat
+                    .and_then(|id| self.store.chat_mut_by_id(id))
+                    && extra == format!("keyboard:{}:{}", chat.id, chat.markup_id)
+                    && value["id"] == chat.markup_id
+                    && value["chat_id"] == chat.id
+                {
+                    chat.apply_markup(chat.markup_id, &value["reply_markup"]);
+                    self.focus_force_reply();
+                    return Some((None, true));
+                }
+                return Some((None, false));
+            }
+            if extra == "copy-message-link" {
+                if let Some(link) = value["link"].as_str().filter(|s| internal_link(s)) {
+                    self.notice = Some(match crate::interaction::copy(link) {
+                        Ok(()) => "已复制消息链接".into(),
+                        Err(e) => format!("复制失败：{e}"),
+                    });
+                } else {
+                    self.sync_error(value, "无法获取消息链接");
+                }
+                return Some((None, true));
+            }
+        }
         let extra = value["@extra"].as_str().unwrap_or_default();
         if extra.starts_with("instant-view:") {
             return Some(self.receive_instant_view(value, extra));
@@ -961,6 +1139,7 @@ impl App {
             "history"
                 | "search"
                 | "jump"
+                | "date"
                 | "pinned"
                 | "open-chat"
                 | "open-session"
@@ -980,7 +1159,7 @@ impl App {
             }
             let pending = match route {
                 "history" => &mut self.sync.history,
-                "search" => &mut self.sync.search,
+                "search" | "date" => &mut self.sync.search,
                 "jump" => &mut self.sync.jump,
                 "pinned" => &mut self.sync.pinned,
                 "open-session" => &mut self.sync.open_session,
@@ -997,6 +1176,33 @@ impl App {
                 }
                 "history" => self.history_loading = false,
                 "search" if !self.show_search => return Some((None, false)),
+                "date" => {
+                    if let Some(id) = value["id"]
+                        .as_i64()
+                        .filter(|&id| id > 0 && value["chat_id"] == chat)
+                    {
+                        self.sync.navigation = Some(Navigation::Date(chat, id));
+                    } else {
+                        self.sync_error(value, "该日期没有可定位的消息");
+                    }
+                    return Some((None, true));
+                }
+                "search" if value["@type"] == "foundChatMessages" => {
+                    let next = value["next_from_message_id"].as_i64().unwrap_or_else(|| {
+                        value["messages"]
+                            .as_array()
+                            .filter(|a| a.len() >= 50)
+                            .and_then(|a| a.last()?["id"].as_i64())
+                            .unwrap_or(0)
+                    });
+                    self.sync.search_next = if next == self.sync.search_next {
+                        0
+                    } else {
+                        next
+                    };
+                    self.timeline_anchor = None;
+                    self.selected_message = None;
+                }
                 "pinned" => {
                     let changed = matches!(
                         value["@type"].as_str(),
@@ -1203,6 +1409,7 @@ impl App {
         let read_through = self
             .store
             .chat(chat)
+            .filter(|_| self.store.message_scope.is_none())
             .map_or(0, |chat| chat.read_inbox)
             .max(read.reported);
         let ids: Vec<_> = read
@@ -1215,7 +1422,7 @@ impl App {
             return self.maybe_clear_mentions(worker);
         };
         let generation = self.next_sync_generation();
-        let mut request = actions::view_messages(chat, ids);
+        let mut request = actions::view_messages(chat, ids, self.store.message_scope);
         request["@extra"] = json!(format!("view:{chat}:{generation}"));
         if send_request(self, worker, request) {
             self.sync.read.pending = Some((generation, newest));
@@ -1353,7 +1560,19 @@ impl App {
     }
 
     pub fn refresh_visible_chat_info(&mut self, worker: &TdWorker) {
-        if self.show_chat_info && !self.sync.details_requested {
+        if let Some(c) = self
+            .store
+            .active_chat
+            .and_then(|id| self.store.chat_mut_by_id(id))
+            && c.markup_id > 0
+            && c.keyboard.is_none()
+            && !c.markup_requested
+        {
+            c.markup_requested = true;
+            let r = json!({"@type":"getMessage","chat_id":c.id,"message_id":c.markup_id,"@extra":format!("keyboard:{}:{}",c.id,c.markup_id)});
+            send_request(self, worker, r);
+        }
+        if (self.show_chat_info || self.store.bot_chat()) && !self.sync.details_requested {
             self.request_chat_info(worker);
         }
     }
@@ -1399,6 +1618,7 @@ impl App {
                     .and_then(|n| u32::try_from(n).ok());
             }
             (ChatPeer::Private(_), "userFullInfo") => {
+                chat.cache_commands(value);
                 chat.bio = limited(value["bio"]["text"].as_str(), 512);
             }
             (ChatPeer::BasicGroup(_), "basicGroupFullInfo") => {
@@ -1415,6 +1635,7 @@ impl App {
             }
             (ChatPeer::Supergroup(id), "supergroup") if value["id"].as_i64() == Some(id) => {
                 chat.username = chat_username(value);
+                chat.is_channel = value["is_channel"].as_bool().unwrap_or(chat.is_channel);
                 if let Some(is_forum) = value["is_forum"].as_bool() {
                     chat.is_forum = is_forum;
                 }
@@ -1428,6 +1649,12 @@ impl App {
     }
 
     pub fn toggle_chat_setting(&mut self, worker: &TdWorker, pin: bool) {
+        self.change_setting(worker, pin, None)
+    }
+    pub fn set_timed_mute(&mut self, worker: &TdWorker, seconds: i32) {
+        self.change_setting(worker, false, Some(seconds))
+    }
+    fn change_setting(&mut self, worker: &TdWorker, pin: bool, duration: Option<i32>) {
         let Some(chat) = self.store.active_chat else {
             return;
         };
@@ -1454,6 +1681,9 @@ impl App {
             actions::toggle_chat_pin(list, chat, !previous)
         } else {
             let mut request = actions::toggle_chat_mute(chat, !previous);
+            if let Some(n) = duration {
+                request["notification_settings"]["mute_for"] = json!(n);
+            }
             details
                 .notifications
                 .preserve(&mut request["notification_settings"]);
@@ -1468,7 +1698,7 @@ impl App {
                 generation,
                 previous: Some(previous),
             });
-            self.set_chat_setting(chat, setting, !previous);
+            self.set_chat_setting(chat, setting, duration.map_or(!previous, |n| n > 0));
             self.notice = None;
             self.notice_error = false;
         }
@@ -1615,7 +1845,7 @@ impl App {
             self.sync.presence_updated = true;
         }
         if let Some(chat) = value["chat_id"].as_i64() {
-            if kind == "updateChatDraftMessage" {
+            if kind == "updateChatDraftMessage" && !crate::store::scoped_draft(value) {
                 if self.store.active_chat == Some(chat) {
                     self.sync.draft.cloud_update_seen = true;
                 }
@@ -1672,15 +1902,10 @@ impl App {
     }
 
     fn composer_draft(&self) -> (&str, Option<i64>) {
-        let (mode, text) = if let Some((mode, text, _)) = &self.suspended_input {
-            (*mode, text.as_str())
-        } else {
-            (self.input_mode, self.draft.as_str())
-        };
-        match mode {
-            InputMode::Send => (text, None),
-            InputMode::Reply(id) => (text, Some(id)),
-            _ => ("", None),
+        match self.draft_source() {
+            Some((InputMode::Reply(id), text, _)) => (text, Some(id)),
+            Some((_, text, _)) => (text, None),
+            None => ("", None),
         }
     }
 
@@ -1691,6 +1916,12 @@ impl App {
     }
 
     pub fn reset_draft_snapshot(&mut self) {
+        if let Some(chat) = self.store.active_chat {
+            self.sync
+                .draft
+                .failed
+                .retain(|key| *key != (chat, self.store.message_scope));
+        }
         self.sync.draft.fingerprint = self.draft_fingerprint();
         self.sync.draft.deadline = None;
     }
@@ -1708,6 +1939,7 @@ impl App {
 
     pub fn flush_draft(&mut self, now: Instant, force: bool) -> Option<Value> {
         let chat = self.store.active_chat?;
+        let key = (chat, self.store.message_scope);
         if force {
             self.observe_draft(now);
         }
@@ -1717,7 +1949,7 @@ impl App {
                 .draft
                 .deadline
                 .is_some_and(|deadline| force || deadline <= now)
-                && !(force && self.sync.draft.failed.contains(&chat)))
+                && !(force && self.sync.draft.failed.contains(&key)))
         {
             return None;
         }
@@ -1727,12 +1959,12 @@ impl App {
         let mut request = actions::set_draft(chat, text, reply);
         self.scope_outgoing_request(&mut request);
         tag(&mut request, generation);
-        self.sync.draft.pending.retain(|(id, _)| *id != chat);
+        self.sync.draft.pending.retain(|(id, _)| *id != key);
         if self.sync.draft.pending.len() == 16 {
             self.sync.draft.pending.pop_front();
         }
-        self.sync.draft.pending.push_back((chat, generation));
-        self.sync.draft.failed.retain(|id| *id != chat);
+        self.sync.draft.pending.push_back((key, generation));
+        self.sync.draft.failed.retain(|id| *id != key);
         Some(request)
     }
 
@@ -1742,17 +1974,17 @@ impl App {
             .draft
             .pending
             .iter()
-            .position(|pending| *pending == (chat, generation))
+            .position(|&((id, _), gen_id)| id == chat && gen_id == generation)
         else {
             return false;
         };
-        self.sync.draft.pending.remove(index);
+        let (key, _) = self.sync.draft.pending.remove(index).unwrap();
         if value["@type"] == "error" {
             if self.sync.draft.failed.len() == 16 {
                 self.sync.draft.failed.pop_front();
             }
-            self.sync.draft.failed.push_back(chat);
-            if self.store.active_chat == Some(chat) {
+            self.sync.draft.failed.push_back(key);
+            if self.store.active_chat == Some(chat) && key.1 == self.store.message_scope {
                 self.sync_error(value, "草稿同步失败");
                 return true;
             }
@@ -1762,8 +1994,13 @@ impl App {
 
     fn accept_cloud_draft(&mut self, chat: i64, value: &Value) {
         if self.demo
-            || self.sync.draft.pending.iter().any(|(id, _)| *id == chat)
-            || self.sync.draft.failed.contains(&chat)
+            || self
+                .sync
+                .draft
+                .pending
+                .iter()
+                .any(|(id, _)| *id == (chat, None))
+            || self.sync.draft.failed.contains(&(chat, None))
         {
             return;
         }
@@ -1778,7 +2015,6 @@ impl App {
         if self.store.active_chat != Some(chat) {
             self.drafts.retain(|(id, saved)| {
                 *id != chat
-                    || saved.suspended.is_some()
                     || (saved.text == content
                         && match saved.mode {
                             InputMode::Reply(id) => reply == Some(id),
@@ -1798,6 +2034,9 @@ impl App {
             )
         {
             return;
+        }
+        if !matches!(self.input_mode,InputMode::Reply(id) if Some(id)==reply) {
+            self.reply_quote = None;
         }
         self.draft = limited(Some(content), 65536);
         self.draft_cursor = usize::MAX;
@@ -1852,7 +2091,8 @@ impl App {
                 id,
                 generation,
                 cancel: active,
-                started: previous.as_ref().is_some_and(|op| op.started),
+                stopped_during_cancel: false,
+
                 previous_download: previous.map(|op| op.generation),
             });
             self.failed_files.remove(&id);
@@ -1861,18 +2101,30 @@ impl App {
     }
 
     fn receive_media(&mut self, value: &Value, id: i32, generation: u64) -> bool {
-        let Some(index) = self
-            .sync
-            .media
-            .iter()
-            .position(|op| op.id == id && op.generation == generation)
-        else {
+        let Some(index) = self.sync.media.iter().position(|op| {
+            op.id == id && (op.generation == generation || op.previous_download == Some(generation))
+        }) else {
             return false;
         };
+        if self.sync.media[index].previous_download == Some(generation) {
+            // The original request can fail or finish while its cancel is in flight.
+            if value["@type"] == "error" {
+                self.sync.media[index].stopped_during_cancel = true;
+            }
+            if value["@type"] == "file"
+                && value["id"] == id
+                && (value["local"]["is_downloading_active"] == false
+                    || value["local"]["can_be_downloaded"] == false
+                    || value["local"]["is_downloading_completed"] == true)
+            {
+                return self.store.update_file(value) | self.observe_large_file(value);
+            }
+            return false;
+        }
         let cancel = self.sync.media[index].cancel;
         if value["@type"] == "error" {
             let mut op = self.sync.media.remove(index);
-            if cancel {
+            if cancel && !op.stopped_during_cancel {
                 if let Some(previous) = op.previous_download.take() {
                     op.generation = previous;
                     op.cancel = false;
@@ -1899,14 +2151,7 @@ impl App {
             return true;
         }
         if value["@type"] == "file" && value["id"].as_i64() == Some(i64::from(id)) {
-            let terminal = value.pointer("/local/is_downloading_completed")
-                == Some(&Value::Bool(true))
-                || value.pointer("/local/can_be_downloaded") == Some(&Value::Bool(false));
-            if terminal {
-                return self.store.update_file(value) | self.observe_large_file(value);
-            }
-            self.sync.media[index].started |=
-                value.pointer("/local/is_downloading_active") == Some(&Value::Bool(true));
+            return self.store.update_file(value) | self.observe_large_file(value);
         }
         false
     }
@@ -1932,11 +2177,11 @@ impl App {
             self.failed_files.remove(&id);
             return true;
         }
-        if local["is_downloading_active"] == true {
-            self.sync.media[index].started = true;
-        } else if !self.sync.media[index].cancel
-            && (self.sync.media[index].started || local["can_be_downloaded"] == false)
-        {
+        if local["is_downloading_active"] == false || local["can_be_downloaded"] == false {
+            if self.sync.media[index].cancel {
+                self.sync.media[index].stopped_during_cancel = true;
+                return true;
+            }
             self.sync.media.remove(index);
             self.mark_file_failed(id);
             return true;
@@ -1955,6 +2200,8 @@ impl App {
         if extra.starts_with("draft:")
             || extra.starts_with("history:")
             || extra.starts_with("jump:")
+            || extra.starts_with("search:")
+            || extra.starts_with("date:")
             || extra.starts_with("unread:")
             || extra.starts_with("list-chat:")
             || [
@@ -2001,6 +2248,132 @@ pub(crate) fn chat_username(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saturated_queue_retries_batch_and_storage_without_denials() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        for _ in 0..128 {
+            worker.request(Value::Null).unwrap();
+        }
+        app.multi_select = vec![1, 2];
+        app.start_batch(&worker, true);
+        app.show_settings = true;
+        app.service_storage(&worker);
+        assert_eq!(commands.try_iter().count(), 128);
+        assert!(app.service_batch(&worker));
+        app.service_storage(&worker);
+        for _ in 0..2 {
+            assert_eq!(request(&commands)["@type"], "getMessageProperties");
+        }
+        assert_eq!(request(&commands)["@type"], "getStorageStatisticsFast");
+    }
+    #[test]
+    fn available_reactions_reset_page_and_toggle_an_existing_choice() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        app.store.apply(&json!({"@type":"updateMessageInteractionInfo","chat_id":1,"message_id":2,"interaction_info":{"reactions":{"reactions":[{"type":{"@type":"reactionTypeEmoji","emoji":"👍"},"total_count":1,"is_chosen":true}]}}}));
+        app.input_mode = InputMode::React(2);
+        app.request_reactions(&worker, 2);
+        app.parity.reaction_page = 2;
+        deliver(
+            &mut app,
+            &request(&commands),
+            json!({"@type":"availableReactions","top_reactions":[{"type":{"@type":"reactionTypeEmoji","emoji":"👍"}}]}),
+        );
+        assert_eq!(app.parity.reaction_page, 0);
+        assert!(app.pick_reaction(&worker, 0));
+        assert_eq!(request(&commands)["@type"], "removeMessageReaction");
+    }
+    #[test]
+    fn original_download_failure_wins_over_failed_cancel() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        app.control_large_file(&worker, 1, false);
+        let download = request(&commands);
+        app.control_large_file(&worker, 1, true);
+        let cancel = request(&commands);
+        deliver(&mut app, &download, json!({"@type":"error"}));
+        deliver(&mut app, &cancel, json!({"@type":"error"}));
+        assert!(!app.large_file_pending(1));
+    }
+    #[test]
+    fn auto_download_releases_all_slots_on_stop_or_failure() {
+        let mut app = live_app();
+        app.requested_files.extend(1..=4);
+        for id in 1..=4 {
+            let local = match id {
+                1 => json!({"is_downloading_completed":true}),
+                2 => json!({"can_be_downloaded":false}),
+                _ => json!({"is_downloading_active":false}),
+            };
+            let mut file = json!({"@type":"file","id":id,"local":local});
+            if id == 3 {
+                app.apply(TdEvent::Update(json!({"@type":"updateFile","file":{"id":id,"local":{"is_downloading_active":true}}})));
+                assert!(app.requested_files.contains(&id));
+                file = json!({"@type":"updateFile","file":file});
+            }
+            app.apply(TdEvent::Update(file));
+            assert_eq!(app.failed_files.contains(&id), id != 1);
+        }
+        assert!(app.requested_files.is_empty());
+    }
+    #[test]
+    fn stopping_during_failed_cancel_does_not_hold_manual_quota() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        for id in 1..=4 {
+            app.control_large_file(&worker, id, false);
+            let download = request(&commands);
+            deliver(
+                &mut app,
+                &download,
+                json!({"@type":"file","id":id,"local":{"is_downloading_active":true}}),
+            );
+            app.control_large_file(&worker, id, true);
+            let cancel = request(&commands);
+            app.apply(TdEvent::Update(json!({"@type":"updateFile","file":{"id":id,"local":{"is_downloading_active":false}}})));
+            deliver(&mut app, &cancel, json!({"@type":"error"}));
+            assert!(!app.large_file_pending(id));
+        }
+    }
+    #[test]
+    fn topic_drafts_do_not_touch_main_preview_or_composer() {
+        let mut app = live_app();
+        app.draft = "main".into();
+        app.store.chat_mut_by_id(1).unwrap().draft_preview = "main".into();
+        for mut update in [
+            json!({"topic_id":{"@type":"messageTopicForum","forum_topic_id":1}}),
+            json!({"message_thread_id":9}),
+        ] {
+            update["@type"] = json!("updateChatDraftMessage");
+            update["chat_id"] = json!(1);
+            app.apply(TdEvent::Update(update));
+            assert_eq!(app.store.chat(1).unwrap().draft_preview, "main");
+            assert_eq!(app.draft, "main");
+        }
+    }
+    #[test]
+    fn scoped_receipts_ignore_the_main_chat_watermark() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        app.store.chat_mut_by_id(1).unwrap().read_inbox = 999;
+        for (scope, source) in [
+            (MessageScope::Forum(9), "messageSourceForumTopicHistory"),
+            (
+                MessageScope::Discussion(4),
+                "messageSourceMessageThreadHistory",
+            ),
+        ] {
+            app.store.set_message_scope(Some(scope));
+            app.reset_scoped_timeline();
+            let now = Instant::now();
+            app.record_viewport(vec![10], now);
+            app.report_viewport(&worker, now + Duration::from_secs(1));
+            let seen = request(&commands);
+            assert_eq!(seen["source"]["@type"], source);
+            assert_eq!(seen["message_ids"], json!([10]));
+        }
+    }
     use super::*;
     use crate::store::{MediaKind, Store};
     use crate::tdlib::{TdCommand, TdEvent};
@@ -2025,6 +2398,343 @@ mod tests {
         }})
     }
 
+    #[test]
+    fn poll_vote_and_live_results_update_both_windows() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        let mut poll = json!({"id":"99","question":{"text":"When?"},"options":[{"text":{"text":"Now"}},{"text":"Later"}],"type":{"@type":"pollTypeRegular","allow_multiple_answers":true}});
+        app.store.apply(&json!({"@type":"updateMessageContent","chat_id":1,"message_id":2,"new_content":{"@type":"messagePoll","poll":poll}}));
+        app.store.search_results = app.store.messages.clone();
+        app.operation(&worker, ui::Action::PollOption(2, 1));
+        app.operation(&worker, ui::Action::Choose(2));
+        let vote = rx
+            .try_iter()
+            .find_map(|r| match r {
+                TdCommand::Request(r) if r["@type"] == "setPollAnswer" => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(vote["option_ids"], json!([1]));
+        poll["options"][1]["is_chosen"] = json!(true);
+        poll["options"][1]["vote_percentage"] = json!(90);
+        poll["is_closed"] = json!(true);
+        assert!(app.store.apply(&json!({"@type":"updatePoll","poll":poll})));
+        for m in [&app.store.messages[1], &app.store.search_results[1]] {
+            let p = m.poll().unwrap();
+            assert!(p.voted() && p.is_closed && p.option_line(1, true, 60).contains("90%"));
+        }
+    }
+    #[test]
+    fn chat_operations_require_confirmation_and_saved_and_invite_resolve_in_steps() {
+        use ui::Action::*;
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.chat_mut_by_id(1).unwrap().peer = Some(crate::store::ChatPeer::Private(6));
+        for (action, kind) in [
+            (Block, "setMessageSenderBlockList"),
+            (Join, "joinChat"),
+            (Leave, "leaveChat"),
+            (Logout, "logOut"),
+        ] {
+            app.operation(&worker, action);
+            assert!(rx.try_recv().is_err());
+            app.operation(&worker, Choose(0));
+            assert_eq!(request(&rx)["@type"], kind);
+        }
+        app.operation(&worker, Archive);
+        assert_eq!(request(&rx)["chat_list"]["@type"], "chatListArchive");
+        app.store.apply(
+            &json!({"@type":"updateChatIsMarkedAsUnread","chat_id":1,"is_marked_as_unread":true}),
+        );
+        assert!(app.store.chat(1).unwrap().is_marked_as_unread);
+        app.operation(&worker, MuteDuration);
+        app.operation(&worker, Choose(1));
+        assert_eq!(request(&rx)["notification_settings"]["mute_for"], 28800);
+        app.operation(&worker, Saved);
+        let me = request(&rx);
+        assert_eq!(me["@type"], "getMe");
+        let create = deliver(&mut app, &me, json!({"@type":"user","id":55}))
+            .0
+            .unwrap();
+        assert_eq!(create["user_id"], 55);
+        let link = "https://t.me/+test";
+        app.start_link(&worker, link.into(), actions::get_internal_link_type(link));
+        let check = deliver(
+            &mut app,
+            &request(&rx),
+            json!({"@type":"internalLinkTypeChatInvite"}),
+        )
+        .0
+        .unwrap();
+        assert_eq!(check["@type"], "checkChatInviteLink");
+        deliver(
+            &mut app,
+            &check,
+            json!({"@type":"chatInviteLinkInfo","title":"Test"}),
+        );
+        app.operation(&worker, Choose(0));
+        assert_eq!(request(&rx)["@type"], "joinChatByInviteLink");
+        app.auth.state = "authorizationStateWaitPhoneNumber".into();
+        app.operation(&worker, QrLogin);
+        assert_eq!(request(&rx)["@type"], "requestQrCodeAuthentication");
+    }
+    #[test]
+    fn caption_album_forward_toggles_pins_links_and_silent_sends() {
+        use ui::Action::*;
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.apply(&json!({"@type":"updateMessageContent","chat_id":1,"message_id":2,"new_content":{"@type":"messagePhoto","caption":{"text":"hi"}}}));
+        assert_eq!(app.selected_message().unwrap().edit_markdown(), "hi");
+        app.input_mode = InputMode::Edit(2);
+        app.draft = "new".into();
+        assert_eq!(app.submit_input().unwrap()["@type"], "editMessageCaption");
+        for (action, kind) in [
+            (PinMessage, "pinChatMessage"),
+            (UnpinMessage, "unpinChatMessage"),
+            (CopyLink, "getMessageLink"),
+        ] {
+            app.operation(&worker, action);
+            assert_eq!(request(&rx)["@type"], kind);
+        }
+        app.operation(&worker, Silent);
+        for kind in ["sendMessage", "sendMessageAlbum"] {
+            send_request(&mut app, &worker, json!({"@type":kind,"chat_id":1}));
+            assert_eq!(request(&rx)["options"]["disable_notification"], true);
+        }
+        app.forward.query = "小林".into();
+        assert_eq!(app.filtered_chats(), vec![2]);
+        app.operation(&worker, ForwardStrip);
+        assert!(app.forward.copy && app.forward.strip);
+        for m in &mut app.store.messages {
+            m.info.media_album_id = 5;
+        }
+        app.operation(&worker, AlbumSave);
+        assert_eq!(request(&rx)["@type"], "getMe");
+        assert_eq!(app.sync.resolution.unwrap().album, vec![1, 2]);
+    }
+    #[test]
+    fn stage5b_tags_filters_and_search_pages() {
+        use crate::parity::MediaFilter;
+        let mut filter = MediaFilter::All;
+        for suffix in [
+            "Empty",
+            "Photo",
+            "Video",
+            "Document",
+            "Audio",
+            "VoiceNote",
+            "Animation",
+            "Url",
+            "UnreadMention",
+            "Pinned",
+        ] {
+            assert_eq!(filter.tdlib_type(), format!("searchMessagesFilter{suffix}"));
+            filter = filter.next();
+        }
+        assert_eq!(filter, MediaFilter::All);
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.apply(&json!({"@type":"updateMessageContent","chat_id":1,"message_id":2,"new_content":{"@type":"messageText","text":{"text":"#test $ABC","entities":[{"offset":0,"length":5,"type":{"@type":"textEntityTypeHashtag"}},{"offset":6,"length":4,"type":{"@type":"textEntityTypeCashtag"}}]}}}));
+        let items = app.selected_message().unwrap().links_and_mentions();
+        assert_eq!(items.len(), 2);
+        app.link_picker = Some(crate::LinkPicker { items, selected: 1 });
+        interaction::perform_target(&mut app, &worker, ui::Target::LinkEntry(1));
+        let first = request(&rx);
+        assert_eq!(first["query"], "$ABC");
+        deliver(
+            &mut app,
+            &first,
+            json!({"@type":"foundChatMessages","messages":[message(1,50)],"next_from_message_id":49}),
+        );
+        assert!(app.search_has_more());
+        crate::handle_ready_key(&mut app, &worker, crate::KeyCode::Char('g'));
+        app.more_search(&worker);
+        let second = request(&rx);
+        assert_eq!(second["from_message_id"], 49);
+        assert!(rx.try_recv().is_err());
+        deliver(
+            &mut app,
+            &second,
+            json!({"@type":"foundChatMessages","messages":[message(1,20)],"next_from_message_id":0}),
+        );
+        assert_eq!(app.store.search_results[0].id, 20);
+        assert!(!app.search_has_more());
+    }
+    #[test]
+    fn stage5b_global_bottom_replaces_results_and_drops_stale_titles() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        let now = Instant::now();
+        app.quick_switcher = Some(QuickSwitcher {
+            query: "needle".into(),
+            global_messages: true,
+            ..Default::default()
+        });
+        app.service_global_search(&worker, now);
+        app.service_global_search(&worker, now + Duration::from_secs(1));
+        let first = request(&rx);
+        deliver(
+            &mut app,
+            &first,
+            json!({"@type":"foundMessages","messages":[message(1,10)],"next_offset":"opaque:2"}),
+        );
+        crate::handle_ready_key(&mut app, &worker, crate::KeyCode::Down);
+        let next = request(&rx);
+        assert_eq!(next["offset"], "opaque:2");
+        assert!(!app.more_global(&worker));
+        deliver(
+            &mut app,
+            &next,
+            json!({"@type":"foundMessages","messages":[message(2,8)],"next_offset":""}),
+        );
+        deliver(
+            &mut app,
+            &first,
+            json!({"@type":"foundMessages","messages":[]}),
+        );
+        assert_eq!(app.global_hit_key(0), Some((2, 8)));
+        assert!(!app.global_has_more());
+    }
+    #[test]
+    fn stage5b_date_jump_accepts_leap_days_and_rejects_invalid_dates() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.input_mode = InputMode::Search;
+        app.draft = "/date 2025-02-29".into();
+        assert!(!crate::submit_composer(&mut app, &worker));
+        app.draft = "/date 2024-02-29".into();
+        assert!(crate::submit_composer(&mut app, &worker));
+        let sent = request(&rx);
+        assert_eq!(sent["@type"], "getChatMessageByDate");
+        let stamp = crate::calendar::local(sent["date"].as_i64().unwrap()).unwrap();
+        assert_eq!(stamp.date(), "2024-02-29");
+        assert_eq!(stamp.time(), "23:59");
+        deliver(&mut app, &sent, message(1, 1));
+        app.service_navigation(&worker);
+        assert_eq!(app.selected_message, Some(1));
+    }
+    #[test]
+    fn stage5b_reply_keyboard_bounds_one_time_and_force_reply() {
+        use crate::KeyCode::*;
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        let push = |app: &mut App, id, markup: Value| {
+            let mut m = message(1, id);
+            m["reply_markup"] = markup;
+            app.apply(TdEvent::Update(
+                json!({"@type":"updateNewMessage","message":m}),
+            ));
+        };
+        let mut row = vec![json!({"text":"中".repeat(60)}); 7];
+        row[1] = json!({"text":"**literal**"});
+        push(
+            &mut app,
+            3,
+            json!({"@type":"replyMarkupShowKeyboard","one_time":true,"resize_keyboard":true,"input_field_placeholder":"Choose","rows":vec![row;9]}),
+        );
+        let k = app.keyboard().unwrap();
+        assert_eq!(k.rows.len(), 8);
+        assert_eq!(k.rows[0].len(), 6);
+        assert_eq!(k.rows[0][0].chars().count(), 48);
+        assert!(k.resize && k.placeholder == "Choose");
+        for key in [F(8), Right, Enter] {
+            crate::handle_ready_key(&mut app, &worker, key);
+        }
+        let sent = request(&rx);
+        assert_eq!(sent["input_message_content"]["text"]["text"], "**literal**");
+        assert!(app.keyboard().unwrap().hidden);
+        push(&mut app, 4, json!({"@type":"replyMarkupRemoveKeyboard"}));
+        assert!(app.keyboard().is_none());
+        push(&mut app, 5, json!({"@type":"replyMarkupForceReply"}));
+        assert!(app.composer_focus && app.input_mode == InputMode::Reply(5));
+        app.draft = "existing".into();
+        push(&mut app, 6, json!({"@type":"replyMarkupForceReply"}));
+        assert!(app.input_mode == InputMode::Reply(5));
+    }
+    #[test]
+    fn stage5b_bot_commands_mentions_and_emoji_complete_at_cursor() {
+        use crate::KeyCode::*;
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.chat_mut_by_id(1).unwrap().peer = Some(ChatPeer::Private(33));
+        app.store.apply_user(
+            &json!({"first_name":"Demo","username":"demobot","type":{"@type":"userTypeBot"}}),
+            33,
+            false,
+        );
+        app.refresh_visible_chat_info(&worker);
+        let full = rx
+            .try_iter()
+            .find_map(|v| match v {
+                TdCommand::Request(r) if r["@type"] == "getUserFullInfo" => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        deliver(
+            &mut app,
+            &full,
+            json!({"@type":"userFullInfo","bot_info":{"commands":vec![json!({"command":"list","description":"Show all"});34]}}),
+        );
+        assert_eq!(app.store.chat(1).unwrap().bot_commands.len(), 32);
+        app.input_mode = InputMode::Send;
+        app.composer_focus = true;
+        for (prefix, expected) in [
+            ("/li", "/list "),
+            ("hi @de", "hi @demobot "),
+            (":thu", "👍"),
+            (":hea", "❤️"),
+            (":fire", "🔥"),
+        ] {
+            app.draft = prefix.into();
+            app.draft_cursor = usize::MAX;
+            assert!(app.suggestions().len() <= 6);
+            crate::handle_ready_key(&mut app, &worker, Tab);
+            assert_eq!(app.draft, expected);
+        }
+        app.draft = ":th".into();
+        app.draft_cursor = usize::MAX;
+        for key in [Down, Up, Esc] {
+            crate::handle_ready_key(&mut app, &worker, key);
+        }
+        assert!(app.composer_focus && app.suggestions().is_empty());
+        crate::handle_ready_key(&mut app, &worker, Char('u'));
+        crate::handle_ready_key(&mut app, &worker, Down);
+        crate::handle_ready_key(&mut app, &worker, Enter);
+        assert_eq!(app.draft, "👎");
+    }
+    #[test]
+    fn stage5b_gif_and_sticker_pack_use_full_ids_and_refresh() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.apply(&json!({"@type":"updateMessageContent","chat_id":1,"message_id":2,"new_content":{"@type":"messageAnimation","animation":{"animation":{"id":87},"thumbnail":{"file":{"id":4}}}}}));
+        app.operation(&worker, ui::Action::SaveGif);
+        let gif = request(&rx);
+        assert_eq!(gif["animation"]["id"], 87);
+        assert_eq!(
+            deliver(&mut app, &gif, json!({"@type":"ok"})).0.unwrap()["@type"],
+            "getSavedAnimations"
+        );
+        app.store.apply(&json!({"@type":"updateMessageContent","chat_id":1,"message_id":2,"new_content":{"@type":"messageSticker","sticker":{"set_id":"9007199254740993"}}}));
+        for installed in [true, false] {
+            app.operation(&worker, ui::Action::StickerPack);
+            let sent = request(&rx);
+            assert_eq!(sent["set_id"], "9007199254740993");
+            deliver(
+                &mut app,
+                &sent,
+                json!({"@type":"stickerSet","id":sent["set_id"],"is_installed":installed,"title":"Pack","stickers":[{"emoji":"🔥"}]}),
+            );
+            let choice = app.choice.as_ref().unwrap();
+            assert!(choice.title.contains("Pack") && choice.labels(&app, 40)[1].contains("🔥"));
+            app.operation(&worker, ui::Action::Choose(0));
+            let change = request(&rx);
+            assert_eq!(change["is_installed"], !installed);
+            assert_eq!(
+                deliver(&mut app, &change, json!({"@type":"ok"})).0.unwrap()["@type"],
+                "getInstalledStickerSets"
+            );
+        }
+    }
     fn live_app() -> App {
         let mut app = ui::tests::fixture();
         app.demo = false;
@@ -3351,7 +4061,15 @@ mod tests {
         let topics = &app.store.chat(1).unwrap().topics;
         assert_eq!(topics.len(), 64);
         assert_eq!((topics[0].thread_id, topics[1].thread_id), (11, 64));
+        app.active_thread = Some(crate::ThreadView {
+            source_chat: 1,
+            post_id: 99,
+            thread_id: 0,
+            discussion_chat: None,
+            title: String::new(),
+        });
         interaction::perform_target(&mut app, &worker, ui::Target::TopicEntry(0));
+        assert!(app.active_thread.is_none());
         let history = request(&commands);
         assert_eq!(history["@type"], "getForumTopicHistory");
         assert_eq!(history["forum_topic_id"], 11);

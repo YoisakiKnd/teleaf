@@ -20,7 +20,7 @@ pub struct Config {
 
 impl Config {
     pub fn data_dir() -> Result<PathBuf, String> {
-        Ok(match env::var_os("TG_DATA_DIR") {
+        Ok(match env::var_os("TG_DATA_DIR").filter(|p| !p.is_empty()) {
             Some(path) => PathBuf::from(path),
             // Preserve existing sessions when upgrading from the tg-tui name.
             None => ProjectDirs::from("org", "tg-tui", "tg-tui")
@@ -31,7 +31,9 @@ impl Config {
     }
 
     pub fn load() -> Result<Option<Self>, String> {
-        let data_dir = Self::data_dir()?;
+        Self::load_at(Self::data_dir()?)
+    }
+    fn load_at(data_dir: PathBuf) -> Result<Option<Self>, String> {
         let saved = read_settings(&data_dir)?;
         let (api_id, api_hash) = credentials(&saved);
         let (Some(api_id), Some(api_hash)) = (api_id, api_hash) else {
@@ -44,9 +46,9 @@ impl Config {
             &saved,
             env::var("TG_DB_KEY").ok(),
         )?;
-        if saved.get("database_key").is_none()
-            || saved.get("api_id").is_none()
-            || saved.get("api_hash").is_none()
+        if saved["database_key"].as_str() != Some(&config.database_key)
+            || saved["api_id"] != config.api_id
+            || saved["api_hash"].as_str() != Some(&config.api_hash)
         {
             config.save()?;
         }
@@ -54,8 +56,19 @@ impl Config {
     }
 
     pub fn save_credentials(api_id: &str, api_hash: &str) -> Result<Self, String> {
-        let data_dir = Self::data_dir()?;
-        let saved = read_settings(&data_dir)?;
+        Self::save_credentials_at(Self::data_dir()?, api_id, api_hash)
+    }
+    fn save_credentials_at(
+        data_dir: PathBuf,
+        api_id: &str,
+        api_hash: &str,
+    ) -> Result<Self, String> {
+        let path = data_dir.join("config.json");
+        let (saved, corrupt) = match read_object(&path) {
+            Ok(saved) => (saved, false),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => (json!({}), true),
+            Err(e) => return Err(format!("无法读取配置 {}：{e}", path.display())),
+        };
         let config = Self::with_credentials(
             &data_dir,
             api_id,
@@ -63,6 +76,13 @@ impl Config {
             &saved,
             env::var("TG_DB_KEY").ok(),
         )?;
+        if corrupt {
+            let backup = path.with_extension("json.corrupt");
+            if backup.try_exists().map_err(|e| e.to_string())? {
+                return Err(format!("备份已存在：{}", backup.display()));
+            }
+            fs::rename(&path, &backup).map_err(|e| format!("无法备份 {}：{e}", path.display()))?;
+        }
         config.save()?;
         Ok(config)
     }
@@ -139,6 +159,16 @@ impl Config {
         Ok(config)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            api_id: 123,
+            api_hash: "a".repeat(32),
+            database_key: "key".into(),
+            data_dir: PathBuf::new(),
+            session: None,
+        }
+    }
     fn with_credentials(
         data_dir: &Path,
         api_id: &str,
@@ -209,38 +239,12 @@ impl Config {
     }
 
     fn save(&self) -> Result<(), String> {
-        create_private_dir(&self.data_dir)?;
-        let path = self.data_dir.join("config.json");
-        let temporary = self
-            .data_dir
-            .join(format!("config-{}.tmp", std::process::id()));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut payload = json!({
-            "api_id": self.api_id, "api_hash": self.api_hash, "database_key": self.database_key,
-            "session": self.session
-        });
-        if let Some(command) = read_settings(&self.data_dir)
-            .ok()
-            .and_then(|mut value| value.as_object_mut()?.remove("notify_command"))
-        {
-            payload["notify_command"] = command;
-        }
-        let result = (|| -> std::io::Result<()> {
-            let mut file = options.open(&temporary)?;
-            file.write_all(payload.to_string().as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temporary, &path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.map_err(|error| format!("无法保存配置：{error}"))
+        let mut payload = read_settings(&self.data_dir)?;
+        payload["api_id"] = json!(self.api_id);
+        payload["api_hash"] = json!(self.api_hash);
+        payload["database_key"] = json!(self.database_key);
+        payload["session"] = json!(self.session);
+        write_settings(&self.data_dir, &payload)
     }
 
     pub fn api_id(&self) -> i32 {
@@ -407,30 +411,100 @@ fn parse_notify_command(value: &Value) -> Result<Option<Vec<String>>, String> {
     Ok(Some(argv))
 }
 
-fn read_settings(data_dir: &Path) -> Result<Value, String> {
-    const MAX_SETTINGS_BYTES: usize = 64 * 1024;
-    match fs::File::open(data_dir.join("config.json")) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(MAX_SETTINGS_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| format!("无法读取配置：{error}"))?;
-            if bytes.len() > MAX_SETTINGS_BYTES {
-                return Err("config.json 超过 64 KiB".into());
-            }
-            let value: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| "保存的配置无法读取，请检查 config.json".to_owned())?;
-            if !value.is_object() {
-                return Err("保存的配置格式不正确，请检查 config.json".into());
-            }
-            Ok(value)
+#[derive(Default)]
+pub struct Preferences {
+    pub theme: Option<String>,
+    pub mouse_enabled: Option<bool>,
+    pub notifications_enabled: Option<bool>,
+    pub download_dir: Option<String>,
+}
+impl Preferences {
+    pub fn load() -> Self {
+        let Ok(v) = Config::data_dir().and_then(|dir| read_settings(&dir)) else {
+            return Self::default();
+        };
+        Self {
+            theme: v["theme"].as_str().map(str::to_owned),
+            mouse_enabled: v["mouse_enabled"].as_bool(),
+            notifications_enabled: v["notifications_enabled"].as_bool(),
+            download_dir: v["download_dir"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(error) => Err(format!("无法读取配置：{error}")),
+    }
+    // Only patch the fields explicitly changed by the user.
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let mut v = read_settings(dir)?;
+        if let Some(value) = &self.theme {
+            v["theme"] = json!(value);
+        }
+        if let Some(value) = self.mouse_enabled {
+            v["mouse_enabled"] = json!(value);
+        }
+        if let Some(value) = self.notifications_enabled {
+            v["notifications_enabled"] = json!(value);
+        }
+        if let Some(value) = &self.download_dir {
+            v["download_dir"] = json!(value);
+        }
+        write_settings(dir, &v)
     }
 }
+const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+fn write_settings(dir: &Path, settings: &Value) -> Result<(), String> {
+    let bytes = settings.to_string();
+    if bytes.len() > MAX_SETTINGS_BYTES {
+        return Err("config.json 超过 64 KiB".into());
+    }
+    create_private_dir(dir)?;
+    let path = dir.join("config.json");
+    let mut random = [0; 16];
+    getrandom::getrandom(&mut random).map_err(|e| e.to_string())?;
+    let temporary = dir.join(format!("config-{:032x}.tmp", u128::from_ne_bytes(random)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|e| format!("无法创建临时配置：{e}"))?;
+    let result = file
+        .write_all(bytes.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temporary, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(|e| format!("无法保存配置 {}：{e}", path.display()))
+}
+fn read_settings(data_dir: &Path) -> Result<Value, String> {
+    let path = data_dir.join("config.json");
+    read_object(&path).map_err(|e| format!("无法读取配置 {}：{e}", path.display()))
+}
+fn read_object(path: &Path) -> std::io::Result<Value> {
+    use std::io::{Error, ErrorKind};
+    let file = match fs::File::open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(json!({})),
+        result => result?,
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SETTINGS_BYTES {
+        return Err(Error::new(ErrorKind::InvalidInput, "超过 64 KiB"));
+    }
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "保存的配置格式不正确"))
+}
 
-fn create_private_dir(path: &PathBuf) -> Result<(), String> {
+fn create_private_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -450,6 +524,44 @@ fn create_private_dir(path: &PathBuf) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolved_keys_survive_reload_and_preferences_preserve_extensions() {
+        for key in [json!(null), json!("")] {
+            let dir = temporary_dir();
+            write_settings(&dir,&json!({"api_id":1,"api_hash":"a".repeat(32),"database_key":key,"extra":[1],"notify_command":["x"]})).unwrap();
+            let cfg = Config::load_at(dir.clone()).unwrap().unwrap();
+            Preferences {
+                mouse_enabled: Some(false),
+                ..Default::default()
+            }
+            .save(&dir)
+            .unwrap();
+            let saved = read_settings(&dir).unwrap();
+            assert_eq!(saved["database_key"], cfg.database_key);
+            assert_eq!(saved["extra"], json!([1]));
+            assert_eq!(saved["notify_command"], json!(["x"]));
+            assert_eq!(saved["mouse_enabled"], false);
+            assert_eq!(
+                Config::load_at(dir.clone()).unwrap().unwrap().database_key,
+                cfg.database_key
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    #[test]
+    fn malformed_settings_are_backed_up_before_setup() {
+        let dir = temporary_dir();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.json"), "{").unwrap();
+        assert!(
+            read_settings(&dir)
+                .unwrap_err()
+                .contains(&*dir.join("config.json").to_string_lossy())
+        );
+        Config::save_credentials_at(dir.clone(), "1", &"a".repeat(32)).unwrap();
+        assert_eq!(fs::read(dir.join("config.json.corrupt")).unwrap(), b"{");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn notification_config_parses_argv_and_lightweight_options_are_boolean() {
         assert_eq!(

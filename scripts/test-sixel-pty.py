@@ -31,8 +31,7 @@ with tempfile.TemporaryDirectory(prefix='teleaf-sixel-') as directory:
             terminal.read(.01)
             assert time.monotonic() < deadline, 'Capability query missing'
         terminal.send(b'\x1b[?62;4;22c\x1b[6;24;12t\x1b[0n')
-        terminal.wait('离线演示')
-        terminal.read(.5)
+        terminal.wait_demo_ready()
         terminal.click(10, 3)
         terminal.wait('图片直接放在这条消息里')
         settle(terminal)

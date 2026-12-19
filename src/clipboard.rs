@@ -35,6 +35,8 @@ type ResultMessage = (i64, InputMode, Result<Content, String>);
 pub struct State {
     pending: Option<Receiver<ResultMessage>>,
     busy: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    completed: std::collections::VecDeque<(i64, i64)>,
     submitted: Vec<Upload>,
     upload_id: u64,
 }
@@ -42,7 +44,7 @@ struct Upload {
     tag: String,
     chat: i64,
     files: Vec<Arc<TemporaryImage>>,
-    pending: Vec<i64>,
+    pending: Vec<(i64, bool)>,
 }
 
 impl State {
@@ -52,26 +54,29 @@ impl State {
         sender
             .send((chat, mode, Ok(content)))
             .unwrap_or_else(|_| panic!("test channel"));
-        Self {
-            pending: Some(receiver),
-            ..Self::default()
-        }
+        let mut state = Self::default();
+        state.pending = Some(receiver);
+        state
     }
 
     pub fn start(&mut self, chat: i64, mode: InputMode) -> bool {
-        if self.pending.is_some() || self.busy.swap(true, Ordering::Relaxed) {
+        if self.pending.is_some() || self.busy.swap(true, Ordering::AcqRel) {
             return false;
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         self.pending = Some(receiver);
+        self.cancelled = Arc::default();
+        let cancelled = Arc::clone(&self.cancelled);
         let busy = Arc::clone(&self.busy);
         std::thread::spawn(move || {
-            let _ = sender.send((chat, mode, read()));
-            busy.store(false, Ordering::Relaxed);
+            let result = read(&cancelled);
+            busy.store(false, Ordering::Release);
+            let _ = sender.send((chat, mode, result));
         });
         true
     }
     pub fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         self.pending = None;
     }
     pub fn poll(&mut self) -> Option<ResultMessage> {
@@ -133,47 +138,111 @@ impl State {
                 _ => &[],
             };
             for message in messages {
-                if message["sending_state"]["@type"] == "messageSendingStatePending"
-                    && let (Some(chat), Some(id)) =
-                        (message["chat_id"].as_i64(), message["id"].as_i64())
+                if matches!(
+                    message["sending_state"]["@type"].as_str(),
+                    Some("messageSendingStatePending" | "messageSendingStateFailed")
+                ) && let (Some(chat), Some(id)) =
+                    (message["chat_id"].as_i64(), message["id"].as_i64())
                 {
+                    if self.completed.contains(&(chat, id)) {
+                        continue;
+                    }
                     upload.chat = chat;
-                    upload.pending.push(id);
+                    upload.pending.push((
+                        id,
+                        message["sending_state"]["@type"] == "messageSendingStateFailed",
+                    ));
                 }
             }
             if upload.pending.is_empty() {
-                self.submitted.swap_remove(index);
+                self.submitted.remove(index);
             }
-        } else if matches!(
-            kind,
-            Some("updateMessageSendSucceeded" | "updateMessageSendFailed")
-        ) && let (Some(chat), Some(id)) = (
-            value["message"]["chat_id"].as_i64(),
-            value["old_message_id"].as_i64(),
-        ) {
-            self.submitted.retain_mut(|upload| {
-                if upload.chat == chat && !upload.pending.is_empty() {
-                    upload.pending.retain(|pending| *pending != id);
-                    return !upload.pending.is_empty();
+            self.prune_failed();
+        } else if kind == Some("updateMessageSendFailed")
+            && let (Some(chat), Some(old)) = (
+                value["message"]["chat_id"].as_i64(),
+                value["old_message_id"].as_i64(),
+            )
+            && let Some(index) = self
+                .submitted
+                .iter()
+                .position(|u| u.chat == chat && u.pending.iter().any(|(id, _)| *id == old))
+        {
+            let mut upload = self.submitted.remove(index);
+            let new = value["message"]["id"].as_i64().unwrap_or(old);
+            for pending in &mut upload.pending {
+                if pending.0 == old {
+                    *pending = (new, true);
                 }
-                true
-            });
+            }
+            self.submitted.push(upload);
+            self.prune_failed();
+        } else if kind == Some("updateMessageSendSucceeded")
+            && let (Some(chat), Some(id)) = (
+                value["message"]["chat_id"].as_i64(),
+                value["old_message_id"].as_i64(),
+            )
+        {
+            self.complete(chat, id);
+        } else if kind == Some("updateDeleteMessages")
+            && let (Some(chat), Some(ids)) =
+                (value["chat_id"].as_i64(), value["message_ids"].as_array())
+        {
+            for id in ids.iter().filter_map(|v| v.as_i64()) {
+                self.complete(chat, id);
+            }
         }
+    }
+    // Only evict albums whose remaining items have all failed. Keep active
+    // uploads under the separate staging budget, even during retry storms.
+    fn prune_failed(&mut self) {
+        let (mut count, mut bytes) = (0, 0);
+        for index in (0..self.submitted.len()).rev() {
+            let upload = &self.submitted[index];
+            if upload.pending.is_empty() || upload.pending.iter().any(|(_, failed)| !failed) {
+                continue;
+            }
+            count += 1;
+            bytes += upload.files.iter().map(|file| file.bytes).sum::<u64>();
+            if count > 64 || (count > 1 && bytes > 128 * 1024 * 1024) {
+                self.submitted.remove(index);
+            }
+        }
+    }
+    fn complete(&mut self, chat: i64, id: i64) {
+        if self.completed.len() >= 1024 {
+            self.completed.pop_front();
+        }
+        self.completed.push_back((chat, id));
+        self.submitted.retain_mut(|upload| {
+            if upload.chat == chat && !upload.pending.is_empty() {
+                upload.pending.retain(|(pending, _)| *pending != id);
+                return !upload.pending.is_empty();
+            }
+            true
+        });
+        self.prune_failed();
     }
 }
 
-fn read() -> Result<Content, String> {
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn read(cancelled: &AtomicBool) -> Result<Content, String> {
     if ["SSH_CONNECTION", "SSH_TTY"]
         .iter()
-        .any(|key| std::env::var_os(key).is_some())
+        .any(|key| crate::terminal::present(key))
     {
         return Err("SSH 无法读取本机图片剪贴板；请先传文件，再拖入/粘贴远端路径".into());
     }
-    read_local()
+    read_local(cancelled)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_local() -> Result<Content, String> {
+fn read_local(_: &AtomicBool) -> Result<Content, String> {
     let mut clipboard = arboard::Clipboard::new()
         .map_err(|e| format!("无法读取系统剪贴板：{e}；可拖入/粘贴文件路径"))?;
     if let Ok(paths) = clipboard.get().file_list()
@@ -187,7 +256,7 @@ fn read_local() -> Result<Content, String> {
     // arboard reads PNG / CF_DIBV5 on Windows. Some screenshot tools only
     // provide CF_DIB, or an invalid PNG alongside a valid bitmap.
     #[cfg(windows)]
-    if let Some(image) = windows::read_dib()? {
+    if let Ok(Some(image)) = windows::read_dib() {
         return stage_pixels(
             image.width() as usize,
             image.height() as usize,
@@ -225,17 +294,22 @@ function readClipboard(pb, destination) {
     }
     if (paths.length) return {kind: 'files', paths: paths};
     var data = pb.dataForType('public.png');
-    if (!present(data)) {
-        var tiff = pb.dataForType('public.tiff');
-        if (present(tiff)) {
-            var bitmap = $.NSBitmapImageRep.imageRepWithData(tiff);
-            if (!present(bitmap)) return {error: '剪贴板图片无法读取'};
-            if (bitmap.pixelsWide * bitmap.pixelsHigh > 16000000)
-                return {error: '剪贴板图片超过 1600 万像素；请以原文件发送'};
-            data = bitmap.representationUsingTypeProperties(4, $.NSDictionary.dictionary);
+    function nonempty(data) { return present(data) && Number(data.length) > 0; }
+    var types = ['public.tiff', 'public.jpeg', 'public.heic'];
+    for (var i = 0; !nonempty(data) && i < types.length; ++i) {
+        var bytes = pb.dataForType(types[i]);
+        if (!nonempty(bytes) || Number(bytes.length) > 67108864) continue;
+        var bitmap = $.NSBitmapImageRep.imageRepWithData(bytes);
+        if (!present(bitmap)) {
+            var image = $.NSImage.alloc.initWithData(bytes);
+            if (present(image)) bitmap = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
         }
+        if (!present(bitmap)) continue;
+        if (bitmap.pixelsWide * bitmap.pixelsHigh > 16000000)
+            return {error: '剪贴板图片超过 1600 万像素；请以原文件发送'};
+        data = bitmap.representationUsingTypeProperties(4, $.NSDictionary.dictionary);
     }
-    if (present(data)) {
+    if (nonempty(data)) {
         if (data.length > 67108864) return {error: '剪贴板图片过大；请以原文件发送'};
         if (!data.writeToFileAtomically(destination, false)) return {error: '无法暂存图片'};
         return {kind: 'image'};
@@ -252,25 +326,69 @@ function run(argv) { return JSON.stringify(readClipboard($.NSPasteboard.generalP
 "#;
 
 #[cfg(target_os = "macos")]
-fn read_local() -> Result<Content, String> {
-    read_macos(MAC_SCRIPT, &[])
+fn read_local(cancelled: &AtomicBool) -> Result<Content, String> {
+    read_macos_cancel(MAC_SCRIPT, &[], cancelled)
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(test)]
 fn read_macos(script: &str, arguments: &[&std::path::Path]) -> Result<Content, String> {
+    read_macos_cancel(script, arguments, &AtomicBool::default())
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_cancel(
+    script: &str,
+    arguments: &[&std::path::Path],
+    cancelled: &AtomicBool,
+) -> Result<Content, String> {
     let (mut staged, file) = temporary_file("png")?;
     drop(file);
-    let output = std::process::Command::new("/usr/bin/osascript")
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", script, "--"])
         .arg(&staged.path)
         .args(arguments)
-        .output()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
         .map_err(|_| "无法启动系统剪贴板读取；可拖入/粘贴文件路径")?;
-    if !output.status.success() {
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        stdout
+            .take(2 * 1024 * 1024)
+            .read_to_end(&mut data)
+            .map(|_| data)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None)
+                if !cancelled.load(Ordering::Acquire) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(15))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("剪贴板读取超时或已取消".into());
+            }
+        }
+    };
+    let data = reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("剪贴板读取失败")?;
+    if !status.success() {
         return Err("系统剪贴板读取失败；可拖入/粘贴文件路径".into());
     }
     let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "系统剪贴板返回了无效数据")?;
+        serde_json::from_slice(&data).map_err(|_| "系统剪贴板返回了无效数据")?;
     if let Some(error) = value["error"].as_str() {
         return Err(error.into());
     }
@@ -393,7 +511,7 @@ mod tests {
             0o600
         );
         let script = format!(
-            "{MAC_SCRIPT}\nfunction run(argv) {{ var pb = $.NSPasteboard.pasteboardWithUniqueName; var bitmap = $.NSBitmapImageRep.imageRepWithData($.NSData.dataWithContentsOfFile(argv[1])); pb.setDataForType(bitmap.TIFFRepresentation, 'public.tiff'); return JSON.stringify(readClipboard(pb, argv[0])); }}"
+            "{MAC_SCRIPT}\nfunction run(argv) {{ var pb = $.NSPasteboard.pasteboardWithUniqueName; var bitmap = $.NSBitmapImageRep.imageRepWithData($.NSData.dataWithContentsOfFile(argv[1])); pb.setDataForType($.NSData.data, 'public.png'); pb.setDataForType(bitmap.TIFFRepresentation, 'public.tiff'); return JSON.stringify(readClipboard(pb, argv[0])); }}"
         );
         let Content::Image(image) = read_macos(&script, &[&source.path]).unwrap() else {
             panic!("TIFF image")
@@ -422,6 +540,23 @@ mod tests {
         assert!(read_macos(&script, &[]).err().unwrap().contains("256 KiB"));
     }
 
+    #[test]
+    fn retry_and_early_album_completion_keep_only_live_files() {
+        use serde_json::json;
+        let mut state = State::default();
+        let image = test_image();
+        let path = image.path.clone();
+        state.submitted("album".into(), vec![Arc::new(image)]);
+        state.observe_upload(&json!({"@type":"updateMessageSendSucceeded","old_message_id":1,"message":{"chat_id":7}}));
+        state.observe_upload(&json!({"@type":"messages","@extra":"album","messages":[{"chat_id":7,"id":1,"sending_state":{"@type":"messageSendingStatePending"}},{"chat_id":7,"id":2,"sending_state":{"@type":"messageSendingStatePending"}}]}));
+        state.observe_upload(
+            &json!({"@type":"updateMessageSendFailed","old_message_id":2,"message":{"chat_id":7}}),
+        );
+        assert!(path.exists());
+        state
+            .observe_upload(&json!({"@type":"updateDeleteMessages","chat_id":7,"message_ids":[2]}));
+        assert!(!path.exists());
+    }
     #[test]
     fn cancelled_read_drops_late_temporary_files_and_staging_is_bounded() {
         let mut state = State::default();

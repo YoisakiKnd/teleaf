@@ -21,6 +21,90 @@ pub fn formatted_text(input: &str) -> Value {
     json!({"@type":"formattedText","text":parser.text,"entities":parser.entities})
 }
 
+fn url_length(text: &str) -> Option<usize> {
+    if text
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || text
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        Some(text.find(char::is_whitespace).unwrap_or(text.len()))
+    } else {
+        None
+    }
+}
+
+/// Open outer spans first. Store ranges are UTF-8 byte offsets.
+pub fn to_markdown(text: &str, entities: &[crate::store::TextEntity]) -> String {
+    use crate::store::EntityKind as Kind;
+    let mut spans: Vec<_> = entities
+        .iter()
+        .take(MAX_ENTITIES)
+        .filter(|e| e.start < e.end && text.get(e.start..e.end).is_some())
+        .collect();
+    spans.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
+    let mut out = String::with_capacity(text.len());
+    let mut stack = Vec::<(usize, String, bool)>::new();
+    let mut cursor = 0;
+    let mut url_end = 0;
+    for (i, ch) in text.char_indices() {
+        while stack.last().is_some_and(|s| s.0 == i) {
+            out.push_str(&stack.pop().unwrap().1);
+        }
+        while let Some(e) = spans.get(cursor).filter(|e| e.start == i) {
+            cursor += 1;
+            if stack.last().is_some_and(|s| s.2 || e.end > s.0) {
+                continue;
+            }
+            let marker = match &e.kind {
+                Kind::Bold => "**",
+                Kind::Italic
+                    if spans.iter().any(|other| {
+                        matches!(other.kind, Kind::Bold)
+                            && (other.start == e.start || other.end == e.end)
+                            && (other.start, other.end) != (e.start, e.end)
+                    }) =>
+                {
+                    "_"
+                }
+                Kind::Italic => "*",
+                Kind::Strike => "~~",
+                Kind::Spoiler => "||",
+                Kind::Code => "`",
+                Kind::TextUrl(url) if crate::text::web_url(url) => {
+                    out.push('[');
+                    stack.push((e.end, format!("]({url})"), false));
+                    continue;
+                }
+                Kind::Pre(lang) => {
+                    out.push_str("```");
+                    out.push_str(lang);
+                    out.push('\n');
+                    stack.push((e.end, "\n```".into(), true));
+                    continue;
+                }
+                _ => continue,
+            };
+            out.push_str(marker);
+            stack.push((e.end, marker.into(), marker == "`"));
+        }
+        if i >= url_end
+            && let Some(len) = url_length(&text[i..])
+        {
+            url_end = i + len;
+        }
+        if i >= url_end && !stack.last().is_some_and(|s| s.2) && "*_`~|[]".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    for (_, close, _) in stack.into_iter().rev() {
+        out.push_str(&close);
+    }
+    out
+}
+
 struct Parser {
     text: String,
     units: usize,
@@ -49,12 +133,22 @@ impl Parser {
                 self.push(rest);
                 return;
             }
+            if let Some(end) = url_length(rest) {
+                self.push(&rest[..end]);
+                previous = rest[..end].chars().next_back();
+                rest = &rest[end..];
+                continue;
+            }
             let ch = rest.chars().next().unwrap();
             if ch == '\\'
                 && let Some(next) = rest[1..].chars().next()
                 && "\\*_`~|[]".contains(next)
             {
-                self.push(&rest[..2]);
+                if next == '\\' || (previous == Some(':') && next == '_') {
+                    self.push(&rest[..2]);
+                } else {
+                    self.push(&rest[1..2]);
+                }
                 rest = &rest[2..];
                 previous = Some(next);
                 continue;
@@ -63,8 +157,10 @@ impl Parser {
                 '`' if rest.starts_with("```") => {
                     if depth == 0 && previous.is_none_or(|c| c == '\n') {
                         let Some(fence) = self.fence(rest) else {
-                            self.push(rest);
-                            return;
+                            self.push(&rest[..3]);
+                            rest = &rest[3..];
+                            previous = Some('`');
+                            continue;
                         };
                         Some(fence)
                     } else {
@@ -72,6 +168,9 @@ impl Parser {
                     }
                 }
                 '[' if !in_link => self.link(rest),
+                '*' if rest.starts_with("***") && self.entities.len() + 2 <= MAX_ENTITIES => {
+                    self.inline(rest, "***")
+                }
                 '*' => self.inline(rest, if rest.starts_with("**") { "**" } else { "*" }),
                 '_' if !previous.is_some_and(char::is_alphanumeric) => self.inline(rest, "_"),
                 '`' if !in_link => self.inline(rest, "`"),
@@ -84,6 +183,10 @@ impl Parser {
                 // Reserve the outer entity before parsing nested styles.
                 let index = self.entities.len();
                 self.entities.push(Value::Null);
+                let combined = rest.starts_with("***");
+                if combined {
+                    self.entities.push(Value::Null);
+                }
                 if markup.literal {
                     self.push(markup.body);
                 } else {
@@ -102,6 +205,10 @@ impl Parser {
                 self.entities[index] = json!({
                     "@type":"textEntity","offset":start,"length":self.units - start,"type":kind
                 });
+                if combined {
+                    self.entities[index + 1] = self.entities[index].clone();
+                    self.entities[index + 1]["type"]["@type"] = json!("textEntityTypeItalic");
+                }
                 previous = rest[..rest.len() - markup.rest.len()].chars().next_back();
                 rest = markup.rest;
             } else {
@@ -129,7 +236,7 @@ impl Parser {
             if ch == marker && !escaped {
                 return Some(i);
             }
-            escaped = ch == '\\' && !escaped;
+            escaped = marker != '`' && ch == '\\' && !escaped;
         }
         None
     }
@@ -156,7 +263,7 @@ impl Parser {
                 && (marker != "_" || !body[offset..].starts_with(char::is_alphanumeric))
             {
                 let kind = match marker {
-                    "**" => "textEntityTypeBold",
+                    "**" | "***" => "textEntityTypeBold",
                     "*" | "_" => "textEntityTypeItalic",
                     "`" => "textEntityTypeCode",
                     "~~" => "textEntityTypeStrikethrough",
@@ -248,6 +355,24 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn url_code_escape_and_bad_fence_do_not_swallow_styles() {
+        let result = formatted_text("https://e.com/_a_/*x* `C:\\` \\*x\\*\n```rust\n***ok***");
+        assert_eq!(
+            result["text"],
+            "https://e.com/_a_/*x* C:\\ *x*\n```rust\nok"
+        );
+        assert_eq!(result["entities"].as_array().unwrap().len(), 3);
+    }
+    #[test]
+    fn editing_formatted_text_round_trips() {
+        let source = "https://e.com/_raw_/ 😀 **outer _inner_** ***a*** ~~b~~ ||c|| [d](https://e.com) `x`\n```rs\nx()\n```";
+        let formatted = formatted_text(source);
+        let text = formatted["text"].as_str().unwrap();
+        let content = json!({"@type":"messageText","text":formatted});
+        let spans = crate::store::parse_entities(Some(&content), text);
+        assert_eq!(formatted_text(&to_markdown(text, &spans)), formatted);
+    }
     use super::*;
 
     #[test]
@@ -285,7 +410,6 @@ mod tests {
             "**未闭合\n*bad _plain_text_here `bad\n~~bad ||bad",
             "C:\\_file and snake_case_123",
             "[link](file:///tmp/file) [link](https://example.com",
-            "```rust\n**this fence is unclosed**",
             "5 * 4 and a_b_c",
             "prefix \\\\ literal",
         ] {

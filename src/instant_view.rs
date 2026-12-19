@@ -92,7 +92,12 @@ fn array(value: &Value) -> &[Value] {
 
 // TDLib 1.8 uses page_blocks. Newer schemas also use blocks in these objects.
 fn children(value: &Value) -> &[Value] {
-    array(value.get("page_blocks").unwrap_or(&value["blocks"]))
+    array(
+        value
+            .get("page_blocks")
+            .filter(|v| v.is_array())
+            .unwrap_or(&value["blocks"]),
+    )
 }
 
 struct Parser {
@@ -124,7 +129,9 @@ impl Parser {
             text.truncate(text.floor_char_boundary(remaining));
             self.article.partial = true;
         }
-        if self.article.blocks.len() >= MAX_BLOCKS || (text.is_empty() && remaining == 0) {
+        if self.article.blocks.len() >= MAX_BLOCKS
+            || (text.is_empty() && (!matches!(kind, Kind::Divider) || remaining == 0))
+        {
             self.article.partial = true;
             return;
         }
@@ -133,16 +140,18 @@ impl Parser {
     }
 
     fn append(&mut self, output: &mut String, text: &str) {
-        for (index, ch) in text.char_indices() {
-            if index + ch.len_utf8() > MAX_BLOCK_BYTES
-                || output.len() + ch.len_utf8() > MAX_BLOCK_BYTES
-            {
+        for ch in text.chars() {
+            if output.len() + ch.len_utf8() > MAX_BLOCK_BYTES {
                 self.article.partial = true;
                 break;
             }
             match ch {
                 '\n' => output.push(ch),
                 '\t' if output.len() + 4 <= MAX_BLOCK_BYTES => output.push_str("    "),
+                '\t' => {
+                    self.article.partial = true;
+                    break;
+                }
                 ch if ch.is_control() => {}
                 ch => output.push(ch),
             }
@@ -150,7 +159,7 @@ impl Parser {
     }
 
     fn rich(&mut self, value: &Value, depth: usize, output: &mut String) {
-        if !self.visit(depth) || value.is_null() {
+        if value.is_null() || !self.visit(depth) {
             return;
         }
         match tag(value) {
@@ -295,6 +304,37 @@ impl Parser {
                 self.block(&block["cover"], depth + 1, indent, quoted);
                 return true;
             }
+            "pageBlockEmbeddedPost" => {
+                let nested = children(block);
+                if nested.is_empty() {
+                    self.add("[嵌入帖子]".into(), Kind::Muted, indent);
+                } else {
+                    self.blocks(nested, depth + 1, indent + 1, quoted);
+                }
+                return true;
+            }
+            "pageBlockTable" => {
+                for row in array(&block["rows"]) {
+                    if !self.visit(depth + 1) {
+                        break;
+                    }
+                    let mut text = String::new();
+                    let cells = row
+                        .as_array()
+                        .map_or_else(|| array(&row["cells"]), Vec::as_slice);
+                    for (i, cell) in cells.iter().enumerate() {
+                        if !self.visit(depth + 2) {
+                            break;
+                        }
+                        if i > 0 {
+                            self.append(&mut text, " │ ");
+                        }
+                        self.rich(&cell["text"], depth + 3, &mut text);
+                    }
+                    self.add(text, Kind::Body, indent);
+                }
+                return true;
+            }
             "pageBlockList" => {
                 for item in array(&block["items"]) {
                     if !self.visit(depth + 1) {
@@ -331,6 +371,19 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_table_uses_fallback_children_and_respects_utf8() {
+        let article=InstantViewArticle::parse(&json!({"@type":"webPageInstantView","page_blocks":null,"blocks":[{"@type":"pageBlockEmbeddedPost","blocks":[{"@type":"pageBlockTable","rows":[[{"text":"a"},{"text":"b"}]]}]}]})).unwrap();
+        assert_eq!(article.blocks[0].text, "a │ b");
+        let mut parser = Parser {
+            article,
+            bytes: MAX_BYTES - 1,
+            nodes: 0,
+        };
+        parser.add("猫".into(), Kind::Body, 0);
+        assert!(parser.article.partial);
+        assert_eq!(parser.article.blocks.len(), 1);
+    }
     use super::*;
     use serde_json::json;
 

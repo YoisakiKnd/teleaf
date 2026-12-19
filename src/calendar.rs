@@ -24,7 +24,7 @@ pub fn local(timestamp: i64) -> Option<Stamp> {
     if timestamp <= 0 {
         return None;
     }
-    let seconds = timestamp as libc::time_t;
+    let seconds = libc::time_t::try_from(timestamp).ok()?;
     let mut date = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: localtime_r writes to a valid caller-owned tm; it has no shared
     // output buffer. The application does not mutate TZ or the C environment.
@@ -35,7 +35,7 @@ pub fn local(timestamp: i64) -> Option<Stamp> {
     // SAFETY: a non-null return confirms date was initialized.
     let date = unsafe { date.assume_init() };
     Some(Stamp {
-        year: date.tm_year + 1900,
+        year: date.tm_year.checked_add(1900)?,
         month: (date.tm_mon + 1) as u8,
         day: date.tm_mday as u8,
         hour: date.tm_hour as u8,
@@ -80,6 +80,23 @@ pub fn local(_: i64) -> Option<Stamp> {
     None
 }
 
+/// TDLib finds the last message at or before a timestamp. Search the local
+/// calendar for the end of this day, including days with a DST transition.
+pub fn day_end(input: &str) -> Option<i32> {
+    if input.len() != 10 || !input.is_ascii() {
+        return None;
+    }
+    let (mut left, mut right) = (1i32, i32::MAX);
+    while left < right {
+        let mid = left + (right - left) / 2 + 1;
+        if local(i64::from(mid))?.date().as_str() <= input {
+            left = mid;
+        } else {
+            right = mid - 1;
+        }
+    }
+    (local(i64::from(left))?.date() == input).then_some(left)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

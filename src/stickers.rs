@@ -15,6 +15,7 @@ pub enum Tab {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub preview_request: Option<(String, i64, i64)>,
     pub tab: Tab,
     pub columns: usize,
     pub rows: usize,
@@ -64,6 +65,7 @@ impl App {
 }
 pub fn open(app: &mut App, worker: &TdWorker) {
     app.close_overlays();
+    app.multi_select.clear();
     app.sticker_picker = true;
     app.focus_messages = true;
     app.sticker_cursor = 0;
@@ -120,6 +122,30 @@ pub fn cycle_tab(app: &mut App, worker: &TdWorker, delta: isize) -> bool {
     let next = current.saturating_add_signed(delta).min(tabs.len() - 1);
     select_tab(app, worker, tabs[next].0)
 }
+fn emoji_query(query: &str) -> bool {
+    use unicode_properties::UnicodeEmoji;
+    use unicode_segmentation::UnicodeSegmentation;
+    !query.trim().is_empty()
+        && query.graphemes(true).all(|g| {
+            if g.chars().all(char::is_whitespace) {
+                return true;
+            }
+            let mut chars = g.chars();
+            let first = chars.next().unwrap();
+            first.is_emoji_char()
+                && (!first.is_ascii() || g.ends_with('\u{20e3}'))
+                && chars.all(|c| c.is_emoji_char_or_emoji_component())
+        })
+}
+
+#[test]
+fn emoji_search_requires_real_emoji() {
+    for s in ["あ", "한국", "。", "㐀", "𠀀", "😀猫", "123"] {
+        assert!(!emoji_query(s));
+    }
+    assert!(emoji_query("👩‍💻 1️⃣ ❤️"));
+}
+
 pub fn search(app: &mut App, worker: &TdWorker) {
     let query = app.sticker_panel.query.trim().to_owned();
     if query.is_empty() {
@@ -132,9 +158,7 @@ pub fn search(app: &mut App, worker: &TdWorker) {
     app.store.sticker_results.clear();
     app.sticker_panel.loading = true;
     select_tab(app, worker, Tab::Search);
-    let emoji = query
-        .chars()
-        .any(|c| (c as u32) >= 0x2000 && !('\u{4e00}'..='\u{9fff}').contains(&c));
+    let emoji = emoji_query(&query);
     if !send_request(
         app,
         worker,
@@ -241,6 +265,85 @@ pub fn download_visible(app: &mut App, worker: &TdWorker) {
             app.mark_file_failed(id);
         }
     }
+}
+pub fn preview_pack(app: &mut App, worker: &TdWorker) {
+    let Some(chat) = app.store.active_chat else {
+        return;
+    };
+    let Some(set) = app
+        .selected_message()
+        .map(|m| m.info.extras().set_id)
+        .filter(|id| *id != 0)
+    else {
+        return;
+    };
+    let tag = format!("preview-pack:{}", app.next_sync_generation());
+    if send_request(
+        app,
+        worker,
+        json!({"@type":"getStickerSet","set_id":set.to_string(),"@extra":tag}),
+    ) {
+        app.sticker_panel.preview_request = Some((tag, chat, set));
+    }
+}
+pub fn pack_response(app: &mut App, v: &Value) -> Option<(Option<Value>, bool)> {
+    let extra = v["@extra"].as_str()?;
+    if extra == "refresh-packs" && v["@type"] == "ok" {
+        app.notice = Some("贴纸包已更新".into());
+        return Some((
+            Some(
+                json!({"@type":"getInstalledStickerSets","sticker_type":{"@type":"stickerTypeRegular"},"@extra":"installed-sticker-sets"}),
+            ),
+            true,
+        ));
+    }
+    extra.strip_prefix("preview-pack:")?;
+    let Some((_, chat, set)) = app
+        .sticker_panel
+        .preview_request
+        .take_if(|(tag, _, _)| tag == extra)
+    else {
+        return Some((None, false));
+    };
+    if Some(chat) != app.store.active_chat {
+        return Some((None, false));
+    }
+    if v["@type"] != "stickerSet" || crate::store::integer(v.get("id")) != set {
+        app.notice = Some("无法加载贴纸包".into());
+        return Some((None, true));
+    }
+    let stickers = v["stickers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let title: String = v["title"]
+        .as_str()
+        .unwrap_or("贴纸包")
+        .chars()
+        .take(96)
+        .collect();
+    let emojis = stickers
+        .iter()
+        .take(256)
+        .map(|s| {
+            s["emoji"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("□")
+                .chars()
+                .take(16)
+                .collect()
+        })
+        .collect();
+    app.prompt(
+        crate::operations::Dialog::Pack {
+            set,
+            installed: v["is_installed"] == true,
+            emojis,
+        },
+        format!("{} 张 · {title}", stickers.len()),
+    );
+    Some((None, true))
 }
 pub fn on_response(app: &mut App, value: &Value) {
     let extra = value["@extra"].as_str().unwrap_or("");

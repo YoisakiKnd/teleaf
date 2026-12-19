@@ -140,6 +140,14 @@ impl DemoProxy {
     }
 }
 
+// Only synthetic demo messages live here. Never retain the request or its tags.
+fn record(posted: &mut VecDeque<Value>, message: &Value) {
+    if posted.len() >= 128 {
+        posted.pop_front();
+    }
+    posted.push_back(message.clone());
+}
+
 pub(crate) fn serve(events: SyncSender<TdEvent>, commands: Receiver<TdCommand>) {
     let directory = std::env::temp_dir().join(format!("tg-tui-demo-{}", std::process::id()));
     let path = directory.join("preview.png");
@@ -234,22 +242,26 @@ pub(crate) fn serve(events: SyncSender<TdEvent>, commands: Receiver<TdCommand>) 
         enabled: false,
     }];
     let mut next_proxy = 1;
-    let mut posted: VecDeque<Value> = VecDeque::new();
+    let mut posted: VecDeque<_> = [1, 2, 3, 4, 80]
+        .into_iter()
+        .flat_map(|chat| messages(chat, &path, &detail_path))
+        .collect();
     while let Ok(TdCommand::Request(request)) = commands.recv() {
         let chat = request["chat_id"].as_i64().unwrap_or(1);
         let extra = request.get("@extra").cloned().unwrap_or(Value::Null);
         if request["@type"] == "sendMessageAlbum" {
+            let album = next_id + 1;
             for content in request["input_message_contents"]
                 .as_array()
                 .into_iter()
                 .flatten()
             {
                 next_id += 1;
-                if !send(
-                    json!({"@type":"updateNewMessage","message":{"id":next_id,"chat_id":chat,"is_outgoing":true,
-                    "content":{"@type":"messageText","text":{"text":demo_attachment(content)}}}}),
-                ) {
-                    break;
+                let message = json!({"@type":"message","id":next_id,"chat_id":chat,"topic_id":request["topic_id"],"media_album_id":album,"is_outgoing":true,
+                    "content":{"@type":"messageText","text":{"text":demo_attachment(content)}}});
+                record(&mut posted, &message);
+                if !send(json!({"@type":"updateNewMessage","message":message})) {
+                    return;
                 }
             }
             if extra
@@ -366,52 +378,46 @@ pub(crate) fn serve(events: SyncSender<TdEvent>, commands: Receiver<TdCommand>) 
             }
             "forwardMessages" => {
                 let source = request["from_chat_id"].as_i64().unwrap_or(1);
-                let id = request["message_ids"][0].as_i64();
-                let original = posted
-                    .iter()
-                    .rev()
-                    .find(|m| m["chat_id"].as_i64() == Some(source) && m["id"].as_i64() == id)
-                    .cloned()
-                    .or_else(|| {
-                        messages(source, &path, &detail_path)
-                            .into_iter()
-                            .find(|m| m["id"].as_i64() == id)
-                    });
-                let forwarded = original.map(|mut message| {
-                    next_id += 1;
-                    message["@type"] = json!("message");
-                    message["id"] = json!(next_id);
-                    message["chat_id"] = json!(chat);
-                    message["is_outgoing"] = json!(true);
-                    message["sender_id"] = json!({"@type":"messageSenderUser","user_id":999});
-                    message
-                });
-                if let Some(message) = &forwarded {
-                    if posted.len() == 128 {
-                        posted.pop_front();
-                    }
-                    posted.push_back(message.clone());
+                let forwarded: Vec<_> = request["message_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(100)
+                    .map(|id| {
+                        let Some(mut message) = posted
+                            .iter()
+                            .find(|m| m["chat_id"] == source && m["id"] == *id)
+                            .cloned()
+                        else {
+                            return Value::Null;
+                        };
+                        next_id += 1;
+                        message["@type"] = json!("message");
+                        message["id"] = json!(next_id);
+                        message["chat_id"] = json!(chat);
+                        message["topic_id"] = request["topic_id"].clone();
+                        message["is_outgoing"] = json!(true);
+                        message["sender_id"] = json!({"@type":"messageSenderUser","user_id":999});
+                        message
+                    })
+                    .collect();
+                for message in forwarded.iter().filter(|m| !m.is_null()) {
+                    record(&mut posted, message);
                     if !send(json!({"@type":"updateNewMessage","message":message})) {
-                        break;
+                        return;
                     }
                 }
-                json!({"@type":"messages","@extra":extra,"messages":[forwarded]})
+                json!({"@type":"messages","@extra":extra,"messages":forwarded})
             }
             "loadChats" => {
                 json!({"@type":"error","code":404,"message":"All chats loaded","@extra":extra})
             }
             "getChatHistory" | "getForumTopicHistory" | "getMessageThreadHistory" => {
-                let mut history = if chat == 999 {
-                    Vec::new()
-                } else {
-                    messages(chat, &path, &detail_path)
-                };
-                history.extend(
-                    posted
-                        .iter()
-                        .filter(|m| m["chat_id"].as_i64() == Some(chat))
-                        .cloned(),
-                );
+                let mut history: Vec<_> = posted
+                    .iter()
+                    .filter(|m| m["chat_id"] == chat)
+                    .cloned()
+                    .collect();
                 if request["@type"] == "getForumTopicHistory" {
                     history
                         .retain(|m| m["topic_id"]["forum_topic_id"] == request["forum_topic_id"]);
@@ -443,10 +449,7 @@ pub(crate) fn serve(events: SyncSender<TdEvent>, commands: Receiver<TdCommand>) 
                     .cloned()
                     .unwrap_or_else(|| json!({"text":demo_attachment(content)}));
                 let message = json!({"@type":"message","id":next_id,"chat_id":chat,"topic_id":request["topic_id"],"is_outgoing":true,"content":{"@type":"messageText","text":text}});
-                if posted.len() == 128 {
-                    posted.pop_front();
-                }
-                posted.push_back(message.clone());
+                record(&mut posted, &message);
                 if extra
                     .as_str()
                     .is_some_and(|tag| tag.starts_with("attachment:"))
@@ -457,8 +460,14 @@ pub(crate) fn serve(events: SyncSender<TdEvent>, commands: Receiver<TdCommand>) 
             }
             "searchChatMessages" => {
                 let query = request["query"].as_str().unwrap_or("");
-                let found: Vec<_> = messages(chat, &path, &detail_path)
-                    .into_iter()
+                let found: Vec<_> = posted
+                    .iter()
+                    .rev()
+                    .filter(|m| {
+                        m["chat_id"] == chat
+                            && (request["topic_id"].is_null()
+                                || m["topic_id"] == request["topic_id"])
+                    })
                     .filter(|message| {
                         demo_search_matches(message, query, request["filter"]["@type"].as_str())
                     })
@@ -468,14 +477,21 @@ pub(crate) fn serve(events: SyncSender<TdEvent>, commands: Receiver<TdCommand>) 
             }
             "searchMessages" => {
                 let query = request["query"].as_str().unwrap_or("");
-                let found: Vec<_> = (1..=3)
-                    .flat_map(|chat| messages(chat, &path, &detail_path))
+                let found: Vec<_> = posted
+                    .iter()
+                    .rev()
                     .filter(|message| demo_search_matches(message, query, None))
                     .take(32)
                     .collect();
                 json!({"@type":"foundMessages","@extra":extra,"messages":found})
             }
             "deleteMessages" => {
+                posted.retain(|m| {
+                    m["chat_id"] != chat
+                        || !request["message_ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.contains(&m["id"]))
+                });
                 if !send(
                     json!({"@type":"updateDeleteMessages","chat_id":chat,"message_ids":request["message_ids"]}),
                 ) {
@@ -484,6 +500,12 @@ pub(crate) fn serve(events: SyncSender<TdEvent>, commands: Receiver<TdCommand>) 
                 json!({"@type":"ok","@extra":extra})
             }
             "editMessageText" => {
+                if let Some(message) = posted
+                    .iter_mut()
+                    .find(|m| m["chat_id"] == chat && m["id"] == request["message_id"])
+                {
+                    message["content"] = json!({"@type":"messageText","text":request["input_message_content"]["text"]});
+                }
                 json!({"@type":"updateMessageContent","chat_id":chat,"message_id":request["message_id"],"new_content":{"@type":"messageText","text":request.pointer("/input_message_content/text").cloned().unwrap_or(Value::Null)}})
             }
             "getRecentStickers" | "getFavoriteStickers" | "searchStickers" => {

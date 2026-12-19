@@ -38,17 +38,16 @@ impl Backend {
     pub(super) fn detect() -> Result<Self, String> {
         let preference = std::env::var("TG_NOTIFY_BACKEND").unwrap_or_default();
         let terminal = io::stdout().is_terminal();
-        let remote =
-            std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some();
+        use crate::terminal::present;
+        let remote = present("SSH_TTY") || present("SSH_CONNECTION");
         let desktop = !cfg!(target_os = "linux")
             || ["DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY"]
                 .iter()
-                .any(|key| std::env::var_os(key).is_some());
+                .any(|key| present(key));
         let env = |key| std::env::var(key).unwrap_or_default().to_ascii_lowercase();
         let program = env("TERM_PROGRAM");
         let term = env("TERM");
-        let present = |key: &str| std::env::var_os(key).is_some();
-        let mux = if present("TMUX") {
+        let mux = if crate::terminal::is_tmux() {
             Mux::Tmux
         } else if present("STY") || term.starts_with("screen") {
             Mux::Screen
@@ -76,7 +75,17 @@ impl Backend {
                 }
                 Ok(Self::automatic(
                     std::env::consts::OS,
-                    detected.filter(|_| terminal),
+                    detected.filter(|_| {
+                        terminal
+                            && !(cfg!(target_os = "linux")
+                                && desktop
+                                && !remote
+                                && present("VTE_VERSION")
+                                && detect_protocol(&program, &term, |key| {
+                                    key != "VTE_VERSION" && present(key)
+                                })
+                                .is_none())
+                    }),
                     !remote && desktop,
                     mux,
                 ))
@@ -133,6 +142,13 @@ impl Backend {
 }
 
 fn detect_protocol(program: &str, term: &str, present: impl Fn(&str) -> bool) -> Option<Protocol> {
+    match program {
+        "kitty" => return Some(Protocol::Osc99),
+        "wezterm" | "ghostty" | "foot" => return Some(Protocol::Osc777),
+        "iterm.app" => return Some(Protocol::Osc9),
+        "" | "tmux" | "screen" => {}
+        _ => return None,
+    }
     if present("WT_SESSION")
         || present("GNOME_TERMINAL_SCREEN")
         || present("GNOME_TERMINAL_SERVICE")
@@ -164,16 +180,19 @@ fn detect_protocol(program: &str, term: &str, present: impl Fn(&str) -> bool) ->
 
 fn field(text: &str, bytes: usize, osc: bool) -> String {
     let mut field = String::new();
-    for ch in text.chars().take(2048) {
-        let ch = if ch.is_control() || (osc && matches!(ch, ';' | '\u{2028}' | '\u{2029}')) {
-            ' '
-        } else {
-            ch
-        };
-        if field.len() + ch.len_utf8() > bytes {
+    use unicode_segmentation::UnicodeSegmentation;
+    for grapheme in text.graphemes(true).take(2048) {
+        if field.len() + grapheme.len() > bytes {
             break;
         }
-        field.push(ch);
+        for ch in grapheme.chars() {
+            let ch = if ch.is_control() || (osc && matches!(ch, ';' | '\u{2028}' | '\u{2029}')) {
+                ' '
+            } else {
+                ch
+            };
+            field.push(ch);
+        }
     }
     field
 }
@@ -291,6 +310,13 @@ pub(super) fn run_hook(
             .take()
             .expect("piped stdin")
             .write_all(&bytes)
+            .or_else(|e| {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
             .map_err(|error| format!("无法写入通知命令：{error}"))?;
         loop {
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
@@ -330,6 +356,11 @@ mod tests {
 
     #[test]
     fn terminal_detection_prefers_implemented_protocols() {
+        assert_eq!(field("ab👨‍👩‍👧", 8, true), "ab");
+        assert_eq!(
+            detect_protocol("kitty", "xterm-ghostty", |_| true),
+            Some(Protocol::Osc99)
+        );
         for (program, term, marker, expected) in [
             ("kitty", "", "", Some(Protocol::Osc99)),
             ("ghostty", "", "", Some(Protocol::Osc777)),

@@ -5,6 +5,7 @@ mod auth;
 mod calendar;
 mod cli;
 mod clipboard;
+mod completion;
 mod config;
 mod demo;
 mod instant_view;
@@ -13,8 +14,10 @@ mod markdown;
 mod media;
 mod menu;
 mod notifications;
+mod operations;
 mod parity;
 mod proxy;
+mod qr;
 mod quick_message;
 mod resample;
 mod selection;
@@ -50,6 +53,7 @@ use auth::AuthFlow;
 use media::MediaManager;
 use store::{Message, Store};
 use tdlib::{TdEvent, TdWorker};
+use ui::ActiveOverlay;
 
 const AUTO_ANIMATION_MAX_BYTES: u64 = 6 * 1024 * 1024;
 
@@ -64,10 +68,10 @@ enum InputMode {
 }
 
 struct SavedDraft {
+    quote: Option<String>,
     mode: InputMode,
     text: String,
     cursor: usize,
-    suspended: Option<(InputMode, String, usize)>,
 }
 
 struct ReadingPosition {
@@ -103,6 +107,23 @@ fn enable_mouse_capture(writer: &mut impl io::Write) -> io::Result<()> {
     execute!(writer, crossterm::style::Print(MOUSE_CAPTURE))
 }
 
+static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn restore_terminal() {
+    if TERMINAL_ACTIVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let _ = execute!(
+            io::stdout(),
+            EndSynchronizedUpdate,
+            DisableBracketedPaste,
+            crossterm::event::DisableFocusChange,
+            DisableMouseCapture,
+            crossterm::style::Print(MOUSE_RELEASE),
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+        // Windows mouse cleanup can restore the raw keyboard flags.
+        let _ = disable_raw_mode();
+    }
+}
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
@@ -110,6 +131,7 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn new() -> io::Result<Self> {
         enable_raw_mode()?;
+        TERMINAL_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         let mut stdout = io::stdout();
         if let Err(error) = execute!(
             stdout,
@@ -119,28 +141,14 @@ impl TerminalGuard {
         )
         .and_then(|_| enable_mouse_capture(&mut stdout))
         {
-            let _ = execute!(
-                stdout,
-                DisableBracketedPaste,
-                crossterm::event::DisableFocusChange,
-                DisableMouseCapture,
-                LeaveAlternateScreen
-            );
-            let _ = disable_raw_mode();
+            restore_terminal();
             return Err(error);
         }
 
         match Terminal::new(CrosstermBackend::new(stdout)) {
             Ok(terminal) => Ok(Self { terminal }),
             Err(error) => {
-                let _ = execute!(
-                    io::stdout(),
-                    DisableBracketedPaste,
-                    crossterm::event::DisableFocusChange,
-                    DisableMouseCapture,
-                    LeaveAlternateScreen
-                );
-                let _ = disable_raw_mode();
+                restore_terminal();
                 Err(error)
             }
         }
@@ -149,18 +157,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            EndSynchronizedUpdate,
-            DisableBracketedPaste,
-            crossterm::event::DisableFocusChange,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        // On Windows DisableMouseCapture restores the mode saved AFTER raw mode
-        // was enabled. Restore cooked keyboard input last.
-        let _ = disable_raw_mode();
-        let _ = self.terminal.show_cursor();
+        restore_terminal();
     }
 }
 
@@ -185,6 +182,8 @@ struct ThreadView {
 
 struct App {
     demo: bool,
+    preference_dir: Option<std::path::PathBuf>,
+    download_dir: Option<String>,
     status: String,
     tdlib_path: Option<String>,
     tdlib_connected: bool,
@@ -221,11 +220,17 @@ struct App {
     show_settings: bool,
     show_chat_info: bool,
     chat_info_modal: bool,
+    info_scroll: u16,
+    info_focus: Option<ui::Action>,
+    visible_messages: Vec<i64>,
     quick_switcher: Option<QuickSwitcher>,
     collapsed_pin_chat: Option<i64>,
     multi_select: Vec<i64>,
     confirm_delete_many: bool,
     forward_many: bool,
+    choice: Option<operations::Choice>,
+    forward: operations::Forward,
+    silent_send: bool,
     composer_width: usize,
     settings_focus: Option<ui::Action>,
     action_menu: Option<usize>,
@@ -260,16 +265,23 @@ struct App {
     mouse_press: Option<(crossterm::event::MouseButton, ui::Target)>,
     composer_focus: bool,
     draft_cursor: usize,
+    reply_quote: Option<String>,
+    completion: completion::State,
     drafts: VecDeque<(i64, SavedDraft)>,
     suspended_input: Option<(InputMode, String, usize)>,
     modal_scroll: u16,
     modal_visible: usize,
+    hit_overlay: Option<ActiveOverlay>,
     hit_targets: Vec<(ratatui::layout::Rect, ui::Target)>,
+    revealed_spoilers: std::collections::HashSet<i64>,
     search_query: String,
     show_search: bool,
     confirm_delete: Option<i64>,
+    delete_revoke: bool,
+    delete_toggle: bool,
     forward_message: Option<i64>,
     requested_files: HashSet<i32>,
+    active_downloads: HashSet<i32>,
     failed_files: HashSet<i32>,
     history_loading: bool,
     input_mode: InputMode,
@@ -280,12 +292,26 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        Self::with_parts(AuthFlow::new(), MediaManager::new())
+        let mut app = Self::with_parts(AuthFlow::new(), MediaManager::new());
+        app.preference_dir = config::Config::data_dir().ok();
+        let prefs = config::Preferences::load();
+        app.mouse_enabled = prefs.mouse_enabled.unwrap_or(true);
+        app.download_dir = prefs.download_dir;
+        app
+    }
+    fn persist(&self, changes: config::Preferences) {
+        if !self.demo
+            && let Some(dir) = &self.preference_dir
+        {
+            let _ = changes.save(dir);
+        }
     }
 
     fn with_parts(auth: AuthFlow, media: MediaManager) -> Self {
         Self {
             demo: false,
+            preference_dir: None,
+            download_dir: None,
             status: "正在连接 TDLib…".into(),
             tdlib_path: None,
             tdlib_connected: false,
@@ -321,12 +347,18 @@ impl App {
             show_help: false,
             show_settings: false,
             show_chat_info: false,
-            chat_info_modal: false,
+            chat_info_modal: true,
+            info_scroll: 0,
+            info_focus: None,
+            visible_messages: Vec::new(),
             quick_switcher: None,
             collapsed_pin_chat: None,
             multi_select: Vec::new(),
             confirm_delete_many: false,
             forward_many: false,
+            choice: None,
+            forward: Default::default(),
+            silent_send: false,
             composer_width: 40,
             action_menu: None,
             menu_scope: menu::Scope::default(),
@@ -361,16 +393,23 @@ impl App {
             preview_view: media::View::default(),
             composer_focus: true,
             draft_cursor: usize::MAX,
+            reply_quote: None,
+            completion: Default::default(),
             drafts: VecDeque::new(),
             suspended_input: None,
             modal_scroll: 0,
             modal_visible: 1,
+            hit_overlay: None,
             hit_targets: Vec::new(),
+            revealed_spoilers: Default::default(),
             search_query: String::new(),
             show_search: false,
             confirm_delete: None,
+            delete_revoke: true,
+            delete_toggle: false,
             forward_message: None,
             requested_files: HashSet::new(),
+            active_downloads: HashSet::new(),
             failed_files: HashSet::new(),
             history_loading: false,
             input_mode: InputMode::Off,
@@ -394,6 +433,35 @@ impl App {
         self.notifications.set_viewed(viewed);
     }
 
+    fn observe_auto_download(&mut self, file: &Value, response: bool) -> bool {
+        let Some(id) = file["id"].as_i64().and_then(|v| i32::try_from(v).ok()) else {
+            return false;
+        };
+        let local = &file["local"];
+        if local["is_downloading_completed"] == true {
+            self.active_downloads.remove(&id);
+            return self.requested_files.remove(&id) | self.failed_files.remove(&id);
+        }
+        if !self.requested_files.contains(&id) {
+            return false;
+        }
+        // A tagged reply can itself report a failed start. An unsolicited
+        // partial snapshot may precede the first active update.
+        let stopped = local["is_downloading_active"] == false
+            && (response
+                || self.active_downloads.contains(&id)
+                || local["is_downloading_completed"] == false);
+        if stopped || local["can_be_downloaded"] == false {
+            self.active_downloads.remove(&id);
+            self.requested_files.remove(&id);
+            self.mark_file_failed(id);
+            return true;
+        }
+        if local["is_downloading_active"] == true {
+            self.active_downloads.insert(id);
+        }
+        false
+    }
     fn apply(&mut self, event: TdEvent) -> (Option<Value>, bool) {
         match event {
             TdEvent::Connected { version, path } => {
@@ -403,13 +471,21 @@ impl App {
                 (None, true)
             }
             TdEvent::Error(message) => {
-                self.status = message;
-                self.tdlib_connected = false;
-                self.fail_instant_view();
+                if self.tdlib_connected {
+                    // A malformed update does not terminate an established worker.
+                    self.notice = Some(message);
+                    self.notice_error = true;
+                } else {
+                    self.status = message;
+                    self.fail_instant_view();
+                }
                 (None, true)
             }
             TdEvent::Update(value) => {
                 self.clipboard.observe_upload(&value);
+                if let Some(result) = stickers::pack_response(self, &value) {
+                    return result;
+                }
                 if let Some(result) = quick_message::receive(self, &value) {
                     return result;
                 }
@@ -417,7 +493,7 @@ impl App {
                 if let Some(changed) = menu::receive(self, &value) {
                     return (None, changed);
                 }
-                let menu_changed = menu::invalidate(self, &value);
+                let mut menu_changed = menu::invalidate(self, &value);
                 if let Some((request, changed)) = self.receive_proxy(&value) {
                     return (request, changed || menu_changed);
                 }
@@ -456,25 +532,14 @@ impl App {
                     .into();
                     return (None, true);
                 }
-                let media_changed =
-                    self.last_update == "updateFile" && self.observe_large_file(&value["file"]);
-                if self.last_update == "updateFile" || self.last_update == "file" {
-                    let file = if self.last_update == "updateFile" {
-                        value.get("file")
-                    } else {
-                        Some(&value)
-                    };
-                    if let Some(file) = file
-                        && file
-                            .pointer("/local/is_downloading_completed")
-                            .and_then(Value::as_bool)
-                            == Some(true)
-                        && let Some(id) = file.get("id").and_then(Value::as_i64)
-                    {
-                        self.requested_files.remove(&(id as i32));
-                        self.failed_files.remove(&(id as i32));
+                let media_changed = match self.last_update.as_str() {
+                    "updateFile" => {
+                        self.observe_large_file(&value["file"])
+                            | self.observe_auto_download(&value["file"], false)
                     }
-                }
+                    "file" => self.observe_auto_download(&value, true),
+                    _ => false,
+                };
                 if self.last_update == "error" && value["@extra"].as_str() == Some("sender-name") {
                     // Keep the ID fallback when metadata is unavailable; don't interrupt login.
                     return (None, false);
@@ -485,13 +550,16 @@ impl App {
                         .and_then(|extra| extra.strip_prefix("download:"))
                         .and_then(|id| id.parse::<i32>().ok())
                 {
+                    self.active_downloads.remove(&id);
                     self.requested_files.remove(&id);
                     self.mark_file_failed(id);
                     return (None, true);
                 }
                 // Invalidate only affected layout heights; file and chat updates keep them.
                 match self.last_update.as_str() {
-                    "messages" | "foundChatMessages" => self.timeline_heights.clear(),
+                    "messages" | "foundChatMessages" | "updatePoll" => {
+                        self.timeline_heights.clear()
+                    }
                     "updateMessageContent" | "updateMessageEdited" | "updateMessageSendFailed" => {
                         let id = value["message_id"]
                             .as_i64()
@@ -546,7 +614,24 @@ impl App {
                         self.timeline_anchor = Some((new, offset));
                     }
                 }
-                let store_changed = self.store.apply(&value) || media_changed;
+                let deleted_preview = self.last_update == "updateDeleteMessages"
+                    && value["from_cache"] != true
+                    && value["chat_id"].as_i64() == self.store.active_chat
+                    && self.preview_message.is_some_and(|id| {
+                        value["message_ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|item| item.as_i64() == Some(id)))
+                    });
+                if deleted_preview {
+                    self.close_preview();
+                }
+                let store_changed = self.store.apply(&value) || media_changed || deleted_preview;
+                if self.last_update == "updateNewMessage"
+                    && self.store.message_in_window(&value["message"])
+                    && value["message"]["reply_markup"]["@type"] == "replyMarkupForceReply"
+                {
+                    self.focus_force_reply();
+                }
                 if self.last_update == "updateFile"
                     && let Some(id) = value["file"]["id"].as_i64()
                     && self.large_file_pending(id as i32)
@@ -579,7 +664,7 @@ impl App {
                             .chat_ids()
                             .any(|id| Some(id) == self.selected_chat))
                 {
-                    self.selected_chat = self.store.chat_ids().next();
+                    self.selected_chat = self.filtered_chats().first().copied();
                 }
                 if self.selected_message.is_none()
                     || !self
@@ -589,6 +674,7 @@ impl App {
                 {
                     self.selected_message = self.active_messages().last().map(|message| message.id);
                 }
+                menu_changed |= menu::close_stale(self);
                 let auth_request = self.auth.on_update(&value);
                 if value["@extra"].as_str() == Some("refresh-favorites") {
                     return (
@@ -640,7 +726,7 @@ impl App {
     }
 
     fn move_selected(&mut self, delta: isize) {
-        let ids: Vec<_> = self.store.chat_ids().collect();
+        let ids = self.filtered_chats();
         if ids.is_empty() {
             return;
         }
@@ -654,22 +740,19 @@ impl App {
     }
 
     fn has_overlay(&self) -> bool {
-        self.proxy.open
-            || self.link_picker.is_some()
-            || self.inline_picker.is_some()
-            || self.instant_view.is_some()
-            || self.show_topics
-            || self.show_help
-            || self.show_settings
-            || self.show_folders
-            || self.quick_switcher.is_some()
-            || (self.show_chat_info && self.chat_info_modal)
-            || self.action_menu.is_some()
-            || self.sticker_picker
-            || self.attachments.is_some()
-            || self.confirm_delete.is_some()
-            || self.forward_message.is_some()
-            || self.preview_message.is_some()
+        self.active_overlay().is_some()
+    }
+
+    fn dismiss_overlay(&mut self) {
+        if self.active_overlay() == Some(ui::ActiveOverlay::Proxy) && self.show_settings {
+            self.proxy.open = false;
+            self.proxy.form = None;
+            self.hit_targets.clear();
+            self.drag = None;
+            self.mouse_press = None;
+        } else {
+            self.close_overlays();
+        }
     }
 
     fn finish_photo_worker(&mut self) {
@@ -680,6 +763,12 @@ impl App {
     }
 
     fn close_overlays(&mut self) {
+        self.sticker_panel.preview_request = None;
+        self.choice = None;
+        if self.forward.album {
+            self.multi_select.clear()
+        }
+        self.forward = Default::default();
         self.clipboard.cancel();
         self.quick_message.cancel_preparation();
         if self.sticker_picker {
@@ -706,6 +795,7 @@ impl App {
         if self.chat_info_modal {
             self.show_chat_info = false;
         }
+        self.info_focus = None;
         self.settings_focus = None;
         self.action_menu = None;
         self.sticker_picker = false;
@@ -734,9 +824,24 @@ impl App {
         }
     }
 
+    fn draft_source(&self) -> Option<(InputMode, &str, usize)> {
+        let (mode, text, cursor) = match &self.suspended_input {
+            Some((mode, text, cursor)) => (*mode, text.as_str(), *cursor),
+            // Esc parks a Send draft in place, keeping the editor unfocused.
+            None if self.input_mode == InputMode::Off && !self.draft.is_empty() => {
+                (InputMode::Send, self.draft.as_str(), self.draft_cursor)
+            }
+            None => (self.input_mode, self.draft.as_str(), self.draft_cursor),
+        };
+        matches!(mode, InputMode::Send | InputMode::Reply(_)).then_some((mode, text, cursor))
+    }
+
     fn local_draft_preview(&self, chat_id: i64) -> Option<&str> {
-        if self.store.active_chat == Some(chat_id) && !self.draft.is_empty() {
-            return Some(&self.draft);
+        if self.store.active_chat == Some(chat_id) && self.store.message_scope.is_none() {
+            return self
+                .draft_source()
+                .map(|(_, text, _)| text)
+                .filter(|text| !text.is_empty());
         }
         self.drafts
             .iter()
@@ -762,6 +867,7 @@ impl App {
         self.media.last_error = None;
         let mut requests: Vec<_> = self.flush_draft(Instant::now(), true).into_iter().collect();
         self.park_composer();
+        self.revealed_spoilers.clear();
         self.clipboard.cancel();
         if previous == Some(id) {
             self.store.set_message_scope(None);
@@ -807,28 +913,24 @@ impl App {
 
     fn save_draft(&mut self) {
         if let Some(id) = self.store.active_chat {
-            self.drafts.retain(|(chat, ..)| *chat != id);
-            if !self.draft.is_empty() || self.suspended_input.is_some() {
-                self.drafts.push_back((
-                    id,
-                    SavedDraft {
-                        mode: self.input_mode,
-                        text: std::mem::take(&mut self.draft),
-                        cursor: self.draft_cursor,
-                        suspended: self.suspended_input.take(),
-                    },
-                ));
+            self.drafts.retain(|(chat, _)| *chat != id);
+            if let Some((mode, text, cursor)) = self.draft_source()
+                && (!text.is_empty() || matches!(mode, InputMode::Reply(_)))
+            {
+                let saved = SavedDraft {
+                    quote: self.reply_quote.clone(),
+                    mode,
+                    text: text.to_owned(),
+                    cursor,
+                };
+                self.drafts.push_back((id, saved));
             }
             while self.drafts.len() > 16
                 || self
                     .drafts
                     .iter()
                     .map(|(_, saved)| {
-                        saved.text.len()
-                            + saved
-                                .suspended
-                                .as_ref()
-                                .map_or(0, |(_, text, _)| text.len())
+                        saved.text.len() + saved.quote.as_ref().map_or(0, String::len)
                     })
                     .sum::<usize>()
                     > 524288
@@ -836,8 +938,12 @@ impl App {
                 self.drafts.pop_front();
             }
         }
+        self.suspended_input = None;
         self.draft.clear();
+        self.reply_quote = None;
+        self.completion = Default::default();
         self.input_mode = InputMode::Off;
+        self.composer_focus = false;
         self.draft_cursor = usize::MAX;
     }
 
@@ -845,9 +951,9 @@ impl App {
         if let Some(index) = self.drafts.iter().position(|(chat, ..)| *chat == id) {
             let (_, saved) = self.drafts.remove(index).expect("draft");
             self.input_mode = saved.mode;
+            self.reply_quote = saved.quote;
             self.draft = saved.text;
             self.draft_cursor = saved.cursor;
-            self.suspended_input = saved.suspended;
         }
         self.composer_focus = self.input_mode != InputMode::Off;
     }
@@ -867,7 +973,14 @@ impl App {
             .find(|message| message.id == selected)
     }
 
+    fn cancel_message_preparation(&mut self) {
+        self.quick_message.cancel_preparation();
+        if let Some(check) = &mut self.message_check {
+            check.cancel_pending();
+        }
+    }
     fn move_message(&mut self, delta: isize) {
+        self.cancel_message_preparation();
         self.reveal_message = true;
         let messages = self.active_messages();
         if messages.is_empty() {
@@ -904,6 +1017,7 @@ impl App {
     }
 
     fn step_album(&mut self, delta: isize) {
+        self.cancel_message_preparation();
         let Some(group) = self.selected_album() else {
             return;
         };
@@ -925,7 +1039,16 @@ impl App {
         } else {
             self.draft.trim().to_owned()
         };
+        let caption = if let InputMode::Edit(id) = self.input_mode {
+            self.active_messages()
+                .iter()
+                .find(|m| m.id == id && m.info.caption_start.is_some())
+                .map(|m| m.info.caption_above)
+        } else {
+            None
+        };
         if text.is_empty()
+            && caption.is_none()
             && !(self.input_mode == InputMode::Search
                 && self.parity.filter != parity::MediaFilter::All)
         {
@@ -940,9 +1063,17 @@ impl App {
         }
         let mut request = match self.input_mode {
             InputMode::Off => return None,
-            InputMode::Send => actions::send_text(chat_id, text, None),
-            InputMode::Reply(message_id) => actions::send_text(chat_id, text, Some(message_id)),
-            InputMode::Edit(message_id) => actions::edit_text(chat_id, message_id, text),
+            InputMode::Send => actions::send_text(chat_id, text, None, None),
+            InputMode::Reply(message_id) => {
+                actions::send_text(chat_id, text, Some(message_id), self.reply_quote.as_deref())
+            }
+            InputMode::Edit(message_id) => {
+                if let Some(above) = caption {
+                    actions::edit_caption(chat_id, message_id, &text, above)
+                } else {
+                    actions::edit_text(chat_id, message_id, text)
+                }
+            }
             InputMode::Search => {
                 let mut request = actions::search(chat_id, text);
                 request["filter"] = json!({"@type":self.parity.filter.tdlib_type()});
@@ -1111,14 +1242,7 @@ impl App {
             self.notice = Some("文件尚未下载；先按 v 下载".into());
             return;
         };
-        let launcher = if cfg!(target_os = "macos") {
-            "open"
-        } else if cfg!(target_os = "windows") {
-            "explorer"
-        } else {
-            "xdg-open"
-        };
-        match Command::new(launcher).arg(path).spawn() {
+        match std::fs::canonicalize(path).and_then(launch_external) {
             Ok(_) => self.notice = Some("已请求系统打开文件".into()),
             Err(error) => self.notice = Some(format!("无法打开文件：{error}")),
         }
@@ -1146,7 +1270,7 @@ impl App {
             .map(|meta| meta.file_name.as_str())
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        match export_file_to_downloads(&path, suggested.as_deref()) {
+        match export_file_to_downloads(&path, suggested.as_deref(), self.download_dir.as_deref()) {
             Ok(dest) => {
                 self.notice = Some(format!("已保存到 {}", dest.display()));
                 self.notice_error = false;
@@ -1180,15 +1304,21 @@ impl App {
 }
 
 fn export_file_to_downloads(
+    // Resolved at startup, and updated immediately on reset.
     source: &str,
     suggested_name: Option<&str>,
+    custom: Option<&str>,
 ) -> Result<std::path::PathBuf, String> {
     let source_path = std::path::Path::new(source);
     if !source_path.is_file() {
         return Err("源文件不存在或已被清理".into());
     }
-    let downloads = directories::UserDirs::new()
-        .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf))
+    let downloads = custom
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            directories::UserDirs::new()
+                .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf))
+        })
         .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Downloads")))
         .ok_or_else(|| "无法确定下载目录".to_owned())?;
     export_file(source_path, suggested_name, &downloads)
@@ -1318,6 +1448,11 @@ fn drain_events(receiver: &Receiver<TdEvent>, app: &mut App, worker: &TdWorker) 
                         worker,
                         config::tdlib_boolean_option("disable_top_chats"),
                     );
+                    send_request(
+                        app,
+                        worker,
+                        json!({"@type":"getOption","name":"unix_time","@extra":"notification-clock"}),
+                    );
                     for request in app.notifications.requests() {
                         changed |= !send_request(app, worker, request);
                     }
@@ -1354,6 +1489,9 @@ fn send_request(app: &mut App, worker: &TdWorker, mut request: Value) -> bool {
             return false;
         }
         app.scope_outgoing_request(&mut request);
+        if app.silent_send {
+            request["options"] = json!({"@type":"messageSendOptions","disable_notification":true});
+        }
     }
     let extra = &request["@extra"];
     let quick = extra["kind"] == "quick-message";
@@ -1406,6 +1544,8 @@ fn start_clipboard_paste(app: &mut App) {
         .start(app.store.active_chat.unwrap(), app.input_mode)
     {
         app.notice = Some("正在读取剪贴板…（Esc 取消）".into());
+    } else {
+        app.notice = Some("剪贴板仍在读取，请稍后重试".into());
     }
 }
 
@@ -1426,8 +1566,8 @@ fn accept_clipboard(
     let result = result.and_then(|content| {
         let (paths, image) = match content {
             clipboard::Content::Text(text) => {
-                paste_text(app, &text);
                 app.notice = Some("已粘贴剪贴板文字".into());
+                paste_text(app, &text);
                 return Ok(());
             }
             clipboard::Content::Files(paths) => (paths, None),
@@ -1449,12 +1589,20 @@ fn accept_clipboard(
         {
             return Err("本次运行的剪贴板暂存已达 256 MiB；请改用已保存的文件".into());
         }
+        if paths.is_empty() || paths.len() > attachments::MAX_FILES {
+            return Err("剪贴板文件数量无效".into());
+        }
         let opened = app.attachments.is_none();
         if opened {
             interaction::open_attachments(app, image.is_some() || attachments::photo_paths(&paths));
         }
         let picker = app.attachments.as_mut().unwrap();
-        picker.add(paths)?;
+        if let Err(error) = picker.add(paths) {
+            if opened {
+                app.attachments = None;
+            }
+            return Err(error);
+        }
         if let Some(image) = image {
             picker.clipboard_images.push(std::sync::Arc::new(image));
             picker.quick_confirm = opened;
@@ -1471,33 +1619,45 @@ fn accept_clipboard(
     }
 }
 
+fn open_path_draft(app: &mut App, pasted: Option<&str>) -> bool {
+    let value = pasted.unwrap_or(&app.draft);
+    let Some((prefix, paths)) = attachments::split_files(value) else {
+        return false;
+    };
+    let caption = if pasted.is_some() && !app.draft.is_empty() {
+        format!("{}{}", app.draft, prefix).trim_end().to_owned()
+    } else {
+        prefix.to_owned()
+    };
+    interaction::open_attachments(app, attachments::photo_paths(&paths));
+    let picker = app.attachments.as_mut().unwrap();
+    picker.consume_path_draft = pasted.is_none() || !app.draft.is_empty() || !caption.is_empty();
+    picker.caption = caption;
+    picker.caption_cursor = usize::MAX;
+    if let Err(error) = picker.add(paths) {
+        picker.error = Some(error);
+    }
+    true
+}
+
 fn paste_text(app: &mut App, text: &str) {
     if app.proxy.open {
         if let Some(form) = &mut app.proxy.form {
             let trimmed = text.trim();
-            if let Some(parsed) = proxy::parse_proxy_url(trimmed) {
+            if proxy::explicit_scheme(trimmed)
+                && let Some(parsed) = proxy::parse_proxy_url(trimmed)
+            {
                 *form = proxy::ProxyForm::from_parsed(parsed);
                 return;
             }
             let field = form.field;
             if let Some((buf, cursor, max_chars)) = form.active_text_mut() {
-                let mut clean: String = text
+                let clean: String = text
                     .chars()
-                    .filter(|c| !c.is_control())
-                    .take(max_chars)
+                    .filter(|c| !c.is_control() && (field != 2 || c.is_ascii_digit()))
+                    .take(max_chars.saturating_sub(buf.chars().count()))
                     .collect();
-                if field == 2 {
-                    clean.retain(|c| c.is_ascii_digit());
-                }
                 text::insert(buf, cursor, &clean, max_chars * 4);
-                if buf.chars().count() > max_chars {
-                    let cut = buf
-                        .char_indices()
-                        .nth(max_chars)
-                        .map_or(buf.len(), |(idx, _)| idx);
-                    buf.truncate(cut);
-                }
-                *cursor = (*cursor).min(buf.len());
             }
         }
         return;
@@ -1518,10 +1678,16 @@ fn paste_text(app: &mut App, text: &str) {
                 return;
             }
             picker.quick_confirm = false;
-            if picker.focus == attachments::Focus::Caption {
+            if picker.focus == attachments::Focus::Caption
+                && attachments::pasted_files(text).is_none()
+            {
+                if attachments::broken_drop(text) {
+                    picker.error = Some("未找到拖入的文件，请检查路径或访问权限".into());
+                    return;
+                }
                 let clean: String = text
                     .chars()
-                    .filter(|c| !c.is_control() || *c == '\n')
+                    .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
                     .take(4096)
                     .collect();
                 text::insert(
@@ -1542,19 +1708,17 @@ fn paste_text(app: &mut App, text: &str) {
             &clean,
             256,
         );
-    } else if !app.has_overlay()
-        && matches!(
-            app.input_mode,
-            InputMode::Off | InputMode::Send | InputMode::Reply(_)
-        )
-        && app.store.active_chat.is_some()
-        && let Some(paths) = attachments::pasted_files(text)
-    {
-        interaction::open_attachments(app, attachments::photo_paths(&paths));
-        if let Some(picker) = &mut app.attachments {
-            picker.paste_paths(text);
-        }
     } else if app.store.active_chat.is_some() && !app.has_overlay() {
+        if accepts_drop(app) {
+            if open_path_draft(app, Some(text)) {
+                return;
+            }
+            if attachments::broken_drop(text) {
+                app.notice = Some("未找到拖入的文件，请检查路径或访问权限".into());
+                app.notice_error = true;
+                return;
+            }
+        }
         if app.input_mode == InputMode::Off {
             app.input_mode = InputMode::Send;
             app.composer_focus = true;
@@ -1563,7 +1727,7 @@ fn paste_text(app: &mut App, text: &str) {
         selection::remove_from_draft(app);
         let text: String = text
             .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
+            .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
             .take(65536usize.saturating_sub(app.draft.chars().count()))
             .collect();
         if matches!(
@@ -1579,15 +1743,25 @@ fn paste_text(app: &mut App, text: &str) {
 
 fn submit_composer(app: &mut App, worker: &TdWorker) -> bool {
     app.selection = None;
-    if matches!(app.input_mode, InputMode::Send | InputMode::Reply(_))
-        && let Some(paths) = attachments::pasted_files(&app.draft)
+    if matches!(app.input_mode, InputMode::Send | InputMode::Reply(_)) && open_path_draft(app, None)
     {
-        interaction::open_attachments(app, attachments::photo_paths(&paths));
-        let picker = app.attachments.as_mut().unwrap();
-        picker.consume_path_draft = true;
-        if let Err(error) = picker.add(paths) {
-            picker.error = Some(error);
+        return true;
+    }
+    if app.input_mode == InputMode::Search
+        && let Some(raw) = app.draft.trim().strip_prefix("/date ")
+        && let Some(chat) = app.store.active_chat
+    {
+        let Some(date) = calendar::day_end(raw.trim()) else {
+            app.notice = Some("请输入有效日期 YYYY-MM-DD".into());
+            app.notice_error = true;
+            return false;
+        };
+        let mut r = actions::get_chat_message_by_date(chat, date);
+        app.tag_search(&mut r);
+        if !send_request(app, worker, r) {
+            return false;
         }
+        interaction::finish_input(app);
         return true;
     }
     if let Some(mut request) = app.submit_input() {
@@ -1631,12 +1805,21 @@ fn handle_settings_key(app: &mut App, worker: &TdWorker, code: KeyCode) {
         }
         return;
     }
-    let actions = &[
-        ui::Action::ApiSetup,
-        ui::Action::OpenLink,
-        ui::Action::ToggleMouse,
-        ui::Action::ToggleNotifications,
-    ][..if notifications::supported() { 4 } else { 3 }];
+    use ui::Action::*;
+    let mut actions = vec![ApiSetup, OpenLink, ProxySettings];
+    if app.auth.state == "authorizationStateReady" {
+        actions.push(CleanStorage);
+    }
+    actions.extend([CycleTheme, ToggleMouse]);
+    if notifications::supported() {
+        actions.push(ToggleNotifications);
+    }
+    if app.auth.state == "authorizationStateReady" {
+        if app.download_dir.is_some() {
+            actions.push(ResetDownloads);
+        }
+        actions.push(Logout);
+    }
     let page = app.modal_visible.saturating_sub(1).max(1) as u16;
     match code {
         KeyCode::Esc | KeyCode::Char('s') => app.close_overlays(),
@@ -1649,11 +1832,16 @@ fn handle_settings_key(app: &mut App, worker: &TdWorker, code: KeyCode) {
         KeyCode::Char('p') => {
             interaction::perform(app, worker, ui::Action::ProxySettings);
         }
-        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+        KeyCode::Tab
+        | KeyCode::BackTab
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Up
+        | KeyCode::Down => {
             let previous = app
                 .settings_focus
                 .and_then(|action| actions.iter().position(|a| *a == action));
-            let backwards = matches!(code, KeyCode::BackTab | KeyCode::Left);
+            let backwards = matches!(code, KeyCode::BackTab | KeyCode::Left | KeyCode::Up);
             let index = previous.map_or(if backwards { actions.len() - 1 } else { 0 }, |index| {
                 (index + if backwards { actions.len() - 1 } else { 1 }) % actions.len()
             });
@@ -1664,10 +1852,10 @@ fn handle_settings_key(app: &mut App, worker: &TdWorker, code: KeyCode) {
                 interaction::perform(app, worker, action);
             }
         }
-        KeyCode::Down | KeyCode::Char('j') => {
+        KeyCode::Char('j') => {
             app.modal_scroll = app.modal_scroll.saturating_add(1);
         }
-        KeyCode::Up | KeyCode::Char('k') => {
+        KeyCode::Char('k') => {
             app.modal_scroll = app.modal_scroll.saturating_sub(1);
         }
         KeyCode::PageDown => {
@@ -1704,313 +1892,380 @@ fn handle_help_key(app: &mut App, code: KeyCode) {
     }
 }
 
-fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
-    if code == KeyCode::Esc {
-        app.quick_message.cancel_preparation();
-        app.clipboard.cancel();
-    }
-    if code == KeyCode::Esc
-        && let Some(check) = &mut app.message_check
-    {
-        check.cancel_pending();
-    }
-    app.notice = None;
-    app.notice_error = false;
-    app.media.last_error = None;
-    app.auth.clear_message();
-    if code == KeyCode::Esc && !app.has_overlay() && selection::active(app) {
-        app.selection = None;
-        return false;
-    }
-    if app.quick_switcher.is_some() {
-        let entries = app.quick_entries();
-        let page = app.modal_visible.max(1);
-        match code {
-            KeyCode::Esc => app.close_overlays(),
-            KeyCode::Tab | KeyCode::BackTab => {
-                let sw = app.quick_switcher.as_mut().unwrap();
-                sw.global_messages = !sw.global_messages;
-                sw.selected = 0;
-                sw.scroll = 0;
-                app.reset_quick_search();
-                app.clear_global_search();
+fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: ActiveOverlay) {
+    use ActiveOverlay::*;
+    match overlay {
+        Choice => app.choice_key(worker, code),
+        Proxy => {
+            app.handle_proxy_key(worker, code);
+        }
+        ChatInfo => {
+            use ui::Action::*;
+            let mut actions = vec![
+                ToggleMute,
+                TogglePin,
+                Search,
+                File,
+                Archive,
+                MarkUnread,
+                MuteDuration,
+            ];
+            match app
+                .store
+                .active_chat
+                .and_then(|id| app.store.chat(id))
+                .and_then(|c| c.peer)
+            {
+                Some(store::ChatPeer::Private(_)) => actions.push(Block),
+                Some(_) => actions.extend([Join, Leave]),
+                None => {}
             }
-            KeyCode::Up => {
-                if let Some(sw) = &mut app.quick_switcher {
-                    sw.selected = sw.selected.saturating_sub(1);
+            let action = match code {
+                KeyCode::Esc | KeyCode::Char('I' | 'q') => {
+                    app.dismiss_overlay();
+                    return;
                 }
-            }
-            KeyCode::Down => {
-                if let Some(sw) = &mut app.quick_switcher {
-                    sw.selected = (sw.selected + 1).min(entries.len().saturating_sub(1));
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let reverse = code == KeyCode::BackTab;
+                    let index = app
+                        .info_focus
+                        .and_then(|a| actions.iter().position(|b| *b == a));
+                    app.info_focus = Some(
+                        actions[match (index, reverse) {
+                            (Some(i), true) => (i + 3) % 4,
+                            (Some(i), false) => (i + 1) % 4,
+                            (None, true) => 3,
+                            (None, false) => 0,
+                        }],
+                    );
+                    return;
                 }
-            }
-            KeyCode::PageUp => {
-                if let Some(sw) = &mut app.quick_switcher {
-                    sw.selected = sw.selected.saturating_sub(page);
+                KeyCode::Char('m') => Some(ToggleMute),
+                KeyCode::Char('p') => Some(TogglePin),
+                KeyCode::Char('/') => Some(Search),
+                KeyCode::Char('a') => Some(File),
+                KeyCode::Enter | KeyCode::Char(' ') => app.info_focus,
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Char('j' | 'k')
+                | KeyCode::PageUp
+                | KeyCode::PageDown => {
+                    handle_help_key(app, code);
+                    return;
                 }
+                _ => None,
+            };
+            if let Some(action) = action {
+                app.info_focus = Some(action);
+                interaction::perform(app, worker, action);
             }
-            KeyCode::PageDown => {
-                if let Some(sw) = &mut app.quick_switcher {
-                    sw.selected = (sw.selected + page).min(entries.len().saturating_sub(1));
+        }
+        QuickSwitcher => {
+            let entries = app.quick_entries();
+            let page = app.modal_visible.max(1);
+            match code {
+                KeyCode::Esc => app.close_overlays(),
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let sw = app.quick_switcher.as_mut().unwrap();
+                    sw.global_messages = !sw.global_messages;
+                    sw.selected = 0;
+                    sw.scroll = 0;
+                    app.reset_quick_search();
+                    app.clear_global_search();
                 }
-            }
-            KeyCode::Enter => {
-                let selected = app
-                    .quick_switcher
-                    .as_ref()
-                    .map_or(0, |sw| sw.selected)
-                    .min(entries.len().saturating_sub(1));
-                if let Some(&(chat_id, ..)) = entries.get(selected) {
-                    if app.global_message_mode() {
-                        if let Some((chat, message)) = app.global_hit_key(chat_id as usize) {
-                            app.open_global_hit(worker, chat, message);
+                KeyCode::Up => {
+                    if let Some(sw) = &mut app.quick_switcher {
+                        sw.selected = sw.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::PageDown
+                    if app.global_has_more()
+                        && app
+                            .quick_switcher
+                            .as_ref()
+                            .is_some_and(|s| s.selected + 1 >= entries.len()) =>
+                {
+                    app.more_global(worker);
+                }
+                KeyCode::Down => {
+                    if let Some(sw) = &mut app.quick_switcher {
+                        sw.selected = (sw.selected + 1).min(entries.len().saturating_sub(1));
+                    }
+                }
+                KeyCode::PageUp => {
+                    if let Some(sw) = &mut app.quick_switcher {
+                        sw.selected = sw.selected.saturating_sub(page);
+                    }
+                }
+                KeyCode::PageDown => {
+                    if let Some(sw) = &mut app.quick_switcher {
+                        sw.selected = (sw.selected + page).min(entries.len().saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter => {
+                    let selected = app
+                        .quick_switcher
+                        .as_ref()
+                        .map_or(0, |sw| sw.selected)
+                        .min(entries.len().saturating_sub(1));
+                    if let Some(&(chat_id, ..)) = entries.get(selected) {
+                        if app.global_message_mode() {
+                            if let Some((chat, message)) = app.global_hit_key(chat_id as usize) {
+                                app.open_global_hit(worker, chat, message);
+                            }
+                        } else {
+                            interaction::perform_target(
+                                app,
+                                worker,
+                                ui::Target::QuickSwitchChat(chat_id),
+                            );
                         }
-                    } else {
-                        interaction::perform_target(
-                            app,
-                            worker,
-                            ui::Target::QuickSwitchChat(chat_id),
-                        );
+                    }
+                }
+                key => {
+                    if let Some(sw) = &mut app.quick_switcher
+                        && text::edit(&mut sw.query, &mut sw.cursor, key)
+                    {
+                        sw.query.truncate(text::cursor(&sw.query, 128));
+                        sw.cursor = sw.cursor.min(sw.query.len());
+                        sw.selected = 0;
+                        sw.scroll = 0;
                     }
                 }
             }
-            key => {
-                if let Some(sw) = &mut app.quick_switcher
-                    && text::edit(&mut sw.query, &mut sw.cursor, key)
-                {
-                    sw.query.truncate(text::cursor(&sw.query, 128));
-                    sw.cursor = sw.cursor.min(sw.query.len());
-                    sw.selected = 0;
-                    sw.scroll = 0;
+        }
+        Folders => {
+            let lists = app.store.chat_lists();
+            let page = app.modal_visible.max(1);
+            match code {
+                KeyCode::Esc => app.close_overlays(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.folder_cursor = app.folder_cursor.saturating_sub(1);
                 }
-            }
-        }
-        return false;
-    }
-    if app.show_folders {
-        let lists = app.store.chat_lists();
-        let page = app.modal_visible.max(1);
-        match code {
-            KeyCode::Esc => app.close_overlays(),
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.folder_cursor = app.folder_cursor.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.folder_cursor = (app.folder_cursor + 1).min(lists.len().saturating_sub(1));
-            }
-            KeyCode::PageUp => {
-                app.folder_cursor = app.folder_cursor.saturating_sub(page);
-            }
-            KeyCode::PageDown => {
-                app.folder_cursor = (app.folder_cursor + page).min(lists.len().saturating_sub(1));
-            }
-            KeyCode::Enter => {
-                interaction::perform_target(
-                    app,
-                    worker,
-                    ui::Target::Folder(lists[app.folder_cursor.min(lists.len() - 1)].0),
-                );
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if !app.has_overlay()
-        && matches!(code, KeyCode::Char('[') | KeyCode::Char(']'))
-        && !(app.composer_focus && app.input_mode != InputMode::Off)
-    {
-        if app.focus_messages && app.selected_album().is_some() {
-            app.step_album(if code == KeyCode::Char('[') { -1 } else { 1 });
-            return false;
-        }
-        let lists = app.store.chat_lists();
-        let index = lists
-            .iter()
-            .position(|(list, _)| *list == app.store.selected_list)
-            .unwrap_or(0);
-        let next = index
-            .saturating_add_signed(if code == KeyCode::Char('[') { -1 } else { 1 })
-            .min(lists.len() - 1);
-        interaction::perform_target(app, worker, ui::Target::Folder(lists[next].0));
-        return false;
-    }
-    if app.show_help {
-        handle_help_key(app, code);
-        return false;
-    }
-    if app.show_settings {
-        handle_settings_key(app, worker, code);
-        return false;
-    }
-    if let Some(index) = app.action_menu {
-        let count = menu::items(app).count();
-        match code {
-            KeyCode::Esc => app.action_menu = None,
-            KeyCode::Up | KeyCode::Char('k') => app.action_menu = Some(index.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.action_menu = Some((index + 1).min(count.saturating_sub(1)))
-            }
-            KeyCode::Enter => {
-                let action = menu::items(app).nth(index).map(|item| item.action);
-                if let Some(action) = action {
-                    menu::execute(app, worker, action);
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.folder_cursor = (app.folder_cursor + 1).min(lists.len().saturating_sub(1));
                 }
-            }
-            KeyCode::Char(key) => {
-                let action = menu::items(app)
-                    .find(|item| item.key == key)
-                    .map(|item| item.action);
-                if let Some(action) = action {
-                    menu::execute(app, worker, action);
+                KeyCode::PageUp => {
+                    app.folder_cursor = app.folder_cursor.saturating_sub(page);
                 }
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if let Some(reader) = &mut app.instant_view {
-        let page = reader.page.saturating_sub(1).max(1) as isize;
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                interaction::perform(app, worker, ui::Action::CloseInstantView);
-            }
-            KeyCode::Char('o') => {
-                interaction::perform(app, worker, ui::Action::OpenInstantViewBrowser);
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                reader.scroll_by(-1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                reader.scroll_by(1);
-            }
-            KeyCode::PageUp => {
-                reader.scroll_by(-page);
-            }
-            KeyCode::PageDown => {
-                reader.scroll_by(page);
-            }
-            KeyCode::Home => {
-                reader.set_scroll(0);
-            }
-            KeyCode::End => {
-                reader.set_scroll(usize::MAX);
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if let Some(picker) = &app.inline_picker {
-        let message = picker.message;
-        let entry = app.active_messages().iter().find(|item| item.id == message);
-        let count = entry.map_or(0, |item| item.inline_buttons().count());
-        let selected = picker.selected.min(count.saturating_sub(1));
-        match code {
-            KeyCode::Esc => app.close_overlays(),
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.inline_picker.as_mut().unwrap().selected = selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.inline_picker.as_mut().unwrap().selected =
-                    (selected + 1).min(count.saturating_sub(1));
-            }
-            KeyCode::Enter => {
-                if let Some((row, col, _)) =
-                    entry.and_then(|item| item.inline_buttons().nth(selected))
-                {
+                KeyCode::PageDown => {
+                    app.folder_cursor =
+                        (app.folder_cursor + page).min(lists.len().saturating_sub(1));
+                }
+                KeyCode::Enter => {
                     interaction::perform_target(
                         app,
                         worker,
-                        ui::Target::InlineButton(message, row, col),
+                        ui::Target::Folder(lists[app.folder_cursor.min(lists.len() - 1)].0),
                     );
-                } else {
-                    app.close_overlays();
+                }
+                _ => {}
+            }
+        }
+        Help => {
+            handle_help_key(app, code);
+        }
+        Settings => {
+            handle_settings_key(app, worker, code);
+        }
+        ActionMenu => {
+            let Some(index) = app.action_menu else { return };
+            let count = menu::items(app).count();
+            match code {
+                KeyCode::Esc => app.action_menu = None,
+                KeyCode::Up | KeyCode::Char('k') => app.action_menu = Some(index.saturating_sub(1)),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.action_menu = Some((index + 1).min(count.saturating_sub(1)))
+                }
+                KeyCode::Enter => {
+                    let action = menu::items(app).nth(index).map(|item| item.action);
+                    if let Some(action) = action {
+                        menu::execute(app, worker, action);
+                    }
+                }
+                KeyCode::Char(key) => {
+                    let action = menu::items(app)
+                        .find(|item| item.key == key)
+                        .map(|item| item.action);
+                    if let Some(action) = action {
+                        menu::execute(app, worker, action);
+                    }
+                }
+                _ => {}
+            }
+        }
+        InstantView => {
+            let Some(reader) = &mut app.instant_view else {
+                return;
+            };
+            let page = reader.page.saturating_sub(1).max(1) as isize;
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    interaction::perform(app, worker, ui::Action::CloseInstantView);
+                }
+                KeyCode::Char('o') => {
+                    interaction::perform(app, worker, ui::Action::OpenInstantViewBrowser);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    reader.scroll_by(-1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    reader.scroll_by(1);
+                }
+                KeyCode::PageUp => {
+                    reader.scroll_by(-page);
+                }
+                KeyCode::PageDown => {
+                    reader.scroll_by(page);
+                }
+                KeyCode::Home => {
+                    reader.set_scroll(0);
+                }
+                KeyCode::End => {
+                    reader.set_scroll(usize::MAX);
+                }
+                _ => {}
+            }
+        }
+        InlinePicker => {
+            let Some(picker) = &app.inline_picker else {
+                return;
+            };
+            let message = picker.message;
+            let entry = app.active_messages().iter().find(|item| item.id == message);
+            let count = entry.map_or(0, |item| item.inline_buttons().count());
+            let selected = picker.selected.min(count.saturating_sub(1));
+            match code {
+                KeyCode::Esc => app.close_overlays(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.inline_picker.as_mut().unwrap().selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.inline_picker.as_mut().unwrap().selected =
+                        (selected + 1).min(count.saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    if let Some((row, col, _)) =
+                        entry.and_then(|item| item.inline_buttons().nth(selected))
+                    {
+                        interaction::perform_target(
+                            app,
+                            worker,
+                            ui::Target::InlineButton(message, row, col),
+                        );
+                    } else {
+                        app.close_overlays();
+                    }
+                }
+                _ => {}
+            }
+        }
+        LinkPicker => {
+            let Some(picker) = &mut app.link_picker else {
+                return;
+            };
+            let len = picker.items.len();
+            match code {
+                KeyCode::Esc => app.link_picker = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    picker.selected = (picker.selected + 1).min(len - 1);
+                }
+                KeyCode::Enter => {
+                    let idx = picker.selected;
+                    interaction::perform_target(app, worker, ui::Target::LinkEntry(idx));
+                }
+                _ => {}
+            }
+        }
+        Topics => {
+            let count = app
+                .store
+                .active_chat
+                .and_then(|id| app.store.chat(id))
+                .map_or(0, |chat| chat.topics.len());
+            match code {
+                KeyCode::Esc => app.show_topics = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.topic_cursor = app.topic_cursor.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') if count > 0 => {
+                    app.topic_cursor = (app.topic_cursor + 1).min(count - 1);
+                }
+                KeyCode::Enter => {
+                    let idx = app.topic_cursor;
+                    interaction::perform_target(app, worker, ui::Target::TopicEntry(idx));
+                }
+                _ => {}
+            }
+        }
+        DeleteConfirm => {
+            if matches!(code, KeyCode::Char('?' | 's')) {
+                interaction::perform(
+                    app,
+                    worker,
+                    if code == KeyCode::Char('?') {
+                        ui::Action::Help
+                    } else {
+                        ui::Action::Settings
+                    },
+                );
+            } else if !app.confirm_delete_many && app.delete_toggle && code == KeyCode::Tab {
+                app.delete_revoke = !app.delete_revoke;
+            } else if matches!(code, KeyCode::Char('y') | KeyCode::Enter) {
+                interaction::perform(app, worker, ui::Action::Confirm);
+            } else if matches!(code, KeyCode::Esc | KeyCode::Char('n')) {
+                app.confirm_delete = None;
+                app.confirm_delete_many = false;
+                app.cancel_batch();
+            }
+        }
+        Forward => match code {
+            KeyCode::Esc => app.close_overlays(),
+            KeyCode::Up => app.move_selected(-1),
+            KeyCode::Down => app.move_selected(1),
+            KeyCode::Enter | KeyCode::F(5) | KeyCode::F(8) => {
+                interaction::perform(
+                    app,
+                    worker,
+                    match code {
+                        KeyCode::F(5) => ui::Action::ForwardCopy,
+                        KeyCode::F(8) => ui::Action::ForwardStrip,
+                        _ => ui::Action::Confirm,
+                    },
+                );
+            }
+            key => {
+                if text::edit(&mut app.forward.query, &mut app.forward.cursor, key) {
+                    app.forward
+                        .query
+                        .truncate(text::cursor(&app.forward.query, 128));
+                    app.forward.cursor = app.forward.cursor.min(app.forward.query.len());
+                    app.selected_chat = app.filtered_chats().first().copied();
+                    app.reveal_chat = true;
                 }
             }
-            _ => {}
-        }
-        return false;
-    }
-    if let Some(picker) = &mut app.link_picker {
-        let len = picker.items.len();
-        match code {
-            KeyCode::Esc => app.link_picker = None,
-            KeyCode::Up | KeyCode::Char('k') => {
-                picker.selected = picker.selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
-                picker.selected = (picker.selected + 1).min(len - 1);
-            }
-            KeyCode::Enter => {
-                let idx = picker.selected;
-                interaction::perform_target(app, worker, ui::Target::LinkEntry(idx));
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.show_topics {
-        let count = app
-            .store
-            .active_chat
-            .and_then(|id| app.store.chat(id))
-            .map_or(0, |chat| chat.topics.len());
-        match code {
-            KeyCode::Esc => app.show_topics = false,
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.topic_cursor = app.topic_cursor.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') if count > 0 => {
-                app.topic_cursor = (app.topic_cursor + 1).min(count - 1);
-            }
-            KeyCode::Enter => {
-                let idx = app.topic_cursor;
-                interaction::perform_target(app, worker, ui::Target::TopicEntry(idx));
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.confirm_delete.is_some() {
-        if matches!(code, KeyCode::Char('y') | KeyCode::Enter) {
-            interaction::perform(app, worker, ui::Action::Confirm);
-        } else if matches!(code, KeyCode::Esc | KeyCode::Char('n')) {
-            app.confirm_delete = None;
-            app.confirm_delete_many = false;
-            app.cancel_batch();
-        }
-        return false;
-    }
-    if app.forward_message.is_some() {
-        match code {
-            KeyCode::Esc => app.close_overlays(),
-            KeyCode::Up | KeyCode::Char('k') => app.move_selected(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.move_selected(1),
-            KeyCode::Enter => {
+        },
+        Attachments => {
+            if code == KeyCode::F(10) {
+                interaction::perform(app, worker, ui::Action::AttachmentSpoiler);
+            } else if code == KeyCode::F(8)
+                || (code == KeyCode::Enter
+                    && app.attachments.as_ref().is_some_and(|p| p.quick_confirm))
+            {
                 interaction::perform(app, worker, ui::Action::Confirm);
+            } else if code == KeyCode::Esc {
+                app.attachments = None;
+            } else if let Some(picker) = &mut app.attachments {
+                picker.key(code);
             }
-            _ => {}
         }
-        return false;
-    }
-    if app.attachments.is_some() {
-        if code == KeyCode::F(8)
-            || (code == KeyCode::Enter && app.attachments.as_ref().is_some_and(|p| p.quick_confirm))
-        {
-            interaction::perform(app, worker, ui::Action::Confirm);
-        } else if code == KeyCode::Esc {
-            app.attachments = None;
-        } else if let Some(picker) = &mut app.attachments {
-            picker.key(code);
+        Stickers => {
+            stickers::key(app, worker, code);
         }
-        return false;
-    }
-    if app.sticker_picker {
-        stickers::key(app, worker, code);
-        return false;
-    }
-    if app.preview_message.is_some() {
-        match code {
+        Preview => match code {
             KeyCode::Esc | KeyCode::Char('v') => app.close_preview(),
             KeyCode::Char(' ') => {
                 app.media.animation.toggle(Instant::now());
@@ -2038,7 +2293,52 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
                 interaction::pan_key(app, code);
             }
             _ => {}
+        },
+    }
+}
+
+fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
+    if code == KeyCode::Esc {
+        app.quick_message.cancel_preparation();
+        app.clipboard.cancel();
+    }
+    if code == KeyCode::Esc
+        && let Some(check) = &mut app.message_check
+    {
+        check.cancel_pending();
+    }
+    app.notice = None;
+    app.notice_error = false;
+    app.media.last_error = None;
+    app.auth.clear_message();
+    if code == KeyCode::Esc && !app.has_overlay() && selection::active(app) {
+        app.selection = None;
+        return false;
+    }
+    if let Some(overlay) = app.active_overlay() {
+        if code == KeyCode::Char('q') {
+            app.dismiss_overlay();
+        } else {
+            handle_overlay_key(app, worker, code, overlay);
         }
+        return false;
+    }
+    if app.completion_key(code) || app.keyboard_key(worker, code) {
+        return false;
+    }
+    if !app.has_overlay()
+        && matches!(code, KeyCode::Char('[') | KeyCode::Char(']'))
+        && !(app.composer_focus && app.input_mode != InputMode::Off)
+    {
+        let lists = app.store.chat_lists();
+        let index = lists
+            .iter()
+            .position(|(list, _)| *list == app.store.selected_list)
+            .unwrap_or(0);
+        let next = index
+            .saturating_add_signed(if code == KeyCode::Char('[') { -1 } else { 1 })
+            .min(lists.len() - 1);
+        interaction::perform_target(app, worker, ui::Target::Folder(lists[next].0));
         return false;
     }
     if app.input_mode != InputMode::Off && app.composer_focus {
@@ -2062,9 +2362,11 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
             return false;
         }
         match code {
-            KeyCode::Esc => {
-                interaction::finish_input(app);
+            KeyCode::Esc if app.input_mode == InputMode::Send => {
+                app.input_mode = InputMode::Off;
+                app.composer_focus = false;
             }
+            KeyCode::Esc => interaction::finish_input(app),
             KeyCode::Tab => {
                 app.composer_focus = false;
                 app.focus_messages = true;
@@ -2103,15 +2405,52 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
     }
     match code {
         KeyCode::Char('q') => return true,
-        KeyCode::Char('?') => app.show_help = true,
-        KeyCode::Char('s') => app.show_settings = true,
+        KeyCode::Char('?' | 's') => {
+            interaction::perform(
+                app,
+                worker,
+                if code == KeyCode::Char('?') {
+                    ui::Action::Help
+                } else {
+                    ui::Action::Settings
+                },
+            );
+        }
+        KeyCode::Char(c @ ('f' | 'c' | 'd' | 'a')) if !app.multi_select.is_empty() => {
+            let action = match c {
+                'f' => ui::Action::MultiForward,
+                'c' => ui::Action::MultiCopy,
+                'd' => ui::Action::MultiDelete,
+                _ => {
+                    for &id in &app.visible_messages {
+                        if app.multi_select.len() < 100 && !app.multi_select.contains(&id) {
+                            app.multi_select.push(id);
+                        }
+                    }
+                    return false;
+                }
+            };
+            interaction::perform(app, worker, action);
+        }
         KeyCode::Char(' ') => {
             if !app.multi_select.is_empty() && app.focus_messages {
                 if let Some(id) = app.selected_message {
                     app.toggle_multi_select_message(id);
                 }
             } else {
-                interaction::perform(app, worker, ui::Action::ChatMenu);
+                interaction::perform(
+                    app,
+                    worker,
+                    if app.focus_messages
+                        && app
+                            .selected_message()
+                            .is_some_and(store::Message::has_spoiler)
+                    {
+                        ui::Action::ToggleSpoiler
+                    } else {
+                        ui::Action::ChatMenu
+                    },
+                );
             }
         }
         KeyCode::Esc if !app.multi_select.is_empty() => {
@@ -2120,6 +2459,7 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
         KeyCode::Esc if app.show_chat_info => {
             app.show_chat_info = false;
         }
+        KeyCode::Char('g') if app.show_search => app.more_search(worker),
         KeyCode::Esc if app.show_search => {
             app.clear_message_search();
             app.selected_message = app.store.messages.last().map(|message| message.id);
@@ -2161,24 +2501,26 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
                 }
             }
         }
-        KeyCode::Char('o')
-            if app.focus_messages
-                && app
-                    .selected_message()
-                    .and_then(|message| message.media.as_ref())
-                    .is_some_and(|media| {
-                        matches!(
-                            media.kind,
-                            store::MediaKind::Photo | store::MediaKind::Animation
-                        )
-                    }) =>
+        KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l')
+            if app.focus_messages && app.selected_album().is_some() =>
         {
-            interaction::perform(app, worker, ui::Action::Preview);
+            app.step_album(if matches!(code, KeyCode::Left | KeyCode::Char('h')) {
+                -1
+            } else {
+                1
+            });
         }
         KeyCode::Enter if !app.focus_messages => {
             for request in app.open_selected() {
                 send_request(app, worker, request);
             }
+        }
+        KeyCode::Enter
+            if app.focus_messages
+                && app.multi_select.is_empty()
+                && app.selected_message().is_some_and(|m| m.poll().is_some()) =>
+        {
+            interaction::perform(app, worker, ui::Action::Poll);
         }
         KeyCode::Enter if app.focus_messages && app.show_search && app.multi_select.is_empty() => {
             interaction::perform(app, worker, ui::Action::JumpToMessage);
@@ -2213,6 +2555,254 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
     false
 }
 
+fn clipboard_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    code == KeyCode::F(7)
+        || (matches!(code, KeyCode::Char('v' | 'V'))
+            && matches!(modifiers, KeyModifiers::CONTROL | KeyModifiers::SUPER))
+}
+
+fn handle_editor_shortcut(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> bool {
+    use KeyCode::*;
+    let op = match (modifiers, code) {
+        (KeyModifiers::CONTROL, Char('w')) | (KeyModifiers::ALT, Backspace) => Backspace,
+        (KeyModifiers::CONTROL, Char('u')) => Delete,
+        (KeyModifiers::ALT, Left | Right) => code,
+        (KeyModifiers::SHIFT | KeyModifiers::ALT, Enter) | (KeyModifiers::CONTROL, Char('j')) => {
+            Enter
+        }
+        (KeyModifiers::CONTROL, Char('a')) => Char('a'),
+        _ => return false,
+    };
+    let edit = |buf: &mut String, cursor: &mut usize, limit: usize| {
+        match op {
+            Backspace => return text::delete_prev_word(buf, cursor),
+            Left => *cursor = text::prev_word(buf, *cursor),
+            Right => *cursor = text::next_word(buf, *cursor),
+            Delete => {
+                buf.clear();
+                *cursor = 0;
+                return true;
+            }
+            Enter if limit != 0 => {
+                text::insert(buf, cursor, "\n", limit);
+                return true;
+            }
+            _ => {}
+        }
+        false
+    };
+    match app.active_overlay() {
+        Some(ActiveOverlay::Proxy) => {
+            if let Some((buf, cursor, _)) = app
+                .proxy
+                .form
+                .as_mut()
+                .and_then(|form| form.active_text_mut())
+            {
+                edit(buf, cursor, 0);
+            }
+        }
+        Some(ActiveOverlay::QuickSwitcher) => {
+            let sw = app.quick_switcher.as_mut().unwrap();
+            if edit(&mut sw.query, &mut sw.cursor, 0) {
+                sw.selected = 0;
+                sw.scroll = 0;
+            }
+        }
+        Some(ActiveOverlay::Attachments) => {
+            let picker = app.attachments.as_mut().unwrap();
+            if picker.preparing.is_none() {
+                match picker.focus {
+                    attachments::Focus::Path => {
+                        picker.quick_confirm = false;
+                        edit(&mut picker.path, &mut picker.path_cursor, 0);
+                    }
+                    attachments::Focus::Caption => {
+                        picker.quick_confirm = false;
+                        edit(&mut picker.caption, &mut picker.caption_cursor, 4096);
+                    }
+                    attachments::Focus::Browser => {}
+                }
+            }
+        }
+        Some(ActiveOverlay::Stickers) if app.sticker_panel.search_focus => {
+            edit(
+                &mut app.sticker_panel.query,
+                &mut app.sticker_panel.query_cursor,
+                0,
+            );
+        }
+        None if app.auth.setup.is_some() || app.auth.state != "authorizationStateReady" => {
+            if op == Delete {
+                app.auth.clear_input();
+            } else if let Some((buf, cursor)) = app.auth.active_text_mut() {
+                edit(buf, cursor, 0);
+            }
+        }
+        None if app.composer_focus && app.input_mode != InputMode::Off => {
+            if op == Char('a') {
+                app.selection = Some(selection::Selection {
+                    anchor: selection::Point {
+                        source: selection::Source::Composer,
+                        byte: 0,
+                    },
+                    head: selection::Point {
+                        source: selection::Source::Composer,
+                        byte: app.draft.len(),
+                    },
+                });
+                return true;
+            }
+            if op == Enter
+                && !matches!(
+                    app.input_mode,
+                    InputMode::Send | InputMode::Reply(_) | InputMode::Edit(_)
+                )
+            {
+                return true;
+            }
+            if matches!(op, Backspace | Enter)
+                && selection::remove_from_draft(app)
+                && op == Backspace
+            {
+                return true;
+            }
+            app.selection = None;
+            edit(&mut app.draft, &mut app.draft_cursor, 262144);
+        }
+        _ => {}
+    }
+    true
+}
+
+fn plain(modifiers: KeyModifiers) -> bool {
+    (modifiers - KeyModifiers::SHIFT).is_empty()
+}
+
+fn accepts_drop(app: &App) -> bool {
+    app.auth.setup.is_none()
+        && app.auth.state == "authorizationStateReady"
+        && app.store.active_chat.is_some()
+        && (!app.has_overlay()
+            || app
+                .attachments
+                .as_ref()
+                .is_some_and(|p| p.preparing.is_none()))
+        && matches!(
+            app.input_mode,
+            InputMode::Off | InputMode::Send | InputMode::Reply(_)
+        )
+}
+
+// Hold only a plausible path prefix. Replayed keys bypass detection, preserving
+// their original modifiers, order, and normal shortcut handling.
+#[derive(Default)]
+struct PathBurst {
+    keys: Vec<event::KeyEvent>,
+    value: String,
+    last: Option<Instant>,
+    ready: VecDeque<Event>,
+}
+impl PathBurst {
+    fn settle(&mut self, eligible: bool) -> bool {
+        self.last = None;
+        if eligible && self.keys.len() > 1 && attachments::pasted_files(&self.value).is_some() {
+            self.ready
+                .push_back(Event::Paste(std::mem::take(&mut self.value)));
+            self.keys.clear();
+            true
+        } else {
+            self.ready.extend(self.keys.drain(..).map(Event::Key));
+            self.value.clear();
+            false
+        }
+    }
+
+    fn push(&mut self, event: Event, now: Instant, queued: bool, eligible: bool) {
+        if let Event::Key(key) = event {
+            if key.kind == KeyEventKind::Release {
+                return;
+            }
+            if eligible && plain(key.modifiers) {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
+                    && self.settle(true)
+                {
+                    return;
+                }
+                if let KeyCode::Char(c) = key.code
+                    && !c.is_control()
+                {
+                    if self.last.is_some_and(|t| {
+                        !queued && now.duration_since(t) > Duration::from_millis(15)
+                    }) {
+                        self.settle(true);
+                    }
+                    if self.value.len() + c.len_utf8() <= 65536
+                        && (self.last.is_some() || matches!(c, '/' | '~' | '\'' | '"' | 'f'))
+                    {
+                        self.keys.push(key);
+                        self.value.push(c);
+                        self.last = Some(now);
+                        return;
+                    }
+                }
+            }
+        }
+        self.settle(eligible);
+        self.ready.push_back(event);
+    }
+
+    fn next(&mut self, timeout: Duration, eligible: bool) -> io::Result<Option<Event>> {
+        if let Some(event) = self.ready.pop_front() {
+            return Ok(Some(event));
+        }
+        let wait = self
+            .last
+            .map(|last| Duration::from_millis(35).saturating_sub(last.elapsed()));
+        let queued = self.last.is_some() && event::poll(Duration::ZERO)?;
+        if queued || event::poll(wait.map_or(timeout, |w| w.min(timeout)))? {
+            self.push(event::read()?, Instant::now(), queued, eligible);
+            // Drain queued characters together without running a full UI cycle per byte.
+            for _ in 1..64 {
+                if !self.ready.is_empty() || self.last.is_none() || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+                self.push(event::read()?, Instant::now(), true, eligible);
+            }
+        } else if self
+            .last
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(35))
+        {
+            self.settle(eligible);
+        }
+        Ok(self.ready.pop_front())
+    }
+}
+
+#[test]
+fn burst_preserves_slash_and_converts_dropped_file_with_enter() {
+    let mut burst = PathBurst::default();
+    let key = |c| Event::Key(event::KeyEvent::from(KeyCode::Char(c)));
+    let now = Instant::now();
+    burst.push(key('/'), now, false, true);
+    assert!(burst.ready.is_empty());
+    burst.settle(true);
+    assert_eq!(burst.ready.pop_front(), Some(key('/')));
+    let path = std::env::current_dir().unwrap().join("Cargo.toml");
+    let value = format!("\"{}\"", path.display());
+    for c in value.chars() {
+        burst.push(key(c), now, true, true);
+    }
+    burst.push(
+        Event::Key(event::KeyEvent::from(KeyCode::Enter)),
+        now,
+        false,
+        true,
+    );
+    assert_eq!(burst.ready.pop_front(), Some(Event::Paste(value)));
+    assert!(burst.ready.is_empty());
+}
+
 fn run(demo: bool) -> io::Result<()> {
     let mut terminal = TerminalGuard::new()?;
     let mut worker = if demo {
@@ -2228,7 +2818,8 @@ fn run(demo: bool) -> io::Result<()> {
     app.demo = demo;
     let mut dirty = true;
     let mut capture = true;
-    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let mut last_draw = None::<Instant>;
+    let mut burst = PathBurst::default();
 
     'running: loop {
         if dirty {
@@ -2249,6 +2840,7 @@ fn run(demo: bool) -> io::Result<()> {
             dirty = true;
         }
         dirty |= app.expire_proxy_connection(Instant::now());
+        app.sync_notification_view();
         dirty |= drain_events(&worker.events, &mut app, &worker);
         if app.auth.state == "authorizationStateReady" {
             app.request_chat_summary(&worker);
@@ -2291,6 +2883,9 @@ fn run(demo: bool) -> io::Result<()> {
             dirty = true;
         }
         if app.auth.take_restart() {
+            if let Some(request) = app.flush_draft(Instant::now(), true) {
+                send_request(&mut app, &worker, request);
+            }
             app.finish_photo_worker();
             worker.shutdown();
             let focused = app.terminal_focused;
@@ -2310,14 +2905,14 @@ fn run(demo: bool) -> io::Result<()> {
             app.mouse_press = None;
             app.drag = None;
         }
-        if last_draw.elapsed() >= Duration::from_millis(33) {
+        if last_draw.is_none_or(|t| t.elapsed() >= Duration::from_millis(33)) {
             dirty |= interaction::tick(&mut app);
         }
-        if dirty && last_draw.elapsed() >= Duration::from_millis(33) {
+        if dirty && last_draw.is_none_or(|t| t.elapsed() >= Duration::from_millis(33)) {
             app.observe_draft(Instant::now());
             render(&mut terminal.terminal, &mut app)?;
-            dirty = false;
-            last_draw = Instant::now();
+            dirty = interaction::refresh_drag(&mut app);
+            last_draw = Some(Instant::now());
         }
 
         app.sync_notification_view();
@@ -2340,269 +2935,181 @@ fn run(demo: bool) -> io::Result<()> {
             .map_or(timeout, |deadline| {
                 timeout.min(deadline.saturating_duration_since(Instant::now()))
             });
-        if event::poll(timeout)? {
-            for _ in 0..64 {
-                match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        if key.code == KeyCode::Esc {
-                            app.clipboard.cancel();
-                        }
-                        if key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            if app.auth.setup.is_none()
-                                && app.auth.state == "authorizationStateReady"
-                                && selection::active(&app)
-                            {
-                                interaction::perform(&mut app, &worker, ui::Action::Copy);
-                                dirty = true;
-                                last_draw = Instant::now() - Duration::from_secs(1);
-                                break;
-                            }
-                            break 'running;
-                        }
-                        if key.code == KeyCode::Char('q')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            break 'running;
-                        }
-                        if key.code == KeyCode::F(2) {
-                            let url = if app.auth.setup.is_some() || app.show_settings {
-                                "https://my.telegram.org/apps"
-                            } else {
-                                app.auth
-                                    .confirmation_link
-                                    .as_deref()
-                                    .unwrap_or("https://my.telegram.org/apps")
-                            };
-                            if let Err(error) = open_url(url) {
-                                app.notice = Some(error);
-                            }
-                        } else if key.code == KeyCode::F(6) {
-                            app.mouse_enabled = !app.mouse_enabled;
-                        } else if key.code == KeyCode::F(3) && app.demo {
-                            app.notice = Some("离线演示无需 API 配置".into());
-                        } else if key.code == KeyCode::F(3) {
-                            app.close_overlays();
-                            app.auth.begin_setup();
-                            app.show_settings = false;
-                            app.show_help = false;
-                        } else if key.code == KeyCode::F(9) {
-                            if app.proxy.open {
-                                app.proxy.open = false;
-                                app.proxy.form = None;
-                            } else {
-                                app.open_proxy_modal(&worker);
-                            }
-                        } else if app.proxy.open {
-                            app.handle_proxy_key(&worker, key.code);
-                        } else if key.code == KeyCode::F(4) {
-                            let was_open = app.show_settings;
-                            app.close_overlays();
-                            app.show_settings = !was_open;
-                        } else if key.code == KeyCode::F(1) {
-                            let was_open = app.show_help;
-                            app.close_overlays();
-                            app.show_help = !was_open;
-                        } else if app.show_settings {
-                            handle_settings_key(&mut app, &worker, key.code);
-                        } else if app.show_help {
-                            handle_help_key(&mut app, key.code);
-                        } else if key.code == KeyCode::Char('k')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                            && app.auth.setup.is_none()
+        for i in 0..64 {
+            let Some(event) = burst.next(
+                if i == 0 { timeout } else { Duration::ZERO },
+                accepts_drop(&app),
+            )?
+            else {
+                break;
+            };
+            match event {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    let bare = plain(key.modifiers);
+                    let modifiers = key.modifiers - KeyModifiers::SHIFT;
+                    if !bare
+                        && !matches!(
+                            modifiers,
+                            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER
+                        )
+                    {
+                        continue;
+                    }
+                    if !bare && matches!(key.code, KeyCode::F(_) | KeyCode::Esc) {
+                        continue;
+                    }
+                    if key.code == KeyCode::Esc {
+                        app.clipboard.cancel();
+                    }
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        if app.auth.setup.is_none()
                             && app.auth.state == "authorizationStateReady"
+                            && selection::active(&app)
                         {
-                            interaction::perform(&mut app, &worker, ui::Action::QuickSwitch);
-                        } else if key.code == KeyCode::Char('f')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                            && app.input_mode == InputMode::Search
-                        {
-                            interaction::perform(&mut app, &worker, ui::Action::CycleMediaFilter);
-                        } else if key.code == KeyCode::Char('w')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            if let Some(sw) = &mut app.quick_switcher {
-                                if text::delete_prev_word(&mut sw.query, &mut sw.cursor) {
-                                    sw.selected = 0;
-                                    sw.scroll = 0;
-                                }
-                            } else if app.composer_focus
-                                && app.input_mode != InputMode::Off
-                                && !app.has_overlay()
-                            {
-                                selection::remove_from_draft(&mut app);
-                                text::delete_prev_word(&mut app.draft, &mut app.draft_cursor);
-                            }
-                        } else if key.code == KeyCode::Char('u')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            if app.auth.setup.is_some()
-                                || app.auth.state != "authorizationStateReady"
-                            {
-                                app.auth.clear_input();
-                            } else if let Some(sw) = &mut app.quick_switcher {
-                                sw.query.clear();
-                                sw.cursor = 0;
-                                sw.selected = 0;
-                                sw.scroll = 0;
-                            } else if let Some(picker) = &mut app.attachments {
-                                if picker.preparing.is_none() {
-                                    picker.quick_confirm = false;
-                                    match picker.focus {
-                                        attachments::Focus::Path => {
-                                            picker.path.clear();
-                                            picker.path_cursor = 0;
-                                        }
-                                        attachments::Focus::Caption => {
-                                            picker.caption.clear();
-                                            picker.caption_cursor = 0;
-                                        }
-                                        attachments::Focus::Browser => {}
-                                    }
-                                }
-                            } else if app.sticker_picker {
-                                app.sticker_panel.query.clear();
-                                app.sticker_panel.query_cursor = 0;
-                            } else {
-                                app.draft.clear();
-                                app.selection = None;
-                                app.draft_cursor = usize::MAX;
-                            }
-                        } else if key.code == KeyCode::Char('a')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                            && app.composer_focus
-                            && app.input_mode != InputMode::Off
-                            && !app.has_overlay()
-                            && app.auth.setup.is_none()
-                            && app.auth.state == "authorizationStateReady"
-                        {
-                            app.selection = Some(selection::Selection {
-                                anchor: selection::Point {
-                                    source: selection::Source::Composer,
-                                    byte: 0,
-                                },
-                                head: selection::Point {
-                                    source: selection::Source::Composer,
-                                    byte: app.draft.len(),
-                                },
-                            });
-                        } else if key.code == KeyCode::F(7)
-                            || (matches!(key.code, KeyCode::Char('v' | 'V'))
-                                && key.modifiers.contains(KeyModifiers::CONTROL))
-                        {
-                            start_clipboard_paste(&mut app);
-                        } else if key.code == KeyCode::Char('o')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                            && app.auth.setup.is_none()
-                            && app.auth.state == "authorizationStateReady"
-                        {
-                            if app.attachments.is_none() {
-                                interaction::perform(&mut app, &worker, ui::Action::File);
-                            }
-                        } else if key.code == KeyCode::Enter
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                            && app.attachments.is_some()
+                            interaction::perform(&mut app, &worker, ui::Action::Copy);
+                        } else {
+                            app.notice = Some("按 Ctrl+Q 退出".into());
+                            app.notice_error = false;
+                        }
+                        dirty = true;
+                        last_draw = None;
+                        break;
+                    }
+                    if key.code == KeyCode::Char('q')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        break 'running;
+                    }
+                    if matches!(key.code, KeyCode::F(2 | 3))
+                        && app.auth.setup.is_none()
+                        && app.auth.state == "authorizationStateReady"
+                        && app.active_overlay() != Some(ActiveOverlay::Settings)
+                    {
+                        continue;
+                    }
+                    if key.code == KeyCode::F(2) {
+                        let url = if app.auth.setup.is_some() || app.show_settings {
+                            "https://my.telegram.org/apps"
+                        } else {
+                            app.auth
+                                .confirmation_link
+                                .as_deref()
+                                .unwrap_or("https://my.telegram.org/apps")
+                        };
+                        if let Err(error) = open_url(url) {
+                            app.notice = Some(error);
+                        }
+                    } else if key.code == KeyCode::F(6) {
+                        interaction::perform(&mut app, &worker, ui::Action::ToggleMouse);
+                    } else if key.code == KeyCode::F(3) && app.demo {
+                        app.notice = Some("离线演示无需 API 配置".into());
+                    } else if key.code == KeyCode::F(3) {
+                        app.close_overlays();
+                        app.auth.begin_setup();
+                        app.show_settings = false;
+                        app.show_help = false;
+                    } else if key.code == KeyCode::F(9) {
+                        if app.proxy.open {
+                            app.dismiss_overlay();
+                        } else {
+                            app.open_proxy_modal(&worker);
+                        }
+                    } else if key.code == KeyCode::F(4) {
+                        let was_open = app.show_settings;
+                        app.close_overlays();
+                        app.show_settings = !was_open;
+                    } else if key.code == KeyCode::F(1) {
+                        let was_open = app.show_help;
+                        app.close_overlays();
+                        app.show_help = !was_open;
+                    } else if key.code == KeyCode::Char('s')
+                        && modifiers == KeyModifiers::ALT
+                        && !app.has_overlay()
+                        && app.auth.state == "authorizationStateReady"
+                    {
+                        interaction::perform(&mut app, &worker, ui::Action::Silent);
+                    } else if handle_editor_shortcut(&mut app, key.code, key.modifiers) {
+                        // The focused field consumed this event.
+                    } else if app.has_overlay() {
+                        if app.active_overlay() == Some(ActiveOverlay::Attachments)
+                            && modifiers == KeyModifiers::CONTROL
+                            && key.code == KeyCode::Enter
                         {
                             interaction::perform(&mut app, &worker, ui::Action::Confirm);
-                        } else if key.modifiers.contains(KeyModifiers::CONTROL) {
-                            // Ignore other control combinations rather than inserting their letters.
-                        } else if app.auth.setup.is_none()
-                            && app.auth.state == "authorizationStateReady"
+                        } else if app.active_overlay() == Some(ActiveOverlay::Attachments)
+                            && clipboard_shortcut(key.code, modifiers)
                         {
-                            if key.code == KeyCode::Enter
-                                && key.modifiers.contains(KeyModifiers::ALT)
-                                && app.attachments.is_some()
-                            {
-                                if let Some(picker) = &mut app.attachments
-                                    && picker.preparing.is_none()
-                                    && picker.focus == attachments::Focus::Caption
+                            start_clipboard_paste(&mut app);
+                        } else if bare {
+                            handle_ready_key(&mut app, &worker, key.code);
+                        }
+                    } else if clipboard_shortcut(key.code, modifiers) {
+                        start_clipboard_paste(&mut app);
+                    } else if app.auth.setup.is_none()
+                        && app.auth.state == "authorizationStateReady"
+                    {
+                        if modifiers == KeyModifiers::CONTROL {
+                            let action = match key.code {
+                                KeyCode::Char('k') => ui::Action::QuickSwitch,
+                                KeyCode::Char('o') => ui::Action::File,
+                                KeyCode::Char('f')
+                                    if app.composer_focus
+                                        && app.input_mode == InputMode::Search =>
                                 {
-                                    text::insert(
-                                        &mut picker.caption,
-                                        &mut picker.caption_cursor,
-                                        "\n",
-                                        4096,
-                                    );
+                                    ui::Action::CycleMediaFilter
                                 }
-                            } else if key.code == KeyCode::Enter
-                                && key.modifiers.contains(KeyModifiers::ALT)
-                                && matches!(
-                                    app.input_mode,
-                                    InputMode::Send | InputMode::Reply(_) | InputMode::Edit(_)
-                                )
-                            {
-                                selection::remove_from_draft(&mut app);
-                                text::insert(&mut app.draft, &mut app.draft_cursor, "\n", 262144);
-                            } else if key.code == KeyCode::Backspace
-                                && key.modifiers.contains(KeyModifiers::ALT)
-                                && app.composer_focus
-                                && app.input_mode != InputMode::Off
-                                && !app.has_overlay()
-                            {
-                                selection::remove_from_draft(&mut app);
-                                text::delete_prev_word(&mut app.draft, &mut app.draft_cursor);
-                            } else if matches!(key.code, KeyCode::Left | KeyCode::Right)
-                                && key.modifiers.contains(KeyModifiers::ALT)
-                                && app.composer_focus
-                                && app.input_mode != InputMode::Off
-                                && !app.has_overlay()
-                            {
-                                app.selection = None;
-                                app.draft_cursor = if key.code == KeyCode::Left {
-                                    text::prev_word(&app.draft, app.draft_cursor)
-                                } else {
-                                    text::next_word(&app.draft, app.draft_cursor)
-                                };
-                            } else if handle_ready_key(&mut app, &worker, key.code) {
-                                break 'running;
-                            }
-                        } else {
-                            if key.code == KeyCode::Esc {
-                                if !app.auth.cancel_setup() {
-                                    break 'running;
-                                }
-                            } else if key.code == KeyCode::Char('q') && !app.auth.has_input() {
-                                break 'running;
-                            } else if key.code == KeyCode::Char('s') && !app.auth.has_input() {
-                                app.show_settings = true;
-                            } else if let Some(request) = app.auth.key(key.code)
-                                && let Err(error) = worker.request(request)
-                            {
-                                app.status = error;
-                            }
+                                _ => continue,
+                            };
+                            interaction::perform(&mut app, &worker, action);
+                        } else if bare && handle_ready_key(&mut app, &worker, key.code) {
+                            break 'running;
                         }
-                        dirty = true;
-                    }
-                    event @ (Event::FocusGained | Event::FocusLost) => {
-                        dirty |= app.set_terminal_focus(matches!(event, Event::FocusGained));
-                    }
-                    Event::Paste(text) => {
-                        paste_text(&mut app, &text);
-                        dirty = true;
-                    }
-                    Event::Resize(_, _) => {
-                        app.mouse_press = None;
-                        app.drag = None;
-                        app.last_click = None;
-                        app.scrollbars.clear();
-                        app.hit_targets.clear();
-                        dirty = true;
-                    }
-                    Event::Mouse(mouse) => {
-                        let changed = interaction::mouse(&mut app, &worker, mouse);
-                        dirty |= changed;
-                        if changed && matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_))
+                    } else if bare {
+                        if key.code == KeyCode::Esc {
+                            if !app.auth.back() {
+                                break 'running;
+                            }
+                        } else if key.code == KeyCode::Char('q') && !app.auth.has_input() {
+                            break 'running;
+                        } else if key.code == KeyCode::Char('s') && !app.auth.has_input() {
+                            interaction::perform(&mut app, &worker, ui::Action::Settings);
+                        } else if let Some(request) = app.auth.key(key.code)
+                            && let Err(error) = worker.request(request)
                         {
-                            last_draw = Instant::now() - Duration::from_secs(1);
-                            break;
+                            app.auth.message = error;
+                            app.auth.is_error = true;
                         }
                     }
-                    _ => {}
+                    dirty = true;
                 }
-                if !event::poll(Duration::ZERO)? {
-                    break;
+                event @ (Event::FocusGained | Event::FocusLost) => {
+                    dirty |= app.set_terminal_focus(matches!(event, Event::FocusGained));
                 }
+                Event::Paste(text) => {
+                    paste_text(&mut app, &text);
+                    dirty = true;
+                }
+                Event::Resize(_, _) => {
+                    app.mouse_press = None;
+                    app.drag = None;
+                    app.last_click = None;
+                    app.scrollbars.clear();
+                    app.hit_targets.clear();
+                    dirty = true;
+                }
+                Event::Mouse(mouse) => {
+                    let changed = interaction::mouse(&mut app, &worker, mouse);
+                    dirty |= changed;
+                    if changed && matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_)) {
+                        last_draw = None;
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2616,6 +3123,16 @@ fn run(demo: bool) -> io::Result<()> {
 }
 
 fn open_url(url: &str) -> Result<(), String> {
+    if !(text::web_url(url)
+        || url.strip_prefix("tg://").is_some_and(|s| {
+            !s.is_empty() && !s.contains(|c: char| c.is_control() || c.is_whitespace())
+        }))
+    {
+        return Err("链接地址无效".into());
+    }
+    launch_external(url).map_err(|error| format!("无法打开浏览器：{error}"))
+}
+fn launch_external(target: impl AsRef<std::ffi::OsStr>) -> io::Result<()> {
     let launcher = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(target_os = "windows") {
@@ -2623,17 +3140,28 @@ fn open_url(url: &str) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    Command::new(launcher)
+    let child = Command::new(launcher)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .arg(url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("无法打开浏览器：{error}"))
+        .arg(target)
+        .spawn()?;
+    #[cfg(unix)]
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    #[cfg(not(unix))]
+    drop(child);
+    Ok(())
 }
 
 fn main() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
     let demo = match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Command::DismissNotification) => return,
         Ok(cli::Command::TestNotification) => {
@@ -2682,6 +3210,112 @@ fn main() {
 
 #[cfg(test)]
 mod interaction_tests {
+    #[test]
+    fn local_paths_never_go_to_the_outgoing_message_or_caption() {
+        use super::*;
+        let (worker, requests) = TdWorker::test_pair();
+        let image = clipboard::test_image();
+        let path = image.path.to_str().unwrap();
+        let value = format!("看看这张图 {path}");
+        for pasted in [false, true] {
+            let mut app = ui::tests::fixture();
+            app.input_mode = InputMode::Reply(2);
+            if pasted {
+                paste_text(&mut app, &value);
+            } else {
+                app.draft = value.clone();
+                assert!(submit_composer(&mut app, &worker));
+            }
+            let picker = app.attachments.as_mut().unwrap();
+            assert!(picker.consume_path_draft && picker.photos);
+            assert_eq!(picker.caption, "看看这张图");
+            assert_eq!(picker.reply_to, Some(2));
+            picker.focus = attachments::Focus::Caption;
+            let second = clipboard::test_image();
+            paste_text(&mut app, second.path.to_str().unwrap());
+            let picker = app.attachments.as_ref().unwrap();
+            assert_eq!(picker.selected.len(), 2);
+            assert_eq!(picker.caption, "看看这张图");
+            assert!(requests.try_recv().is_err());
+        }
+        let mut app = ui::tests::fixture();
+        app.draft = "caption".into();
+        paste_text(&mut app, "/Users/missing/teleaf-missing-drop-test.png");
+        assert!(app.notice_error && app.attachments.is_none());
+        assert_eq!(app.draft, "caption");
+        paste_text(&mut app, path);
+        assert_eq!(app.attachments.unwrap().caption, "caption");
+    }
+    #[test]
+    fn stage5b_export_and_settings_reset_use_configured_directory() {
+        let mut app = ui::tests::fixture();
+        let (worker, _rx) = TdWorker::test_pair();
+        let directory =
+            std::env::temp_dir().join(format!("teleaf-custom-test-{}", std::process::id()));
+        let downloads = directory.join("custom");
+        let source = directory.join("media.jpg");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&source, b"media").unwrap();
+        app.demo = false;
+        app.preference_dir = Some(directory.clone());
+        app.download_dir = Some(downloads.to_string_lossy().into_owned());
+        app.store.messages[1].media = Some(store::MediaRef {
+            file_id: 50,
+            kind: store::MediaKind::Photo,
+            path: Some(source.to_string_lossy().into_owned()),
+            detail: None,
+        });
+        app.save_selected_file();
+        assert_eq!(
+            std::fs::read(downloads.join("media.jpg")).unwrap(),
+            b"media"
+        );
+        app.show_settings = true;
+        app.settings_focus = Some(ui::Action::ResetDownloads);
+        handle_settings_key(&mut app, &worker, KeyCode::Enter);
+        assert!(app.download_dir.is_none());
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["download_dir"], "");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn stage5b_partial_quote_keeps_unicode_and_clears_after_send() {
+        use selection::{Point, Selection, Source};
+        let mut app = ui::tests::fixture();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.messages[1].text = format!("a{}z", "中".repeat(300));
+        let point = |byte| Point {
+            source: Source::Message(2),
+            byte,
+        };
+        app.selection = Some(Selection {
+            anchor: point(901),
+            head: point(1),
+        });
+        handle_ready_key(&mut app, &worker, KeyCode::Char('r'));
+        assert_eq!(app.reply_quote.as_deref().unwrap().chars().count(), 256);
+        app.draft = "ok".into();
+        assert!(submit_composer(&mut app, &worker));
+        let TdCommand::Request(r) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            r["reply_to"]["quote"],
+            json!({"@type":"inputTextQuote","text":{"@type":"formattedText","text":"中".repeat(256),"entities":[]},"position":0})
+        );
+        assert!(app.reply_quote.is_none());
+    }
+    #[test]
+    fn stage5b_attachment_keys_do_not_conflict() {
+        let mut app = ui::tests::fixture();
+        let (worker, _) = TdWorker::test_pair();
+        interaction::open_attachments(&mut app, true);
+        handle_ready_key(&mut app, &worker, KeyCode::F(10));
+        assert!(app.attachments.as_ref().unwrap().spoiler);
+        handle_ready_key(&mut app, &worker, KeyCode::F(5));
+        assert!(!app.attachments.unwrap().photos);
+    }
     #[test]
     fn export_file_uses_distinct_names_without_overwriting() {
         let directory =
@@ -2783,6 +3417,77 @@ mod interaction_tests {
     }
 
     #[test]
+    fn editor_shortcuts_only_change_the_focused_field() {
+        use super::*;
+        let mut app = ui::tests::fixture();
+        let (worker, _requests) = TdWorker::test_pair();
+        interaction::perform(&mut app, &worker, ui::Action::Write);
+        let newlines = [
+            (KeyCode::Enter, KeyModifiers::SHIFT),
+            (KeyCode::Enter, KeyModifiers::ALT),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ];
+        for (code, mods) in newlines {
+            assert!(handle_editor_shortcut(&mut app, code, mods));
+        }
+        assert_eq!(app.draft, "\n\n\n");
+        app.composer_focus = false;
+        handle_editor_shortcut(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        handle_editor_shortcut(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.draft, "\n\n\n");
+        app.composer_focus = true;
+        app.show_chat_info = true;
+        handle_editor_shortcut(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        handle_editor_shortcut(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(app.draft, "\n\n\n");
+        interaction::open_attachments(&mut app, false);
+        app.attachments.as_mut().unwrap().focus = attachments::Focus::Caption;
+        for (code, mods) in newlines {
+            handle_editor_shortcut(&mut app, code, mods);
+        }
+        assert_eq!(app.attachments.as_ref().unwrap().caption, "\n\n\n");
+        let words = |app: &mut App| {
+            handle_editor_shortcut(app, KeyCode::Left, KeyModifiers::ALT);
+            handle_editor_shortcut(app, KeyCode::Right, KeyModifiers::ALT);
+            handle_editor_shortcut(app, KeyCode::Backspace, KeyModifiers::ALT);
+            handle_editor_shortcut(app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        };
+        let p = app.attachments.as_mut().unwrap();
+        p.focus = attachments::Focus::Path;
+        p.path = "one two three".into();
+        p.path_cursor = usize::MAX;
+        words(&mut app);
+        assert_eq!(app.attachments.as_ref().unwrap().path, "one ");
+        interaction::perform(&mut app, &worker, ui::Action::QuickSwitch);
+        paste_text(&mut app, "one two three");
+        words(&mut app);
+        assert_eq!(app.quick_switcher.as_ref().unwrap().query, "one ");
+        app.close_overlays();
+        app.sticker_picker = true;
+        app.sticker_panel.search_focus = true;
+        paste_text(&mut app, "one two three");
+        words(&mut app);
+        assert_eq!(app.sticker_panel.query, "one ");
+        app.close_overlays();
+        app.proxy.open = true;
+        app.start_add_proxy(false);
+        let form = app.proxy.form.as_mut().unwrap();
+        form.field = 1;
+        form.server = "one two three".into();
+        form.server_cursor = usize::MAX;
+        words(&mut app);
+        assert_eq!(app.proxy.form.as_ref().unwrap().server, "one ");
+        app.close_overlays();
+        app.auth.begin_setup();
+        let (buf, cursor) = app.auth.active_text_mut().unwrap();
+        *buf = "one two three".into();
+        *cursor = usize::MAX;
+        words(&mut app);
+        assert_eq!(app.auth.active_text_mut().unwrap().0, "one ");
+        assert_eq!(app.draft, "\n\n\n");
+    }
+
+    #[test]
     fn settings_keyboard_works_when_mouse_is_disabled_before_and_after_login() {
         use super::*;
         for ready in [false, true] {
@@ -2800,8 +3505,16 @@ mod interaction_tests {
                 assert_eq!(app.settings_focus, Some(ui::Action::ToggleNotifications));
                 handle_settings_key(&mut app, &worker, KeyCode::Tab);
             }
+            if ready {
+                assert_eq!(app.settings_focus, Some(ui::Action::Logout));
+                handle_settings_key(&mut app, &worker, KeyCode::Tab);
+            }
             assert_eq!(app.settings_focus, Some(ui::Action::ApiSetup));
             handle_settings_key(&mut app, &worker, KeyCode::BackTab);
+            if ready {
+                assert_eq!(app.settings_focus, Some(ui::Action::Logout));
+                handle_settings_key(&mut app, &worker, KeyCode::BackTab);
+            }
             if notifications::supported() {
                 assert_eq!(app.settings_focus, Some(ui::Action::ToggleNotifications));
                 handle_settings_key(&mut app, &worker, KeyCode::BackTab);

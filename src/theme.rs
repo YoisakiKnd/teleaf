@@ -11,6 +11,7 @@ pub struct Palette {
     pub border: Color,
     pub accent: Color,
     pub incoming: Color,
+    pub senders: [Color; 6],
     pub error: Color,
     pub background: Color,
     pub surface: Color,
@@ -35,13 +36,21 @@ impl Palette {
 
     pub fn selection(self) -> Style {
         let style = Style::default().fg(self.text).bg(self.selected);
-        if self.monochrome {
+        if self.monochrome || self.terminal_ansi {
             style.add_modifier(Modifier::REVERSED)
         } else {
             style
         }
     }
 
+    pub fn muted_style(self) -> Style {
+        let style = Style::default().fg(self.muted);
+        if self.terminal_ansi || self.monochrome {
+            style.add_modifier(Modifier::DIM)
+        } else {
+            style
+        }
+    }
     pub fn muted_on_selection(self) -> Style {
         if self.monochrome {
             Style::default().fg(self.text).add_modifier(Modifier::DIM)
@@ -70,6 +79,14 @@ impl Palette {
 
 const DARK: Palette = Palette {
     name: "深色",
+    senders: [
+        Color::Rgb(135, 215, 255),
+        Color::Rgb(255, 175, 135),
+        Color::Rgb(215, 175, 255),
+        Color::Rgb(95, 215, 215),
+        Color::Rgb(255, 175, 215),
+        Color::Rgb(255, 215, 95),
+    ],
     text: Color::Rgb(225, 233, 239),
     muted: Color::Rgb(150, 169, 181),
     border: Color::Rgb(67, 86, 100),
@@ -86,6 +103,14 @@ const DARK: Palette = Palette {
 
 const LIGHT: Palette = Palette {
     name: "浅色",
+    senders: [
+        Color::Rgb(0, 95, 135),
+        Color::Rgb(135, 55, 0),
+        Color::Rgb(95, 0, 175),
+        Color::Rgb(0, 95, 95),
+        Color::Rgb(135, 0, 95),
+        Color::Rgb(95, 95, 0),
+    ],
     text: Color::Rgb(32, 47, 55),
     muted: Color::Rgb(80, 101, 112),
     border: Color::Rgb(161, 180, 187),
@@ -102,15 +127,23 @@ const LIGHT: Palette = Palette {
 
 const TERMINAL: Palette = Palette {
     name: "终端配色",
+    senders: [
+        Color::Cyan,
+        Color::Yellow,
+        Color::Magenta,
+        Color::LightBlue,
+        Color::LightRed,
+        Color::LightCyan,
+    ],
     text: Color::Reset,
-    muted: Color::Gray,
+    muted: Color::Reset,
     border: Color::DarkGray,
-    accent: Color::LightGreen,
+    accent: Color::Green,
     incoming: Color::Cyan,
-    error: Color::LightRed,
+    error: Color::Red,
     background: Color::Reset,
     surface: Color::Reset,
-    selected: Color::DarkGray,
+    selected: Color::Reset,
     on_accent: Color::Black,
     monochrome: false,
     terminal_ansi: true,
@@ -118,6 +151,7 @@ const TERMINAL: Palette = Palette {
 
 const MONOCHROME: Palette = Palette {
     name: "单色",
+    senders: [Color::Reset; 6],
     text: Color::Reset,
     muted: Color::Reset,
     border: Color::Reset,
@@ -141,6 +175,7 @@ fn choose(requested: &str, truecolor: bool, indexed: bool, no_color: bool) -> Pa
     }
     let mut palette = if requested == "light" { LIGHT } else { DARK };
     if !truecolor {
+        palette.senders = palette.senders.map(indexed_color);
         for color in [
             &mut palette.text,
             &mut palette.muted,
@@ -198,24 +233,39 @@ static ACTIVE: AtomicU8 = AtomicU8::new(0);
 
 fn table() -> &'static Table {
     TABLE.get_or_init(|| {
-        let requested = std::env::var("TG_THEME").unwrap_or_else(|_| "auto".into());
+        let requested = std::env::var("TG_THEME")
+            .ok()
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s != "auto" && !s.is_empty())
+            .or_else(|| crate::config::Preferences::load().theme)
+            .unwrap_or_default();
         let requested = match requested.as_str() {
             "dark" | "light" | "terminal" => requested.as_str(),
             _ => "auto",
         };
-        let term = std::env::var("TERM").unwrap_or_default();
-        let colorterm = std::env::var("COLORTERM").unwrap_or_default();
-        let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
-        let truecolor = matches!(colorterm.as_str(), "truecolor" | "24bit")
+        let term = std::env::var("TERM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let colorterm = std::env::var("COLORTERM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let program = std::env::var("TERM_PROGRAM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let truecolor = term.ends_with("-direct")
+            || [term.as_str(), program.as_str()].iter().any(|s| {
+                matches!(
+                    *s,
+                    "wezterm" | "kitty" | "rio" | "warpterminal" | "tabby" | "hyper"
+                )
+            })
+            || matches!(colorterm.as_str(), "truecolor" | "24bit")
             || matches!(
                 term.as_str(),
                 "xterm-ghostty" | "xterm-kitty" | "foot" | "foot-extra" | "alacritty"
             )
-            || matches!(
-                program.as_str(),
-                "ghostty" | "iTerm.app" | "WezTerm" | "vscode"
-            )
-            || std::env::var_os("WT_SESSION").is_some();
+            || matches!(program.as_str(), "ghostty" | "iterm.app" | "vscode")
+            || crate::terminal::present("WT_SESSION");
         let indexed = term.contains("256color");
         let no_color =
             std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) || term == "dumb";
@@ -244,14 +294,34 @@ pub fn palette() -> &'static Palette {
     &table.palettes[index]
 }
 
-pub fn cycle() -> bool {
+pub fn background_rgb() -> [u8; 3] {
+    match palette().background {
+        Color::Rgb(r, g, b) => [r, g, b],
+        Color::Indexed(i) if i >= 232 => [8 + (i - 232) * 10; 3],
+        Color::Indexed(i) if i >= 16 => {
+            let n = i - 16;
+            [n / 36, n / 6 % 6, n % 6].map(|v| [0, 95, 135, 175, 215, 255][usize::from(v)])
+        }
+        _ => {
+            if std::env::var("COLORFGBG")
+                .is_ok_and(|s| matches!(s.rsplit(';').next(), Some("7" | "15")))
+            {
+                [255; 3]
+            } else {
+                [0; 3]
+            }
+        }
+    }
+}
+
+pub fn cycle() -> Option<&'static str> {
     let table = table();
     if table.locked {
-        return false;
+        return None;
     }
     let current = ACTIVE.load(Ordering::Relaxed);
     ACTIVE.store((current + 1) % 3, Ordering::Relaxed);
-    true
+    Some(["dark", "light", "terminal"][usize::from((current + 1) % 3)])
 }
 
 #[cfg(test)]
@@ -278,6 +348,12 @@ mod tests {
         assert!(mono.is_monochrome());
         assert!(mono.selection().add_modifier.contains(Modifier::REVERSED));
         assert!(mono.primary().add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            TERMINAL
+                .selection()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
         assert_eq!(TERMINAL.muted_on_selection().fg, Some(Color::Reset));
         assert!(
             TERMINAL
@@ -327,7 +403,13 @@ mod tests {
             choose("dark", false, true, false),
             choose("light", false, true, false),
         ] {
-            for fg in [p.text, p.muted, p.accent, p.incoming, p.error] {
+            for (i, color) in p.senders.iter().enumerate() {
+                assert!(!p.senders[..i].contains(color));
+            }
+            for fg in [p.text, p.muted, p.accent, p.incoming, p.error]
+                .into_iter()
+                .chain(p.senders)
+            {
                 assert!(contrast(fg, p.background) >= 4.5);
                 assert!(contrast(fg, p.surface) >= 4.5);
                 assert!(contrast(fg, p.selected) >= 4.5);

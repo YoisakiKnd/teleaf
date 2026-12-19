@@ -42,14 +42,22 @@ pub fn scroll_lines() -> isize {
         .unwrap_or(3)
         .clamp(1, 12)
 }
+pub fn present(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| !v.is_empty())
+}
+pub fn is_tmux() -> bool {
+    present("TMUX")
+        || std::env::var("TERM").is_ok_and(|s| s.starts_with("tmux"))
+        || std::env::var("TERM_PROGRAM").as_deref() == Ok("tmux")
+}
 pub fn osc52(value: &str, writer: &mut impl Write) -> Result<(), String> {
-    if value.len() > 100_000 {
-        return Err("文字超过终端剪贴板传输上限（100 KB）".into());
+    if value.len() > 74_994 {
+        return Err("文字超过终端剪贴板传输上限（74,994 字节）".into());
     }
     let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
     let sequence = format!("\x1b]52;c;{encoded}\x07");
     // tmux must forward the control string to the outer terminal.
-    if std::env::var_os("TMUX").is_some() {
+    if is_tmux() {
         write_tmux_passthrough(writer, &sequence)
     } else {
         writer.write_all(sequence.as_bytes())
@@ -71,11 +79,13 @@ pub fn terminal_clipboard(value: &str) -> Result<(), String> {
 pub fn prefer_terminal_clipboard() -> bool {
     std::env::var("TG_CLIPBOARD").as_deref() == Ok("osc52")
         || (std::env::var("TG_CLIPBOARD").as_deref() != Ok("system")
-            && std::env::var_os("SSH_CONNECTION").is_some())
+            && (present("SSH_CONNECTION") || present("SSH_TTY")))
 }
 pub fn summary() -> String {
     let name = std::env::var("TERM_PROGRAM")
-        .or_else(|_| std::env::var("TERM"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("TERM").ok())
         .unwrap_or("未知终端".into());
     format!(
         "{name} · 同步输出 {} · 滚轮 {} 行",
@@ -94,6 +104,15 @@ pub fn picker() -> ratatui_image::picker::Picker {
 fn detect_picker() -> ratatui_image::picker::Picker {
     use ratatui_image::picker::cap_parser::{Parser, QueryStdioOptions, Response};
     use ratatui_image::picker::{Picker, ProtocolType};
+    if present("TMUX") {
+        use std::process::{Command, Stdio};
+        let _ = Command::new("tmux")
+            .args(["set", "-p", "allow-passthrough", "on"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let requested = std::env::var("TG_IMAGE_PROTOCOL")
         .unwrap_or("auto".into())
         .to_ascii_lowercase();
@@ -119,16 +138,18 @@ fn detect_picker() -> ratatui_image::picker::Picker {
                 size.width.checked_div(size.columns)?,
                 size.height.checked_div(size.rows)?
             ))
-        })
-        .unwrap_or(ratatui_image::FontSize::new(10, 20));
+        });
     #[allow(deprecated)]
-    let mut picker = Picker::from_fontsize(font);
+    let mut picker = Picker::from_fontsize(font.unwrap_or(ratatui_image::FontSize::new(10, 20)));
     if let Some(protocol) = forced {
         picker.set_protocol_type(protocol);
         return picker;
     }
-    let incompatible_placeholders = std::env::var_os("WEZTERM_EXECUTABLE").is_some()
-        || std::env::var_os("KONSOLE_VERSION").is_some();
+    let incompatible_placeholders = present("WEZTERM_EXECUTABLE")
+        || present("WEZTERM_PANE")
+        || present("KONSOLE_VERSION")
+        || std::env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("wezterm"))
+        || std::env::var("TERM").is_ok_and(|s| s.to_ascii_lowercase().contains("wezterm"));
     let options = QueryStdioOptions {
         blacklist_protocols: if incompatible_placeholders {
             vec![ProtocolType::Kitty, ProtocolType::Sixel]
@@ -137,14 +158,14 @@ fn detect_picker() -> ratatui_image::picker::Picker {
         },
         ..QueryStdioOptions::default()
     };
-    let query = Parser::query(std::env::var_os("TMUX").is_some(), options);
+    let query = Parser::query(is_tmux(), options);
     let mut output = io::stdout().lock();
     if output
         .write_all(query.as_bytes())
         .and_then(|_| output.flush())
         .is_err()
     {
-        return Picker::halfblocks();
+        return picker;
     }
     drop(output);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
@@ -178,7 +199,7 @@ fn detect_picker() -> ratatui_image::picker::Picker {
             }
         }
     }
-    if std::env::var_os("TG_CELL_SIZE").is_none()
+    if !present("TG_CELL_SIZE")
         && let Some(font) = measured_font
     {
         let previous = picker.protocol_type();
@@ -206,29 +227,45 @@ fn query_input(timeout: std::time::Duration) -> io::Result<Vec<u8>> {
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: poll receives one valid descriptor for a bounded duration; this
-    // startup query owns stdin before crossterm's event reader is initialized.
-    let ready = unsafe {
-        libc::poll(
-            &mut descriptor,
-            1,
-            timeout.as_millis().min(i32::MAX as u128) as i32,
-        )
-    };
-    if ready < 0 {
-        return Err(io::Error::last_os_error());
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(vec![]);
+        }
+        // SAFETY: poll receives one valid descriptor for a bounded duration; this
+        // startup query owns stdin before crossterm's event reader is initialized.
+        let ready = unsafe {
+            libc::poll(
+                &mut descriptor,
+                1,
+                remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
+            )
+        };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            return Ok(vec![]);
+        }
+        let mut bytes = vec![0u8; 256];
+        // SAFETY: stdin is ready; the destination is valid for the supplied length.
+        let count =
+            unsafe { libc::read(libc::STDIN_FILENO, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        bytes.truncate(count as usize);
+        return Ok(bytes);
     }
-    if ready == 0 {
-        return Ok(vec![]);
-    }
-    let mut bytes = vec![0u8; 256];
-    // SAFETY: stdin is ready; the destination is valid for the supplied length.
-    let count = unsafe { libc::read(libc::STDIN_FILENO, bytes.as_mut_ptr().cast(), bytes.len()) };
-    if count < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    bytes.truncate(count as usize);
-    Ok(bytes)
 }
 #[cfg(windows)]
 fn query_input(timeout: std::time::Duration) -> io::Result<Vec<u8>> {
@@ -240,6 +277,9 @@ fn query_input(timeout: std::time::Duration) -> io::Result<Vec<u8>> {
     let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     let deadline = std::time::Instant::now() + timeout;
     loop {
+        if std::time::Instant::now() >= deadline {
+            return Ok(vec![]);
+        }
         let mut record = INPUT_RECORD::default();
         let mut count = 0;
         // SAFETY: peek writes at most one initialized record and a count.
@@ -260,9 +300,7 @@ fn query_input(timeout: std::time::Duration) -> io::Result<Vec<u8>> {
                     return Ok(vec![character as u8]);
                 }
             }
-        }
-        if std::time::Instant::now() >= deadline {
-            return Ok(vec![]);
+            continue;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
@@ -296,6 +334,6 @@ mod tests {
         super::osc52("中文\x1b[31m", &mut output).unwrap();
         assert!(!output.windows(5).any(|s| s == b"[31m\x07"));
         assert!(String::from_utf8(output).unwrap().contains("5Lit5paH"));
-        assert!(super::osc52(&"a".repeat(100001), &mut vec![]).is_err());
+        assert!(super::osc52(&"a".repeat(74995), &mut vec![]).is_err());
     }
 }

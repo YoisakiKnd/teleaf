@@ -26,7 +26,11 @@ def read(seconds):
 def send(data): os.write(fd, data); return read(.15)
 def click(x,y): return send(f'\x1b[<0;{x+1};{y+1}M\x1b[<0;{x+1};{y+1}m'.encode())
 try:
-    first = read(1.5)
+    first = read(.2)
+    for _ in range(40):
+        if 'API ID'.encode() in first:
+            break
+        first += read(.2)
     assert 'API ID'.encode() in first, repr(first[:1500])
     assert b'\x1b[?1004h' in first, 'focus reporting was not enabled'
     click(10,11)
@@ -41,8 +45,8 @@ try:
     settings = click(65,0)
     assert '设置与连接'.encode() in re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', settings)
     # Disable capture using the clickable preference; restore through F6.
-    # macOS and Linux show the desktop notification control beneath the mouse row.
-    off = click(30,19)
+    # The notification control shares the final row with the mouse toggle.
+    off = click(30,21)
     assert b'\x1b[?1000l' in off
     on = send(b'\x1b[17~')
     assert b'\x1b[?1000h' in on
@@ -56,7 +60,7 @@ try:
         assert not focus, f'focus event caused output: {len(focus)} bytes'
     idle = read(.5)
     assert not idle, f'idle caused output: {len(idle)} bytes'
-    send(b'\x03')
+    send(b'\x11')
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0
     assert b'Client.cpp' not in output

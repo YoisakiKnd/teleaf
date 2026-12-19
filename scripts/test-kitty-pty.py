@@ -42,8 +42,7 @@ with tempfile.TemporaryDirectory(prefix='tg-kitty-smoke-') as folder:
             terminal.read(.01)
             assert time.monotonic() < deadline, 'Capability query was not emitted'
         terminal.send(b'\x1b_Gi=31;OK\x1b\\\x1b[6;40;20t\x1b[0n')
-        terminal.wait('离线演示')
-        terminal.read(.4)
+        terminal.wait_demo_ready()
         terminal.click(10,3)
         terminal.wait('图片直接放在这条消息里')
         settle(terminal)

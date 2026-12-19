@@ -205,8 +205,10 @@ where
                     .get_pixel(x as u32, vertical.first + offset as u32)
                     .to_rgba()
                     .0;
-                for channel in 0..4 {
-                    pixel[channel] += f32::from(input[channel]) * weight;
+                let alpha = f32::from(input[3]) / 255.0;
+                pixel[3] += alpha * weight;
+                for channel in 0..3 {
+                    pixel[channel] += f32::from(input[channel]) * alpha * weight;
                 }
             }
         }
@@ -218,6 +220,13 @@ where
                     pixel[channel] += input[channel] * weight;
                 }
             }
+            let alpha = pixel[3];
+            if alpha > 0.0 && alpha < 1.0 - 1e-6 {
+                for v in &mut pixel[..3] {
+                    *v /= alpha;
+                }
+            }
+            pixel[3] *= 255.0;
             output.put_pixel(
                 x as u32,
                 y,
@@ -239,7 +248,7 @@ mod tests {
                 (x * 29 + y * 17) as u8,
                 (x * 7 + y * 31) as u8,
                 (x * y) as u8,
-                (x * 11 + y * 13) as u8,
+                255,
             ])
         });
         for (x, y, w, h) in [
@@ -262,6 +271,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transparent_pixels_do_not_bleed_hidden_colors() {
+        let source = RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                Rgba([255, 0, 0, 0])
+            } else {
+                Rgba([0, 0, 255, 255])
+            }
+        });
+        assert_eq!(resize(&source, 1, 1).get_pixel(0, 0).0, [0, 0, 255, 128]);
+    }
     #[test]
     fn fitted_canvas_keeps_transparency_and_cell_padding() {
         let image = RgbaImage::from_pixel(19, 7, Rgba([33, 44, 55, 120]));

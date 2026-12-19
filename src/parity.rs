@@ -13,9 +13,14 @@ pub enum MediaFilter {
     #[default]
     All,
     Photo,
+    Video,
     Document,
-    Link,
+    Audio,
     Voice,
+    Animation,
+    Link,
+    UnreadMention,
+    Pinned,
 }
 
 impl MediaFilter {
@@ -23,6 +28,11 @@ impl MediaFilter {
         match self {
             Self::All => "全部",
             Self::Photo => "图片",
+            Self::Video => "视频",
+            Self::Audio => "音乐",
+            Self::Animation => "动图",
+            Self::UnreadMention => "未读提及",
+            Self::Pinned => "置顶",
             Self::Document => "文件",
             Self::Link => "链接",
             Self::Voice => "语音",
@@ -33,6 +43,11 @@ impl MediaFilter {
         match self {
             Self::All => "searchMessagesFilterEmpty",
             Self::Photo => "searchMessagesFilterPhoto",
+            Self::Video => "searchMessagesFilterVideo",
+            Self::Audio => "searchMessagesFilterAudio",
+            Self::Animation => "searchMessagesFilterAnimation",
+            Self::UnreadMention => "searchMessagesFilterUnreadMention",
+            Self::Pinned => "searchMessagesFilterPinned",
             Self::Document => "searchMessagesFilterDocument",
             Self::Link => "searchMessagesFilterUrl",
             Self::Voice => "searchMessagesFilterVoiceNote",
@@ -42,10 +57,15 @@ impl MediaFilter {
     pub fn next(self) -> Self {
         match self {
             Self::All => Self::Photo,
-            Self::Photo => Self::Document,
-            Self::Document => Self::Link,
-            Self::Link => Self::Voice,
-            Self::Voice => Self::All,
+            Self::Photo => Self::Video,
+            Self::Video => Self::Document,
+            Self::Document => Self::Audio,
+            Self::Audio => Self::Voice,
+            Self::Voice => Self::Animation,
+            Self::Animation => Self::Link,
+            Self::Link => Self::UnreadMention,
+            Self::UnreadMention => Self::Pinned,
+            Self::Pinned => Self::All,
         }
     }
 }
@@ -59,6 +79,9 @@ struct GlobalHit {
 
 #[derive(Default)]
 struct GlobalSearch {
+    next_offset: String,
+    offset: String,
+    loading: bool,
     query: String,
     generation: u64,
     deadline: Option<Instant>,
@@ -165,8 +188,24 @@ impl App {
                 .map(|(index, hit)| (index as i64, hit.title.clone(), hit.preview.clone(), false))
                 .collect()
         } else {
-            self.store
-                .quick_switch_entries(self.quick_switcher.as_ref().map_or("", |sw| &sw.query))
+            let query = self
+                .quick_switcher
+                .as_ref()
+                .map_or("", |sw| sw.query.trim());
+            let mut entries = self.store.quick_switch_entries(query);
+            if "收藏夹 saved messages".contains(&query.to_lowercase()) {
+                entries.insert(
+                    0,
+                    (
+                        0,
+                        "收藏夹 (Saved Messages)".into(),
+                        "保存自己的消息与文件".into(),
+                        false,
+                    ),
+                );
+                entries.truncate(32);
+            }
+            entries
         }
     }
 
@@ -174,6 +213,30 @@ impl App {
         self.parity.global = GlobalSearch::default();
     }
 
+    pub fn global_has_more(&self) -> bool {
+        let g = &self.parity.global;
+        !g.loading
+            && !g.next_offset.is_empty()
+            && self
+                .quick_switcher
+                .as_ref()
+                .is_some_and(|sw| sw.global_messages && sw.query.trim() == g.query)
+    }
+    pub fn more_global(&mut self, worker: &TdWorker) -> bool {
+        if !self.global_has_more() {
+            return false;
+        }
+        self.parity.global.generation = self.next_sync_generation();
+        self.parity.global.offset = self.parity.global.next_offset.clone();
+        self.parity.global.pending_chats.clear();
+        self.request_global(worker);
+        true
+    }
+    fn request_global(&mut self, worker: &TdWorker) {
+        let g = &self.parity.global;
+        let request = json!({"@type":"searchMessages","query":g.query,"offset":g.offset,"limit":GLOBAL_LIMIT,"filter":{"@type":"searchMessagesFilterEmpty"},"@extra":format!("global-messages:{}",g.generation)});
+        self.parity.global.loading = send_request(self, worker, request);
+    }
     pub fn service_global_search(&mut self, worker: &TdWorker, now: Instant) -> bool {
         if !self.global_message_mode() {
             self.clear_global_search();
@@ -184,18 +247,15 @@ impl App {
         if query != self.parity.global.query {
             let has_query = !query.is_empty();
             changed = !self.parity.global.results.is_empty();
-            self.parity.global.results.clear();
-            self.parity.global.pending_chats.clear();
+            self.parity.global = GlobalSearch::default();
             self.parity.global.query = query.chars().take(128).collect();
             self.parity.global.generation = self.next_sync_generation();
             self.parity.global.deadline = has_query.then_some(now + Duration::from_millis(250));
         }
         if self.parity.global.deadline.is_some_and(|at| at <= now) {
             self.parity.global.deadline = None;
-            let request = json!({"@type":"searchMessages","query":self.parity.global.query,
-                "offset":"","limit":GLOBAL_LIMIT,"filter":{"@type":"searchMessagesFilterEmpty"},
-                "@extra":format!("global-messages:{}", self.parity.global.generation)});
-            changed |= !send_request(self, worker, request);
+            self.request_global(worker);
+            changed = true;
         }
         while let Some(chat) = self.parity.global.pending_chats.pop() {
             let request = json!({"@type":"getChat","chat_id":chat,
@@ -285,12 +345,11 @@ impl App {
                 json!({"@type":"getMessageProperties","chat_id":batch.chat,"message_id":message,
                 "@extra":format!("batch-permission:{}:{}:{message}",batch.chat,batch.generation)}),
             );
-            *state = if sent.is_ok() {
-                Permission::Pending
-            } else {
-                Permission::Denied
-            };
-            changed |= sent.is_err();
+            if sent.is_err() {
+                break;
+            }
+            *state = Permission::Pending;
+            changed = true;
         }
         changed
     }
@@ -345,7 +404,13 @@ impl App {
         if batch.forward {
             let Some(to) = self.selected_chat else { return };
             if !primary.is_empty() {
-                requests.push(actions::forward_many(batch.chat, primary, to));
+                requests.push(actions::forward_many_with_options(
+                    batch.chat,
+                    primary,
+                    to,
+                    self.forward.copy,
+                    self.forward.strip,
+                ));
             }
         } else {
             if !primary.is_empty() {
@@ -440,7 +505,28 @@ impl App {
         else {
             return false;
         };
-        let mut request = actions::react(chat, message, String::new());
+        let chosen = self
+            .store
+            .messages
+            .iter()
+            .chain(&self.store.search_results)
+            .find(|m| m.id == message)
+            .is_some_and(|m| {
+                m.info.extras().reactions.iter().any(|r| {
+                    r.chosen
+                        && match &choice {
+                            ReactionChoice::Emoji(s) => {
+                                r.custom_emoji_id.is_none() && r.emoji == *s
+                            }
+                            ReactionChoice::Custom(id) => r.custom_emoji_id == Some(*id),
+                        }
+                })
+            });
+        let mut request = if chosen {
+            actions::remove_reaction(chat, message, String::new())
+        } else {
+            actions::react(chat, message, String::new())
+        };
         request["reaction_type"] = choice.request_type();
         let generation = self.tag_reaction_submission(chat, &mut request);
         if send_request(self, worker, request) {
@@ -475,15 +561,18 @@ impl App {
         {
             return false;
         }
-        self.parity.storage_requested = true;
         let generation = self.next_sync_generation();
-        self.parity.storage_generation = Some(generation);
-        !send_request(
+        let sent = send_request(
             self,
             worker,
             json!({"@type":"getStorageStatisticsFast",
             "@extra":format!("storage-stat:{generation}")}),
-        )
+        );
+        if sent {
+            self.parity.storage_requested = true;
+            self.parity.storage_generation = Some(generation);
+        }
+        !sent
     }
 
     pub fn confirm_storage_cleanup(&mut self, worker: &TdWorker) {
@@ -520,6 +609,7 @@ impl App {
                 if !current {
                     return Some(false);
                 }
+                self.parity.global.loading = false;
                 if kind == "error" {
                     self.sync_error(value, "全局消息搜索失败");
                 } else if kind == "foundMessages" {
@@ -556,6 +646,15 @@ impl App {
                     missing_chats.reverse();
                     self.parity.global.pending_chats = missing_chats;
                     self.parity.global.results = results;
+                    self.parity.global.next_offset = value["next_offset"]
+                        .as_str()
+                        .filter(|s| s.len() <= 4096 && *s != self.parity.global.offset)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if let Some(sw) = &mut self.quick_switcher {
+                        sw.selected = 0;
+                        sw.scroll = 0;
+                    }
                 }
                 Some(true)
             }
@@ -710,7 +809,7 @@ impl App {
                             Some("reactionTypeEmoji") => reaction["emoji"]
                                 .as_str()
                                 .filter(|s| !s.is_empty())
-                                .map(|s| ReactionChoice::Emoji(s.chars().take(16).collect())),
+                                .map(|s| ReactionChoice::Emoji(s.chars().take(32).collect())),
                             Some("reactionTypeCustomEmoji") => reaction["custom_emoji_id"]
                                 .as_i64()
                                 .or_else(|| reaction["custom_emoji_id"].as_str()?.parse().ok())
@@ -723,6 +822,10 @@ impl App {
                             choices.push(choice);
                         }
                     }
+                    self.parity.reaction_page = self
+                        .parity
+                        .reaction_page
+                        .min(choices.len().saturating_sub(1) / 8);
                     state.choices = Some(choices);
                 }
                 Some(true)

@@ -1,6 +1,7 @@
 //! Freedesktop notifications over the user's session bus, shared by X11/Wayland.
+use super::Receiver;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, mpsc::Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zbus::blocking::{Proxy, connection::Builder};
@@ -25,7 +26,7 @@ fn body_text(text: &str, markup: bool) -> String {
 }
 
 pub(super) fn run(
-    receiver: Receiver<Command>,
+    receiver: Receiver,
     _account: &str,
     history: &Arc<Mutex<History>>,
 ) -> Result<(), String> {
@@ -36,10 +37,39 @@ pub(super) fn run(
 }
 
 fn run_connected(
-    receiver: Receiver<Command>,
+    receiver: Receiver,
     history: &Arc<Mutex<History>>,
     connection: &zbus::blocking::Connection,
 ) -> Result<(), String> {
+    let mut binding = None;
+    while let Ok(command) = receiver.recv_timeout(Duration::from_secs(30)) {
+        for attempt in 0..=1 {
+            let result = (|| {
+                if binding.is_none() {
+                    binding = Some(bind(connection, history)?);
+                }
+                let (proxy, markup) = binding.as_ref().unwrap();
+                deliver(proxy, *markup, history, &command)
+            })();
+            match result {
+                Ok(()) => break,
+                Err(error)
+                    if attempt == 0
+                        && (error.contains("ServiceUnknown")
+                            || error.contains("NameHasNoOwner")) =>
+                {
+                    binding = None
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+fn bind(
+    connection: &zbus::blocking::Connection,
+    history: &Mutex<History>,
+) -> Result<(Proxy<'static>, bool), String> {
     let bus = Proxy::new(
         connection,
         "org.freedesktop.DBus",
@@ -64,7 +94,7 @@ fn run_connected(
     // Bind to one server instance so stale IDs cannot replace other apps after restart.
     let proxy = Proxy::new(
         connection,
-        owner.as_str(),
+        owner.clone(),
         "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications",
     )
@@ -79,61 +109,70 @@ fn run_connected(
         history.ids.clear();
         history.owner = owner.clone();
     }
-    while let Ok(command) = receiver.recv_timeout(Duration::from_secs(30)) {
-        match command {
-            Command::Show {
-                group,
-                title,
-                body,
-                silent,
-                ..
-            } => {
-                let previous = history
-                    .ids
-                    .iter()
-                    .find(|(id, _)| *id == group)
-                    .map_or(0, |(_, id)| *id);
-                let hints: HashMap<&str, Value<'_>> = HashMap::from([
-                    ("suppress-sound", Value::from(silent)),
-                    ("sound-name", Value::from("message-new-instant")),
-                    ("category", Value::from("im.received")),
-                ]);
-                let id: u32 = proxy
-                    .call(
-                        "Notify",
-                        &(
-                            "Teleaf",
-                            previous,
-                            "",
-                            title.as_str(),
-                            body_text(&body, markup),
-                            Vec::<String>::new(),
-                            hints,
-                            -1_i32,
-                        ),
-                    )
-                    .map_err(|e| e.to_string())?;
-                if id == 0 {
-                    return Err("通知服务返回了无效的通知编号".into());
-                }
-                history.ids.retain(|(existing, _)| *existing != group);
-                history.ids.push_back((group, id));
-                while history.ids.len() > 128 {
-                    if let Some((_, id)) = history.ids.pop_front() {
-                        close(&proxy, id)?;
-                    }
+    Ok((proxy, markup))
+}
+fn deliver(
+    proxy: &Proxy<'_>,
+    markup: bool,
+    history: &Mutex<History>,
+    command: &Command,
+) -> Result<(), String> {
+    let mut history = history.lock().map_err(|e| e.to_string())?;
+    match *command {
+        Command::Show {
+            group,
+            ref title,
+            ref body,
+            silent,
+            ..
+        } => {
+            let previous = history
+                .ids
+                .iter()
+                .find(|(id, _)| *id == group)
+                .map_or(0, |(_, id)| *id);
+            let mut hints: HashMap<&str, Value<'_>> = HashMap::from([
+                ("suppress-sound", Value::from(silent)),
+                ("category", Value::from("im.received")),
+            ]);
+            if !silent {
+                hints.insert("sound-name", Value::from("message-new-instant"));
+            }
+            let id: u32 = proxy
+                .call(
+                    "Notify",
+                    &(
+                        "Teleaf",
+                        previous,
+                        "",
+                        title.as_str(),
+                        body_text(body, markup),
+                        Vec::<String>::new(),
+                        hints,
+                        -1_i32,
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+            if id == 0 {
+                return Err("通知服务返回了无效的通知编号".into());
+            }
+            history.ids.retain(|(existing, _)| *existing != group);
+            history.ids.push_back((group, id));
+            while history.ids.len() > 128 {
+                if let Some((_, id)) = history.ids.pop_front() {
+                    close(proxy, id)?;
                 }
             }
-            Command::Remove { group, .. } => {
-                if let Some((_, id)) = history.ids.iter().find(|(existing, _)| *existing == group) {
-                    close(&proxy, *id)?;
-                }
-                history.ids.retain(|(existing, _)| *existing != group);
+        }
+        Command::Remove { group, .. } => {
+            if let Some((_, id)) = history.ids.iter().find(|(existing, _)| *existing == group) {
+                close(proxy, *id)?;
             }
-            Command::Clear => {
-                while let Some((_, id)) = history.ids.pop_front() {
-                    close(&proxy, id)?;
-                }
+            history.ids.retain(|(existing, _)| *existing != group);
+        }
+        Command::Clear => {
+            while let Some((_, id)) = history.ids.pop_front() {
+                close(proxy, id)?;
             }
         }
     }
@@ -203,6 +242,7 @@ mod tests {
             assert!(icon.is_empty() && actions.is_empty());
             assert_eq!(timeout, -1);
             let silent = bool::try_from(hints.get("suppress-sound").unwrap()).unwrap();
+            assert_eq!(hints.contains_key("sound-name"), !silent);
             self.0
                 .send(Event::Show(previous, title.into(), body.into(), silent))
                 .unwrap();
@@ -243,7 +283,7 @@ mod tests {
                 .method_timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver) = super::super::channel(false);
             if phase < 2 || phase == 3 {
                 sender
                     .send(Command::Show {
@@ -292,7 +332,7 @@ mod tests {
             .method_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = super::super::channel(false);
         sender
             .send(Command::Show {
                 group: 7,

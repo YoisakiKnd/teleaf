@@ -12,14 +12,15 @@ Terminal = runpy.run_path(str(root/'scripts/test-login-recovery-pty.py'))['Termi
 with tempfile.TemporaryDirectory(prefix='tg-chat-smoke-') as folder:
     terminal = Terminal(folder, args=('--demo',), width=110, height=40)
     try:
-        terminal.wait('离线演示')
-        terminal.read(.4)
+        terminal.wait_demo_ready()
         modes = re.findall(rb'\x1b\[\?(1000|1002|1003)([hl])', terminal.output)
         mode = None
         # Simulate terminals that retain one active mouse tracking mode.
         for number, enabled in modes:
             mode = number if enabled == b'h' else None
         assert mode == b'1002', f'Button tracking was disabled: {modes}'
+        terminal.send(b'\x03')  # Ctrl+C without a selection must keep the session alive.
+        terminal.wait('Ctrl+Q')
         terminal.click(15,2)  # Work folder tab
         terminal.wait('工作')
         terminal.click(10,3)  # First chat
@@ -32,9 +33,9 @@ with tempfile.TemporaryDirectory(prefix='tg-chat-smoke-') as folder:
         assert '图片 / 贴纸预览'.encode() not in terminal.output, 'Old separate preview strip returned'
         terminal.click(48,25)  # Sticker inside the timeline
         terminal.wait('媒体预览')
-        terminal.send(b'\x1b')
+        terminal.send(b'q')  # Dismiss preview without quitting.
         terminal.read(.3)
-        terminal.click(50,31)  # Select latest message before its contextual buttons appear
+        terminal.click(50,30)  # Select latest message before its contextual buttons appear
         terminal.read(.2)
         terminal.click(99,29)  # Reply button on the latest message
         terminal.wait('回复消息')
@@ -44,9 +45,9 @@ with tempfile.TemporaryDirectory(prefix='tg-chat-smoke-') as folder:
         terminal.wait('消息操作')
         terminal.send(b'\x1b')
         terminal.read(.3)
-        terminal.click(50,36)  # Composer
+        terminal.click(50,38)  # Composer
         terminal.paste('mouse-send-demo')
-        terminal.click(98,37)  # Send button on the toolbar inside the composer
+        terminal.click(105,38)  # Send button on the toolbar inside the composer
         sent = terminal.read(.6)
         assert b'mouse-send-demo' in sent, 'Mouse send did not add a chat message'
         terminal.click(34,2)  # Folder selector

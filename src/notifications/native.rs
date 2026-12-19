@@ -1,6 +1,6 @@
 //! WinRT toast backend. All COM objects stay on this worker thread.
+use super::Receiver;
 use std::path::Path;
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use windows::Data::Xml::Dom::XmlDocument;
@@ -269,14 +269,15 @@ fn xml(title: &str, body: &str, silent: bool) -> String {
     )
 }
 
-pub(super) fn run(receiver: Receiver<Command>, account: &str) -> Result<(), String> {
+pub(super) fn run(receiver: Receiver, account: &str) -> Result<(), String> {
     {
         // Shell links use an STA. Complete and release every Shell object before
         // entering the MTA used by the blocking notification queue. This avoids
         // cross-apartment Shell proxies and needs no extra thread/message loop.
         let _shell =
             Apartment::shell().map_err(|e| format!("初始化 Windows 通知快捷方式组件失败：{e}"))?;
-        register()?;
+        static REGISTERED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        REGISTERED.get_or_init(register).clone()?;
     }
     let _apartment = Apartment::new().map_err(|e| format!("初始化 Windows 通知组件失败：{e}"))?;
     let factories = Factories::new().map_err(|e| format!("加载 Windows 通知工厂失败：{e}"))?;

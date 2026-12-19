@@ -3,6 +3,10 @@
 use std::ffi::{CStr, CString, c_char, c_double, c_int};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -111,10 +115,13 @@ impl TdJson {
         }
         // SAFETY: TDLib returns a NUL-terminated JSON string valid until next receive.
         let bytes = unsafe { CStr::from_ptr(result) }.to_bytes();
-        serde_json::from_slice(bytes)
-            .map(Some)
-            .map_err(|error| format!("TDLib 返回无效 JSON：{error}"))
+        client_payload(bytes, self.client_id)
     }
+}
+fn client_payload(bytes: &[u8], id: c_int) -> Result<Option<Value>, String> {
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("TDLib 返回无效 JSON：{e}"))?;
+    Ok((value.get("@client_id").and_then(Value::as_i64) == Some(i64::from(id))).then_some(value))
 }
 
 unsafe fn load_library(path: &std::path::Path) -> Result<Library, libloading::Error> {
@@ -204,6 +211,8 @@ pub(crate) enum TdCommand {
 pub struct TdWorker {
     pub events: Receiver<TdEvent>,
     commands: SyncSender<TdCommand>,
+    graceful: Arc<AtomicBool>,
+    aborted: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -216,6 +225,8 @@ impl TdWorker {
             Self {
                 events,
                 commands,
+                graceful: Default::default(),
+                aborted: Default::default(),
                 join: None,
             },
             requests,
@@ -229,6 +240,8 @@ impl TdWorker {
         Self {
             events,
             commands,
+            graceful: Default::default(),
+            aborted: Default::default(),
             join: Some(join),
         }
     }
@@ -237,6 +250,9 @@ impl TdWorker {
         // Backpressure caps memory use if the UI falls behind incoming updates.
         let (event_sender, events) = mpsc::sync_channel(64);
         let (commands, command_receiver) = mpsc::sync_channel(128);
+        let graceful = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (finish, abort) = (graceful.clone(), aborted.clone());
         let join = thread::spawn(move || {
             let client = match TdJson::load() {
                 Ok(client) => client,
@@ -249,42 +265,47 @@ impl TdWorker {
             let _ = client.send(&crate::config::tdlib_boolean_option(
                 "use_storage_optimizer",
             ));
-            if event_sender
-                .send(TdEvent::Connected {
-                    version: client.version.clone(),
-                    path: client.path.clone(),
-                })
-                .is_err()
-            {
-                close_client(&client);
-                return;
-            }
-
-            loop {
-                loop {
-                    match command_receiver.try_recv() {
-                        Ok(TdCommand::Request(value)) => {
-                            if let Err(error) = client.send(&value) {
-                                let _ = event_sender.send(TdEvent::Error(error));
+            let connected = event_sender.send(TdEvent::Connected {
+                version: client.version.clone(),
+                path: client.path.clone(),
+            });
+            if connected.is_ok() {
+                'worker: loop {
+                    loop {
+                        if abort.load(Ordering::Acquire) {
+                            break 'worker;
+                        }
+                        match command_receiver.try_recv() {
+                            Ok(TdCommand::Request(value)) => {
+                                if let Err(error) = client.send(&value) {
+                                    let _ = event_sender.send(TdEvent::Error(error));
+                                }
                             }
+                            Ok(TdCommand::Shutdown) | Err(TryRecvError::Disconnected) => {
+                                break 'worker;
+                            }
+                            Err(TryRecvError::Empty) => break,
                         }
-                        Ok(TdCommand::Shutdown) | Err(TryRecvError::Disconnected) => {
-                            close_client(&client);
-                            return;
-                        }
-                        Err(TryRecvError::Empty) => break,
+                    }
+                    if finish.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let event = match client.receive() {
+                        Ok(Some(value)) => TdEvent::Update(value),
+                        Ok(None) => continue,
+                        Err(error) => TdEvent::Error(error),
+                    };
+                    if event_sender.send(event).is_err() {
+                        break;
                     }
                 }
-                match client.receive() {
-                    Ok(Some(update)) => {
-                        if event_sender.send(TdEvent::Update(update)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = event_sender.send(TdEvent::Error(error));
-                        break;
+            }
+            // Shutdown releases a possibly blocked event send. Requests queued
+            // before the flag was published still belong to this session.
+            if finish.load(Ordering::Acquire) {
+                for command in command_receiver.try_iter() {
+                    if let TdCommand::Request(value) = command {
+                        let _ = client.send(&value);
                     }
                 }
             }
@@ -294,6 +315,8 @@ impl TdWorker {
         Self {
             events,
             commands,
+            graceful,
+            aborted,
             join: Some(join),
         }
     }
@@ -308,14 +331,25 @@ impl TdWorker {
     }
 
     pub fn shutdown(mut self) {
-        // Release a producer blocked on the bounded event channel.
-        drop(self.events);
+        self.graceful.store(true, Ordering::Release);
+        self.stop();
+    }
+    fn stop(&mut self) {
+        // Unblock both a full events queue and a demo waiting for commands.
+        self.events = mpsc::channel().1;
         let _ = self.commands.try_send(TdCommand::Shutdown);
-        // If the queue is full, disconnecting it still makes the worker exit
-        // once it has drained the finite queue.
-        drop(self.commands);
+        self.commands = mpsc::sync_channel(0).0;
         if let Some(join) = self.join.take() {
             let _ = join.join();
+        }
+    }
+}
+
+impl Drop for TdWorker {
+    fn drop(&mut self) {
+        if self.join.is_some() {
+            self.aborted.store(true, Ordering::Release);
+            self.stop();
         }
     }
 }
@@ -333,8 +367,26 @@ fn close_client(client: &TdJson) {
             {
                 break;
             }
-            Ok(_) => {}
-            Err(_) => break,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn receive_isolates_restarted_clients_and_recovers_after_bad_json() {
+        assert!(client_payload(b"{", 2).is_err());
+        for id in [json!(1), Value::Null, json!(2)] {
+            let v =
+                json!({"@client_id":id,"authorization_state":{"@type":"authorizationStateClosed"}});
+            assert_eq!(
+                client_payload(v.to_string().as_bytes(), 2)
+                    .unwrap()
+                    .is_some(),
+                id == 2
+            );
         }
     }
 }

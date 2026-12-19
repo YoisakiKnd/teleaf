@@ -1,10 +1,25 @@
 //! Shared actions and layered mouse routing. Motion alone never requests a redraw.
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 use crate::{App, InputMode, TdWorker, actions, send_request, submit_composer, text, ui};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
-use ui::{Action, Editor, Pane, Target};
+use ui::{Action, ActiveOverlay, Editor, Pane, Target};
+
+impl App {
+    pub(crate) fn pinned_target(&self) -> Option<i64> {
+        self.store
+            .chat(self.store.active_chat?)?
+            .pinned_message
+            .as_ref()
+            .map(|pin| pin.id)
+    }
+    pub(crate) fn quote_target(&self) -> Option<i64> {
+        let reply = self.selected_message()?.info.extras().reply.as_ref()?;
+        (!self.show_search
+            && Some(reply.chat_id) == self.store.active_chat
+            && reply.message_id != 0)
+            .then_some(reply.message_id)
+    }
+}
 
 pub fn open_attachments(app: &mut App, photos: bool) {
     let reply = if let InputMode::Reply(id) = app.input_mode {
@@ -17,26 +32,27 @@ pub fn open_attachments(app: &mut App, photos: bool) {
 }
 
 fn begin_input(app: &mut App, mode: InputMode) {
-    if app.input_mode != mode
-        && !app.draft.is_empty()
-        && !matches!(
-            (app.input_mode, mode),
-            (
-                InputMode::Send | InputMode::Reply(_),
-                InputMode::Send | InputMode::Reply(_)
-            )
-        )
-    {
-        if app.suspended_input.is_none() {
-            app.suspended_input = Some((
+    app.completion = Default::default();
+    if matches!(mode, InputMode::Send | InputMode::Reply(_)) {
+        app.reply_quote = None;
+    }
+    if app.input_mode != mode {
+        if matches!(mode, InputMode::Send | InputMode::Reply(_)) {
+            if matches!(
                 app.input_mode,
-                std::mem::take(&mut app.draft),
-                app.draft_cursor,
-            ));
+                InputMode::Edit(_) | InputMode::Search | InputMode::React(_)
+            ) {
+                finish_input(app);
+            }
         } else {
+            if app.suspended_input.is_none()
+                && let Some((saved, _, cursor)) = app.draft_source()
+            {
+                app.suspended_input = Some((saved, std::mem::take(&mut app.draft), cursor));
+            }
             app.draft.clear();
+            app.draft_cursor = usize::MAX;
         }
-        app.draft_cursor = usize::MAX;
     }
     app.selection = None;
     app.input_mode = mode;
@@ -45,6 +61,10 @@ fn begin_input(app: &mut App, mode: InputMode) {
 }
 
 pub fn finish_input(app: &mut App) {
+    if app.suspended_input.is_none() {
+        app.reply_quote = None;
+    }
+    app.completion = Default::default();
     app.clear_reactions();
     app.selection = None;
     app.draft.clear();
@@ -59,7 +79,7 @@ pub fn finish_input(app: &mut App) {
     }
 }
 
-fn zoomable(app: &App) -> bool {
+pub(crate) fn zoomable(app: &App) -> bool {
     app.preview_message
         .and_then(|id| app.active_messages().iter().find(|m| m.id == id))
         .and_then(|m| m.media.as_ref())
@@ -71,7 +91,20 @@ fn zoomable(app: &App) -> bool {
         })
 }
 
-fn open_message_url(app: &mut App, url: &str) -> bool {
+fn open_message_url(app: &mut App, worker: &TdWorker, url: &str) -> bool {
+    if crate::sync::internal_link(url) {
+        let url = if url.starts_with("t.me/") {
+            format!("https://{url}")
+        } else {
+            url.into()
+        };
+        app.start_link(worker, url.clone(), actions::get_internal_link_type(&url));
+        true
+    } else {
+        external_link(app, url)
+    }
+}
+pub(crate) fn external_link(app: &mut App, url: &str) -> bool {
     let allowed = text::web_url(url)
         || (["tg://", "mailto:", "tel:"]
             .iter()
@@ -170,7 +203,13 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
     if app.show_settings
         && matches!(
             action,
-            Action::ApiSetup | Action::OpenLink | Action::ToggleMouse | Action::ToggleNotifications
+            Action::ApiSetup
+                | Action::OpenLink
+                | Action::ToggleMouse
+                | Action::ToggleNotifications
+                | Action::CycleTheme
+                | Action::CleanStorage
+                | Action::ProxySettings
         )
     {
         app.settings_focus = Some(action);
@@ -178,21 +217,23 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
     if action == Action::Cancel {
         app.quick_message.cancel_preparation();
     }
-    if action == Action::Edit
-        && app
-            .selected_message()
-            .is_some_and(|m| !m.info.text_message || m.media.is_some())
-    {
+    if action == Action::Edit && app.selected_message().is_some_and(|m| !m.editable_text()) {
         app.notice = Some("当前仅支持编辑文字消息".into());
         return true;
     }
     if !crate::menu::authorize(app, worker, action) {
         return true;
     }
+    if app.operation(worker, action) {
+        return true;
+    }
     if matches!(action, Action::ZoomIn | Action::ZoomOut | Action::ZoomReset) && !zoomable(app) {
         return false;
     }
     match action {
+        Action::Complete(i) => app.accept_completion(i),
+        Action::BotToggle => app.toggle_keyboard(),
+        Action::BotSend(i) => app.send_button(worker, i),
         Action::Submit => {
             if app.sticker_picker {
                 crate::stickers::close(app);
@@ -228,7 +269,11 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                     } else {
                         vec![message_id]
                     };
-                    if send_request(app, worker, actions::delete_many(chat, ids, true)) {
+                    if send_request(
+                        app,
+                        worker,
+                        actions::delete_many(chat, ids, app.delete_revoke),
+                    ) {
                         app.confirm_delete = None;
                         if app.confirm_delete_many {
                             app.confirm_delete_many = false;
@@ -243,8 +288,19 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                     } else {
                         vec![message_id]
                     };
-                    if send_request(app, worker, actions::forward_many(from, ids, to)) {
+                    if send_request(
+                        app,
+                        worker,
+                        actions::forward_many_with_options(
+                            from,
+                            ids,
+                            to,
+                            app.forward.copy,
+                            app.forward.strip,
+                        ),
+                    ) {
                         app.forward_message = None;
+                        app.forward = Default::default();
                         if app.forward_many {
                             app.forward_many = false;
                             app.multi_select.clear();
@@ -288,8 +344,11 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                     }
                 }
             } else if app.auth.setup.is_some() || app.auth.state != "authorizationStateReady" {
-                if let Some(request) = app.auth.key(KeyCode::Enter) {
-                    send_request(app, worker, request);
+                if let Some(request) = app.auth.key(KeyCode::Enter)
+                    && let Err(error) = worker.request(request)
+                {
+                    app.auth.message = error;
+                    app.auth.is_error = true;
                 }
             } else {
                 return submit_composer(app, worker);
@@ -316,7 +375,7 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
         Action::StickerFavorite => crate::stickers::favorite(app, worker),
         Action::Cancel => {
             if app.has_overlay() {
-                app.close_overlays();
+                app.dismiss_overlay();
             } else if app.auth.setup.is_some() {
                 app.auth.cancel_setup();
             } else if app.input_mode != InputMode::Off {
@@ -325,8 +384,8 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 return false;
             }
         }
-        Action::Back if app.auth.setup.is_some() => {
-            return app.auth.cancel_setup();
+        Action::Back if app.auth.setup.is_some() || app.auth.state != "authorizationStateReady" => {
+            return app.auth.back();
         }
         Action::Back => {
             app.composer_focus = false;
@@ -357,7 +416,12 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
             app.modal_scroll = 0;
         }
         Action::CycleTheme => {
-            if crate::theme::cycle() {
+            if let Some(theme) = crate::theme::cycle() {
+                app.media.theme_changed();
+                app.persist(crate::config::Preferences {
+                    theme: Some(theme.into()),
+                    ..Default::default()
+                });
                 app.notice = Some(format!(
                     "界面配色已切换为：{}",
                     crate::theme::palette().name
@@ -386,11 +450,30 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                     app.close_overlays();
                 }
                 app.show_chat_info = next;
+                app.info_focus = None;
+                app.info_scroll = 0;
                 app.modal_scroll = 0;
                 if next {
                     app.request_chat_info(worker);
                 }
             }
+        }
+        Action::JumpToQuote => {
+            return app
+                .quote_target()
+                .is_some_and(|id| activate(app, worker, Target::ReferencedMessage(id)));
+        }
+        Action::JumpToPinned => {
+            return app
+                .pinned_target()
+                .is_some_and(|id| activate(app, worker, Target::PinnedBanner(id)));
+        }
+        Action::CommentThread => {
+            return app
+                .selected_message()
+                .filter(|msg| msg.info.can_get_thread && app.active_thread.is_none())
+                .map(|msg| msg.id)
+                .is_some_and(|id| activate(app, worker, Target::CommentThread(id)));
         }
         Action::ToggleMute => app.toggle_chat_setting(worker, false),
         Action::TogglePin => app.toggle_chat_setting(worker, true),
@@ -398,6 +481,9 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
             app.collapsed_pin_chat = app.store.active_chat;
         }
         Action::QuickReact(index) => return app.pick_reaction(worker, index),
+        Action::MoreGlobal => {
+            app.more_global(worker);
+        }
         Action::CycleMediaFilter => app.parity.filter = app.parity.filter.next(),
         Action::CleanStorage => {
             if app.show_settings && app.auth.state == "authorizationStateReady" {
@@ -410,9 +496,14 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
             if !app.multi_select.is_empty() {
                 app.multi_select.clear();
             } else if let Some(id) = app.selected_message {
+                if matches!(
+                    app.input_mode,
+                    InputMode::Search | InputMode::Edit(_) | InputMode::React(_)
+                ) {
+                    finish_input(app);
+                }
                 app.selection = None;
                 app.composer_focus = false;
-                app.input_mode = InputMode::Off;
                 app.multi_select.push(id);
                 app.notice = Some("多选模式：Space/点击勾选 · Esc 取消".into());
             } else {
@@ -438,10 +529,15 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 } else {
                     let count = app.multi_select.len();
                     app.notice = Some(match copy(&combined) {
-                        Ok(()) => format!("已复制 {count} 条消息文字"),
-                        Err(e) => format!("复制失败：{e}；可按 F6 使用终端选字"),
+                        Ok(()) => {
+                            app.multi_select.clear();
+                            format!("已复制 {count} 条消息文字")
+                        }
+                        Err(e) => {
+                            app.notice_error = true;
+                            format!("复制失败：{e}；可按 F6 使用终端选字")
+                        }
                     });
-                    app.multi_select.clear();
                 }
             }
         }
@@ -474,7 +570,7 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
             } else if items.len() == 1
                 && let crate::store::LinkItem::Url(url) = &items[0]
             {
-                open_message_url(app, url);
+                open_message_url(app, worker, url);
             } else {
                 app.close_overlays();
                 app.link_picker = Some(crate::LinkPicker { items, selected: 0 });
@@ -497,7 +593,7 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
         }
         Action::OpenInstantViewBrowser => {
             if let Some(url) = app.instant_view.as_ref().map(|reader| reader.url.clone()) {
-                return open_message_url(app, &url);
+                return open_message_url(app, worker, &url);
             }
             return false;
         }
@@ -588,9 +684,17 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
         Action::NewLogin => app.auth.choose_new_login(),
         Action::ToggleMouse => {
             app.mouse_enabled = !app.mouse_enabled;
+            app.persist(crate::config::Preferences {
+                mouse_enabled: Some(app.mouse_enabled),
+                ..Default::default()
+            });
         }
         Action::ToggleNotifications => {
             app.notifications.toggle();
+            app.persist(crate::config::Preferences {
+                notifications_enabled: Some(app.notifications.enabled),
+                ..Default::default()
+            });
             if app.auth.state == "authorizationStateReady" && !app.demo {
                 for request in app.notifications.requests() {
                     send_request(app, worker, request);
@@ -627,14 +731,28 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
             app.preview_view = crate::media::View::default();
             return changed;
         }
+        Action::ToggleSpoiler => {
+            if let Some(id) = app
+                .selected_message()
+                .filter(|m| m.has_spoiler())
+                .map(|m| m.id)
+                && !app.revealed_spoilers.remove(&id)
+            {
+                if app.revealed_spoilers.len() >= 128 {
+                    app.revealed_spoilers.clear();
+                }
+                app.revealed_spoilers.insert(id);
+            }
+        }
         Action::OpenExternal => app.open_selected_external(),
         Action::Preview => {
             if let Some((id, active)) = app.selected_message().and_then(|msg| {
                 let media = msg.media.as_ref()?;
-                (media.kind.is_large_file() && media.path.is_none()).then(|| {
+                let (file_id, path) = media.detail_file();
+                (media.kind.is_large_file() && path.is_none()).then(|| {
                     (
-                        media.file_id,
-                        app.large_file_pending(media.file_id)
+                        file_id,
+                        app.large_file_pending(file_id)
                             || msg
                                 .info
                                 .extras()
@@ -662,7 +780,24 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 Action::Write => begin_input(app, InputMode::Send),
                 Action::Reply => {
                     if let Some(id) = app.selected_message {
+                        let quote = crate::selection::ordered(app).and_then(|(a, b)| {
+                            if a.source != crate::selection::Source::Message(id)
+                                || a.source != b.source
+                                || a == b
+                            {
+                                return None;
+                            }
+                            Some(
+                                app.selected_message()?
+                                    .text
+                                    .get(a.byte..b.byte)?
+                                    .chars()
+                                    .take(256)
+                                    .collect(),
+                            )
+                        });
                         begin_input(app, InputMode::Reply(id));
+                        app.reply_quote = quote;
                     }
                 }
                 Action::Retry => {
@@ -712,8 +847,8 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 Action::Edit => {
                     if let Some((id, value)) = app
                         .selected_message()
-                        .filter(|m| m.media.is_none())
-                        .map(|m| (m.id, m.text.clone()))
+                        .filter(|m| m.editable_text())
+                        .map(|m| (m.id, m.edit_markdown()))
                     {
                         begin_input(app, InputMode::Edit(id));
                         app.draft = value;
@@ -725,7 +860,11 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 Action::Delete => {
                     app.drag = None;
                     app.mouse_press = None;
-                    app.confirm_delete = app.selected_message;
+                    if let Some(p) = crate::menu::permissions(app) {
+                        app.delete_revoke = p.delete_for_all;
+                        app.delete_toggle = p.delete_for_self && p.delete_for_all;
+                        app.confirm_delete = app.selected_message;
+                    }
                 }
                 Action::Forward => {
                     app.drag = None;
@@ -787,37 +926,103 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
     true
 }
 
-fn copy(value: &str) -> Result<(), String> {
+pub(crate) fn copy(value: &str) -> Result<(), String> {
     if crate::terminal::prefer_terminal_clipboard() {
         return crate::terminal::terminal_clipboard(value);
     }
-    let (name, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
-        ("pbcopy", &[])
-    } else if cfg!(target_os = "windows") || std::env::var_os("WSL_DISTRO_NAME").is_some() {
-        ("clip.exe", &[])
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        ("wl-copy", &[])
-    } else {
-        ("xclip", &["-selection", "clipboard"])
-    };
-    let mut child = Command::new(name)
+    #[cfg(windows)]
+    {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(value))
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        copy_command("pbcopy", &[], value.as_bytes().to_vec())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if crate::terminal::present("WSL_DISTRO_NAME") {
+            let bytes = std::iter::once(0xfeff)
+                .chain(value.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            return copy_command("clip.exe", &[], bytes);
+        }
+        for (name, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ] {
+            if copy_command(name, args, value.as_bytes().to_vec()).is_ok() {
+                return Ok(());
+            }
+        }
+        // X11 needs the owner alive after set_text. Limit a stalled backend to one worker.
+        static OWNER: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let text = value.to_owned();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let mut owner = OWNER.try_lock().map_err(|_| "剪贴板忙".to_owned())?;
+                if owner.is_none() {
+                    *owner = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+                }
+                owner
+                    .as_mut()
+                    .unwrap()
+                    .set_text(text)
+                    .map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(result);
+        });
+        rx.recv_timeout(std::time::Duration::from_millis(600))
+            .map_err(|_| "剪贴板超时".to_owned())?
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_command(name: &str, args: &[&str], data: Vec<u8>) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let mut command = Command::new(name);
+    if name == "pbcopy" {
+        command.env("LC_CTYPE", "UTF-8");
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let result = child
-        .stdin
-        .take()
-        .ok_or("无法写入剪贴板".to_owned())
-        .and_then(|mut stdin| stdin.write_all(value.as_bytes()).map_err(|e| e.to_string()));
-    let status = child.wait().map_err(|e| e.to_string())?;
-    result?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("系统剪贴板不可用".into())
+    let mut stdin = child.stdin.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(stdin.write_all(&data));
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success()
+                    && matches!(
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                        Ok(Ok(()))
+                    )
+                {
+                    return Ok(());
+                }
+                return Err("系统剪贴板不可用".into());
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("系统剪贴板超时".into());
+            }
+        }
     }
 }
 
@@ -855,42 +1060,111 @@ fn point(target: Target) -> Option<crate::selection::Point> {
         _ => None,
     }
 }
+fn resolve_row(app: &App, rect: ratatui::layout::Rect, target: Target, x: u16) -> Option<Target> {
+    use ui::RowSource::*;
+    use unicode_segmentation::UnicodeSegmentation;
+    let Target::TextRow(hit) = target else {
+        return Some(target);
+    };
+    let value: &str = match hit.source {
+        Message(id) => crate::selection::value(app, crate::selection::Source::Message(id))?,
+        Editor(ui::Editor::Composer) => &app.draft,
+        Editor(ui::Editor::QuickSwitch) => &app.quick_switcher.as_ref()?.query,
+        Editor(ui::Editor::StickerSearch) => &app.sticker_panel.query,
+        Editor(ui::Editor::AttachmentPath) => &app.attachments.as_ref()?.path,
+        Editor(ui::Editor::AttachmentCaption) => &app.attachments.as_ref()?.caption,
+        Editor(ui::Editor::Auth(i)) => {
+            if let Some(form) = &app.auth.setup {
+                form.field(i)
+            } else {
+                app.auth.input_text()
+            }
+        }
+        Editor(ui::Editor::Proxy(i)) => {
+            let form = app.proxy.form.as_ref()?;
+            match i {
+                1 => &form.server,
+                2 => &form.port,
+                3 => &form.user_or_secret,
+                4 => &form.password,
+                _ => return None,
+            }
+        }
+    };
+    let col = usize::from(x.saturating_sub(rect.x));
+    let mut used = 0;
+    let mut byte = hit.cursor_end;
+    for (offset, g) in value.get(hit.start..hit.end)?.grapheme_indices(true) {
+        used += if hit.masked {
+            1
+        } else {
+            text::grapheme_width(g)
+        };
+        if col < used {
+            byte = hit.start + offset;
+            break;
+        }
+    }
+    Some(match hit.source {
+        Message(id) => Target::Text(crate::selection::Point {
+            source: crate::selection::Source::Message(id),
+            byte,
+        }),
+        Editor(kind) => Target::Cursor(kind, byte),
+    })
+}
+
 fn point_at(
     app: &App,
     x: u16,
     y: u16,
     source: crate::selection::Source,
 ) -> Option<crate::selection::Point> {
-    let hit = app.hit_targets.iter().rev().find(|(r, t)| {
-        r.contains((x, y).into())
-            && point(*t).is_some_and(|p| crate::selection::compatible(source, p.source))
-    });
-    if let Some((_, target)) = hit {
-        return point(*target);
-    }
-    app.hit_targets
+    use crate::selection::Source;
+    let &(rect, target) = app
+        .hit_targets
         .iter()
         .rev()
-        .filter_map(|(r, t)| {
-            point(*t)
-                .filter(|p| crate::selection::compatible(source, p.source))
-                .map(|p| {
-                    let dx = if x < r.x {
-                        r.x - x
-                    } else {
-                        x.saturating_sub(r.right().saturating_sub(1))
-                    };
-                    let dy = if y < r.y {
-                        r.y - y
-                    } else {
-                        y.saturating_sub(r.bottom().saturating_sub(1))
-                    };
-                    (usize::from(dy) * 65536 + usize::from(dx), p)
-                })
+        .filter(|(_, t)| {
+            matches!(
+                (source, t),
+                (
+                    Source::Composer,
+                    Target::TextRow(ui::TextRowHit {
+                        source: ui::RowSource::Editor(Editor::Composer),
+                        ..
+                    })
+                ) | (
+                    Source::Message(_),
+                    Target::TextRow(ui::TextRowHit {
+                        source: ui::RowSource::Message(_),
+                        ..
+                    })
+                )
+            )
         })
-        .min_by_key(|(distance, _)| *distance)
-        .map(|(_, p)| p)
+        .min_by_key(|(r, _)| (y.abs_diff(r.y), x.abs_diff(x.clamp(r.x, r.right() - 1))))?;
+    point(resolve_row(app, rect, target, x)?)
 }
+
+#[cfg(test)]
+pub(crate) fn target_rect(app: &App, wanted: Target) -> Option<ratatui::layout::Rect> {
+    for &(rect, target) in app.hit_targets.iter().rev() {
+        if matches!(target, Target::TextRow(_))
+            && matches!(wanted, Target::Text(_) | Target::Cursor(..))
+        {
+            for x in rect.x..rect.right() {
+                if resolve_row(app, rect, target, x) == Some(wanted) {
+                    return Some(ratatui::layout::Rect::new(x, rect.y, 1, 1));
+                }
+            }
+        } else if target == wanted {
+            return Some(rect);
+        }
+    }
+    None
+}
+
 fn drag_text(app: &mut App, anchor: crate::selection::Point, x: u16, y: u16) -> bool {
     let Some(head) = point_at(app, x, y, anchor.source) else {
         return false;
@@ -918,9 +1192,9 @@ fn drag_text(app: &mut App, anchor: crate::selection::Point, x: u16, y: u16) -> 
 pub fn tick(app: &mut App) -> bool {
     let Some(Drag::Text {
         anchor,
-        x,
         y,
         moved: true,
+        ..
     }) = app.drag
     else {
         return false;
@@ -942,9 +1216,19 @@ pub fn tick(app: &mut App) -> bool {
     } else {
         0
     };
-    if delta != 0 && ui::scroll_timeline(app, delta) {
-        drag_text(app, anchor, x, y);
-        return true;
+    delta != 0 && ui::scroll_timeline(app, delta)
+}
+pub fn refresh_drag(app: &mut App) -> bool {
+    if let Some(Drag::Text {
+        anchor,
+        x,
+        y,
+        moved: true,
+    }) = app.drag
+        && matches!(anchor.source, crate::selection::Source::Message(_))
+        && !app.has_overlay()
+    {
+        return drag_text(app, anchor, x, y);
     }
     false
 }
@@ -963,41 +1247,90 @@ pub fn pan_key(app: &mut App, key: KeyCode) -> bool {
     before != app.preview_view
 }
 fn scroll_modal(app: &mut App, top: usize) -> bool {
-    if let Some(reader) = &mut app.instant_view {
-        reader.set_scroll(top)
-    } else if let Some(sw) = &mut app.quick_switcher {
-        let count = app.store.quick_switch_entries(&sw.query).len();
-        let next = top.min(count.saturating_sub(1));
-        let changed = sw.selected != next;
-        sw.selected = next;
+    use ActiveOverlay::*;
+    let Some(active) = app.active_overlay() else {
+        return false;
+    };
+    let select = |cursor: &mut usize, len: usize| {
+        let next = top.min(len.saturating_sub(1));
+        let changed = *cursor != next;
+        *cursor = next;
         changed
-    } else if app.show_help || app.show_settings || app.show_folders || app.show_chat_info {
-        let next = top.min(usize::from(u16::MAX)) as u16;
-        let changed = app.modal_scroll != next;
-        app.modal_scroll = next;
-        changed
-    } else if let Some(picker) = &mut app.attachments {
-        let max = picker.entries.len().saturating_sub(picker.visible);
-        let next = top.min(max);
-        let changed = picker.offset != next;
-        picker.offset = next;
-        picker.cursor = picker.cursor.max(picker.offset).min(
-            (picker.offset + picker.visible.saturating_sub(1))
-                .min(picker.entries.len().saturating_sub(1)),
-        );
-        changed
-    } else if app.action_menu.is_some() {
-        let max = crate::menu::items(app).count().saturating_sub(1);
-        let next = Some(top.min(max));
-        let changed = app.action_menu != next;
-        app.action_menu = next;
-        changed
-    } else {
-        false
+    };
+    match active {
+        InstantView => app.instant_view.as_mut().unwrap().set_scroll(top),
+        Folders | QuickSwitcher => {
+            let visible = app.modal_visible.max(1);
+            let count = if active == Folders {
+                app.store.chat_lists().len()
+            } else {
+                app.quick_entries().len()
+            };
+            let top = top.min(count.saturating_sub(visible));
+            let last = (top + visible - 1).min(count.saturating_sub(1));
+            if let Some(sw) = &mut app.quick_switcher {
+                let before = (sw.scroll, sw.selected);
+                sw.scroll = top;
+                sw.selected = sw.selected.clamp(top, last);
+                before != (sw.scroll, sw.selected)
+            } else {
+                let before = (app.modal_scroll, app.folder_cursor);
+                app.modal_scroll = top as u16;
+                app.folder_cursor = app.folder_cursor.clamp(top, last);
+                before != (app.modal_scroll, app.folder_cursor)
+            }
+        }
+        Help | Settings | ChatInfo => {
+            let next = u16::try_from(top).unwrap_or(u16::MAX);
+            let changed = app.modal_scroll != next;
+            app.modal_scroll = next;
+            changed
+        }
+        Attachments => {
+            let picker = app.attachments.as_mut().unwrap();
+            let max = picker.entries.len().saturating_sub(picker.visible);
+            let next = top.min(max);
+            let changed = picker.offset != next;
+            picker.offset = next;
+            picker.cursor = picker.cursor.max(picker.offset).min(
+                (picker.offset + picker.visible.saturating_sub(1))
+                    .min(picker.entries.len().saturating_sub(1)),
+            );
+            changed
+        }
+        ActionMenu => {
+            let len = crate::menu::items(app).count();
+            select(app.action_menu.as_mut().unwrap(), len)
+        }
+        Proxy if app.proxy.form.is_none() => {
+            select(&mut app.proxy.selected, app.proxy.entries.len())
+        }
+        Topics => {
+            let count = app
+                .store
+                .active_chat
+                .and_then(|id| app.store.chat(id))
+                .map_or(0, |chat| chat.topics.len());
+            select(&mut app.topic_cursor, count)
+        }
+        LinkPicker => {
+            let p = app.link_picker.as_mut().unwrap();
+            select(&mut p.selected, p.items.len())
+        }
+        InlinePicker => {
+            let message = app.inline_picker.as_ref().unwrap().message;
+            let count = app
+                .active_messages()
+                .iter()
+                .find(|m| m.id == message)
+                .map_or(0, |m| m.inline_buttons().count());
+            select(&mut app.inline_picker.as_mut().unwrap().selected, count)
+        }
+        _ => false,
     }
 }
 
-fn move_drag(app: &mut App, mouse: MouseEvent) -> bool {
+fn move_drag(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
     let Some(drag) = app.drag else {
         app.mouse_press = None;
         return false;
@@ -1036,15 +1369,7 @@ fn move_drag(app: &mut App, mouse: MouseEvent) -> bool {
                 maximum,
                 moved: true,
             });
-            if pane == Pane::Timeline {
-                ui::set_timeline_top(app, top)
-            } else if pane == Pane::Modal {
-                scroll_modal(app, top)
-            } else {
-                let changed = app.chat_offset != top;
-                app.chat_offset = top;
-                changed
-            }
+            activate(app, worker, Target::Scroll(pane, top))
         }
         Drag::Image {
             area, x, y, view, ..
@@ -1069,10 +1394,7 @@ fn move_drag(app: &mut App, mouse: MouseEvent) -> bool {
             app.preview_view.y = shift(mouse.row, y, area.height, view.y);
             before != app.preview_view
         }
-        Drag::Cancelled => {
-            app.mouse_press = None;
-            false
-        }
+        Drag::Cancelled => false,
     }
 }
 fn click_action(app: &mut App, worker: &TdWorker, target: Target, mouse: MouseEvent) -> bool {
@@ -1090,7 +1412,20 @@ fn click_action(app: &mut App, worker: &TdWorker, target: Target, mouse: MouseEv
         app.last_click = None;
         if let Some(point) = point(target) {
             activate(app, worker, target);
-            return crate::selection::word(app, point);
+            if crate::selection::word(app, point) {
+                return true;
+            }
+            app.selection = None;
+            if let crate::selection::Source::Message(id) = point.source
+                && app
+                    .active_messages()
+                    .iter()
+                    .any(|m| m.id == id && m.media.is_some())
+            {
+                app.selected_message = Some(id);
+                return perform(app, worker, Action::Preview);
+            }
+            return true;
         }
         if let Target::Message(id) = target
             && app
@@ -1112,15 +1447,14 @@ fn click_action(app: &mut App, worker: &TdWorker, target: Target, mouse: MouseEv
 }
 
 pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
-    if !app.mouse_enabled {
+    // A key or a TDLib update can change the modal before the next frame.
+    if !app.mouse_enabled || app.hit_overlay != app.active_overlay() {
         return false;
     }
     match mouse.kind {
         MouseEventKind::Moved => return false,
         MouseEventKind::Drag(MouseButton::Left) => {
-            let top = app.timeline_top;
-            let changed = move_drag(app, mouse);
-            return changed | (app.timeline_top > top && app.load_newer_near_bottom(worker));
+            return move_drag(app, worker, mouse);
         }
         MouseEventKind::Drag(_) => return false,
         _ => {}
@@ -1130,7 +1464,7 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
         .iter()
         .rev()
         .find(|(area, _)| area.contains((mouse.column, mouse.row).into()))
-        .map(|(_, target)| *target);
+        .and_then(|(rect, target)| resolve_row(app, *rect, *target, mouse.column));
     match mouse.kind {
         MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right)) => {
             app.mouse_press = target.map(|target| (button, target));
@@ -1190,9 +1524,12 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                     anchor,
                     moved: true,
                     ..
-                }) => return drag_text(app, anchor, mouse.column, mouse.row),
+                }) => {
+                    drag_text(app, anchor, mouse.column, mouse.row);
+                    return true;
+                }
                 Some(Drag::Scroll { moved: true, .. } | Drag::Image { moved: true, .. }) => {
-                    return false;
+                    return true;
                 }
                 _ => {}
             }
@@ -1210,7 +1547,18 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
             true
         }
         MouseEventKind::Up(MouseButton::Right) => {
-            if app.mouse_press.take() != target.map(|t| (MouseButton::Right, t)) {
+            if !app
+                .mouse_press
+                .take()
+                .zip(target)
+                .is_some_and(|((button, down), up)| {
+                    button == MouseButton::Right
+                        && (down == up
+                            || point(down)
+                                .zip(point(up))
+                                .is_some_and(|(a, b)| a.source == b.source))
+                })
+            {
                 return false;
             }
             let id = match target {
@@ -1254,105 +1602,120 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                 1
             };
             let delta = direction * crate::terminal::scroll_lines();
-            if let Some(reader) = &mut app.instant_view {
-                return target.is_some_and(|target| target != Target::Backdrop)
-                    && reader.scroll_by(delta);
-            }
-            if let Some(message) = app.inline_picker.as_ref().map(|picker| picker.message) {
-                if !target.is_some_and(|target| target != Target::Backdrop) {
+            if let Some(overlay) = app.active_overlay() {
+                use ActiveOverlay::*;
+                if matches!(target, None | Some(Target::Backdrop)) {
                     return false;
                 }
-                let count = app
-                    .active_messages()
-                    .iter()
-                    .find(|item| item.id == message)
-                    .map_or(0, |item| item.inline_buttons().count());
-                if let Some(picker) = &mut app.inline_picker {
-                    let before = picker.selected;
-                    picker.selected = before
-                        .saturating_add_signed(direction)
-                        .min(count.saturating_sub(1));
-                    return before != picker.selected;
-                }
-                return false;
-            }
-            if let Some(picker) = &mut app.link_picker {
-                if !target.is_some_and(|target| target != Target::Backdrop) {
-                    return false;
-                }
-                let before = picker.selected;
-                picker.selected = before
-                    .saturating_add_signed(direction)
-                    .min(picker.items.len().saturating_sub(1));
-                return before != picker.selected;
-            }
-            if app.show_topics {
-                if !target.is_some_and(|target| target != Target::Backdrop) {
-                    return false;
-                }
-                let count = app
-                    .store
-                    .active_chat
-                    .and_then(|id| app.store.chat(id))
-                    .map_or(0, |chat| chat.topics.len());
-                let before = app.topic_cursor;
-                app.topic_cursor = before
-                    .saturating_add_signed(direction)
-                    .min(count.saturating_sub(1));
-                return before != app.topic_cursor;
+                let top = match overlay {
+                    InstantView => return app.instant_view.as_mut().unwrap().scroll_by(delta),
+                    Attachments => {
+                        let p = app.attachments.as_mut().unwrap();
+                        if matches!(
+                            target,
+                            Some(
+                                Target::AttachmentQueue
+                                    | Target::AttachmentRemove(_)
+                                    | Target::Scroll(Pane::AttachmentQueue, _)
+                            )
+                        ) {
+                            let top = p.queue_offset.saturating_add_signed(direction);
+                            return activate(
+                                app,
+                                worker,
+                                Target::Scroll(Pane::AttachmentQueue, top),
+                            );
+                        }
+                        p.offset.saturating_add_signed(delta)
+                    }
+                    QuickSwitcher => {
+                        let count = app.quick_entries().len();
+                        let sw = app.quick_switcher.as_mut().unwrap();
+                        let before = sw.selected;
+                        sw.selected = before
+                            .saturating_add_signed(direction)
+                            .min(count.saturating_sub(1));
+                        if direction > 0 && before == sw.selected {
+                            return app.more_global(worker);
+                        }
+                        return before != sw.selected;
+                    }
+                    Preview => {
+                        return matches!(target, Some(Target::Image(_)))
+                            && zoomable(app)
+                            && app.preview_view.step(if delta < 0 { 1 } else { -1 });
+                    }
+                    Stickers => {
+                        let cols = app.sticker_panel.columns.max(1);
+                        let rows = app.sticker_panel.rows.max(1);
+                        let len = app.sticker_items().len();
+                        let before = app.sticker_panel.top;
+                        app.sticker_panel.top = before
+                            .saturating_add_signed(direction)
+                            .min(len.div_ceil(cols).saturating_sub(rows));
+                        let start = app.sticker_panel.top * cols;
+                        if app.sticker_cursor < start {
+                            app.sticker_cursor =
+                                (start + app.sticker_cursor % cols).min(len.saturating_sub(1));
+                        }
+                        if app.sticker_cursor >= start + rows * cols {
+                            app.sticker_cursor =
+                                (start + (rows - 1) * cols + app.sticker_cursor % cols)
+                                    .min(len.saturating_sub(1));
+                        }
+                        return before != app.sticker_panel.top;
+                    }
+                    Forward => {
+                        let before = app.selected_chat;
+                        app.move_selected(direction);
+                        return before != app.selected_chat;
+                    }
+                    Choice => {
+                        app.choice_key(
+                            worker,
+                            if delta < 0 {
+                                KeyCode::Up
+                            } else {
+                                KeyCode::Down
+                            },
+                        );
+                        return true;
+                    }
+                    DeleteConfirm => return false,
+                    Help | Settings | ChatInfo | Folders => {
+                        usize::from(app.modal_scroll).saturating_add_signed(delta)
+                    }
+                    InlinePicker => app
+                        .inline_picker
+                        .as_ref()
+                        .unwrap()
+                        .selected
+                        .saturating_add_signed(direction),
+                    LinkPicker => app
+                        .link_picker
+                        .as_ref()
+                        .unwrap()
+                        .selected
+                        .saturating_add_signed(direction),
+                    ActionMenu => app.action_menu.unwrap().saturating_add_signed(direction),
+                    Topics => app.topic_cursor.saturating_add_signed(direction),
+                    Proxy => app.proxy.selected.saturating_add_signed(direction),
+                };
+                return scroll_modal(app, top);
             }
             match target {
-                Some(Target::AttachmentQueue | Target::AttachmentRemove(_))
-                    if app.attachments.is_some() =>
-                {
-                    let picker = app.attachments.as_mut().unwrap();
-                    let before = picker.queue_offset;
-                    picker.queue_offset = before
-                        .saturating_add_signed(direction)
-                        .min(picker.selected.len().saturating_sub(picker.queue_visible));
-                    before != picker.queue_offset
-                }
-                Some(
-                    Target::AttachmentEntry(_)
-                    | Target::Cursor(Editor::AttachmentPath | Editor::AttachmentCaption, _)
-                    | Target::Scroll(Pane::Modal, _)
-                    | Target::Panel(Pane::Modal)
-                    | Target::Modal,
-                ) if app.attachments.is_some() => {
-                    let picker = app.attachments.as_mut().unwrap();
-                    let before = picker.offset;
-                    picker.offset = before
-                        .saturating_add_signed(delta)
-                        .min(picker.entries.len().saturating_sub(picker.visible));
-                    picker.cursor = picker.cursor.max(picker.offset).min(
-                        (picker.offset + picker.visible - 1)
-                            .min(picker.entries.len().saturating_sub(1)),
-                    );
-                    before != picker.offset
+                Some(Target::Panel(Pane::ChatInfo) | Target::Scroll(Pane::ChatInfo, _)) => {
+                    let top = usize::from(app.info_scroll).saturating_add_signed(delta);
+                    activate(app, worker, Target::Scroll(Pane::ChatInfo, top))
                 }
                 Some(Target::Panel(Pane::Folders) | Target::Folder(_) | Target::FolderPage(_))
-                    if !app.show_folders =>
+                    if app.store.chat_lists().len() > 2 =>
                 {
                     let before = app.folder_offset;
                     app.folder_offset = before
                         .saturating_add_signed(direction)
                         .min(app.store.chat_lists().len().saturating_sub(1));
                     before != app.folder_offset
-                }
-                Some(
-                    Target::Folder(_)
-                    | Target::Scroll(Pane::Modal, _)
-                    | Target::Panel(Pane::Modal)
-                    | Target::Modal,
-                ) if app.show_folders => {
-                    let before = app.modal_scroll;
-                    app.modal_scroll = before
-                        .saturating_add_signed(delta as i16)
-                        .min(app.store.chat_lists().len().saturating_sub(1) as u16);
-                    before != app.modal_scroll
-                }
-                Some(Target::Image(_)) if app.preview_message.is_some() => {
-                    app.preview_view.step(if delta < 0 { 1 } else { -1 })
                 }
                 Some(
                     Target::Panel(Pane::Timeline)
@@ -1372,7 +1735,8 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                     | Target::InstantViewLink(_)
                     | Target::InlineButton(_, _, _)
                     | Target::CommentThread(_)
-                    | Target::Command(Action::Bottom),
+                    | Target::PinnedBanner(_)
+                    | Target::Command(Action::Bottom | Action::QuoteBack),
                 ) => {
                     let changed = ui::scroll_timeline(app, delta);
                     if delta < 0
@@ -1386,7 +1750,10 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                     changed | (delta > 0 && app.load_newer_near_bottom(worker))
                 }
                 Some(
-                    Target::Panel(Pane::Chats) | Target::Chat(_) | Target::Scroll(Pane::Chats, _),
+                    Target::Panel(Pane::Chats)
+                    | Target::Chat(_)
+                    | Target::Folder(_)
+                    | Target::Scroll(Pane::Chats, _),
                 ) => {
                     let before = app.chat_offset;
                     app.chat_offset = app.chat_offset.saturating_add_signed(direction).min(
@@ -1404,67 +1771,6 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                     let loading =
                         delta > 0 && at_end && app.load_chat_list(worker, app.store.selected_list);
                     before != app.chat_offset || loading
-                }
-                Some(
-                    Target::Action(_)
-                    | Target::Scroll(Pane::Modal, _)
-                    | Target::Panel(Pane::Modal)
-                    | Target::Modal,
-                ) if app.action_menu.is_some() => {
-                    let before = app.action_menu;
-                    app.action_menu = before.map(|i| {
-                        i.saturating_add_signed(direction)
-                            .min(crate::menu::items(app).count().saturating_sub(1))
-                    });
-                    before != app.action_menu
-                }
-                Some(
-                    Target::Sticker(_)
-                    | Target::StickerTab(_)
-                    | Target::Panel(Pane::Modal)
-                    | Target::Modal,
-                ) if app.sticker_picker => {
-                    let cols = app.sticker_panel.columns.max(1);
-                    let rows = app.sticker_panel.rows.max(1);
-                    let len = app.sticker_items().len();
-                    let before = app.sticker_panel.top;
-                    app.sticker_panel.top = before
-                        .saturating_add_signed(direction)
-                        .min(len.div_ceil(cols).saturating_sub(rows));
-                    let start = app.sticker_panel.top * cols;
-                    if app.sticker_cursor < start {
-                        app.sticker_cursor =
-                            (start + app.sticker_cursor % cols).min(len.saturating_sub(1));
-                    }
-                    if app.sticker_cursor >= start + rows * cols {
-                        app.sticker_cursor =
-                            (start + (rows - 1) * cols + app.sticker_cursor % cols)
-                                .min(len.saturating_sub(1));
-                    }
-                    before != app.sticker_panel.top
-                }
-                Some(
-                    Target::QuickSwitchChat(_)
-                    | Target::GlobalSearchHit(_, _)
-                    | Target::Cursor(Editor::QuickSwitch, _)
-                    | Target::Scroll(Pane::Modal, _)
-                    | Target::Panel(Pane::Modal)
-                    | Target::Modal,
-                ) if app.quick_switcher.is_some() => {
-                    let count = app.quick_entries().len();
-                    let sw = app.quick_switcher.as_mut().unwrap();
-                    let before = sw.selected;
-                    sw.selected = before
-                        .saturating_add_signed(direction)
-                        .min(count.saturating_sub(1));
-                    before != sw.selected
-                }
-                Some(
-                    Target::Scroll(Pane::Modal, _) | Target::Panel(Pane::Modal) | Target::Modal,
-                ) if app.show_help || app.show_settings || app.show_chat_info => {
-                    let before = app.modal_scroll;
-                    app.modal_scroll = before.saturating_add_signed(delta as i16);
-                    before != app.modal_scroll
                 }
                 _ => false,
             }
@@ -1536,7 +1842,9 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
                 .find(|message| message.id == id)
                 .and_then(|message| message.info.extras().link_preview.as_ref());
             match (target, link) {
-                (Target::PreviewLink(_), Some(link)) => open_message_url(app, &link.url.clone()),
+                (Target::PreviewLink(_), Some(link)) => {
+                    open_message_url(app, worker, &link.url.clone())
+                }
                 (Target::InstantViewLink(_), Some(link)) if link.has_instant_view() => {
                     app.open_instant_view(worker, link.url.clone())
                 }
@@ -1553,11 +1861,32 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             activate(app, worker, Target::Message(id));
             perform(app, worker, action)
         }
+        Target::TextRow(_) => false,
         Target::Text(point) => match point.source {
             crate::selection::Source::Composer => {
                 activate(app, worker, Target::Cursor(Editor::Composer, point.byte))
             }
-            crate::selection::Source::Message(id) => activate(app, worker, Target::Message(id)),
+            crate::selection::Source::Message(id) => {
+                if app.multi_select.is_empty()
+                    && app
+                        .active_messages()
+                        .iter()
+                        .find(|m| m.id == id)
+                        .is_some_and(|m| {
+                            m.info.extras().entities.iter().any(|e| {
+                                matches!(e.kind, crate::store::EntityKind::Spoiler)
+                                    && (e.start..e.end).contains(&point.byte)
+                            })
+                        })
+                {
+                    app.selected_message = Some(id);
+                    app.focus_messages = true;
+                    app.composer_focus = false;
+                    perform(app, worker, Action::ToggleSpoiler)
+                } else {
+                    activate(app, worker, Target::Message(id))
+                }
+            }
         },
         Target::Chat(id) => {
             if app.forward_message.is_some() {
@@ -1613,6 +1942,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             changed
         }
         Target::GlobalSearchHit(chat, message) => app.open_global_hit(worker, chat, message),
+        Target::QuickSwitchChat(0) => perform(app, worker, Action::Saved),
         Target::QuickSwitchChat(id) => {
             app.close_quick_switcher();
             app.selected_chat = Some(id);
@@ -1754,9 +2084,15 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
                 .cloned();
             app.link_picker = None;
             match item {
-                Some(crate::store::LinkItem::Url(url)) => open_message_url(app, &url),
+                Some(crate::store::LinkItem::Url(url)) => open_message_url(app, worker, &url),
                 Some(crate::store::LinkItem::InstantView(url)) => {
                     app.open_instant_view(worker, url)
+                }
+                Some(crate::store::LinkItem::Tag(tag)) => {
+                    begin_input(app, InputMode::Search);
+                    app.parity.filter = crate::parity::MediaFilter::All;
+                    app.draft = tag;
+                    crate::submit_composer(app, worker)
                 }
                 Some(crate::store::LinkItem::Mention(handle)) => {
                     app.search_mention(worker, &handle);
@@ -1796,7 +2132,60 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             }
             match button.kind {
                 crate::store::InlineButtonKind::Url(url) if !url.is_empty() => {
-                    open_message_url(app, &url)
+                    open_message_url(app, worker, &url)
+                }
+                crate::store::InlineButtonKind::CopyText(s) => {
+                    let result = copy(&s);
+                    app.notice_error = result.is_err();
+                    app.notice = Some(
+                        result
+                            .map_or_else(|e| format!("复制失败：{e}"), |_| "已复制按钮文本".into()),
+                    );
+                    true
+                }
+                crate::store::InlineButtonKind::WebApp(url)
+                | crate::store::InlineButtonKind::LoginUrl(url) => {
+                    let result = if url.starts_with("https://") && text::web_url(&url) {
+                        crate::open_url(&url)
+                    } else {
+                        Err("仅允许有效 HTTPS 链接".into())
+                    };
+                    app.notice_error = result.is_err();
+                    app.notice =
+                        Some(result.map_or_else(|e| e, |_| "已请求浏览器打开机器人链接".into()));
+                    true
+                }
+                crate::store::InlineButtonKind::SwitchInline(query) => {
+                    let bot = app
+                        .active_messages()
+                        .iter()
+                        .find(|m| m.id == message_id)
+                        .and_then(|m| {
+                            let id = m.info.extras().via_bot_user_id;
+                            if id > 0 {
+                                Some(crate::store::Sender::User(id))
+                            } else {
+                                m.sender
+                            }
+                        })
+                        .and_then(|s| app.store.handle(s))
+                        .or_else(|| {
+                            app.store
+                                .chat(app.store.active_chat?)
+                                .filter(|c| {
+                                    matches!(c.peer, Some(crate::store::ChatPeer::Private(_)))
+                                })
+                                .map(|c| c.username.trim_start_matches('@'))
+                        });
+                    let Some(bot) = bot.filter(|s| !s.is_empty()) else {
+                        app.notice = Some("未找到机器人用户名".into());
+                        return true;
+                    };
+                    let prefix = format!("@{bot} {query}");
+                    begin_input(app, InputMode::Send);
+                    app.draft = prefix;
+                    app.draft_cursor = usize::MAX;
+                    true
                 }
                 crate::store::InlineButtonKind::Callback(data) => {
                     app.request_callback(worker, message_id, &data)
@@ -1810,6 +2199,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
         Target::CommentThread(message_id) => app.open_discussion(worker, message_id),
         Target::Action(action) => crate::menu::execute(app, worker, action),
         Target::Sticker(index) => {
+            app.sticker_panel.search_focus = false;
             app.sticker_cursor = index;
             perform(app, worker, Action::Confirm)
         }
@@ -1852,29 +2242,38 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
         Target::Command(action) => perform(app, worker, action),
         Target::Scroll(Pane::Timeline, top) => {
             let forward = top > app.timeline_top;
-            ui::set_timeline_top(app, top) | (forward && app.load_newer_near_bottom(worker))
+            let changed = ui::set_timeline_top(app, top);
+            if top == 0 && !app.show_search && !app.store.history_exhausted && !app.history_loading
+            {
+                perform(app, worker, Action::History);
+            }
+            changed | (forward && app.load_newer_near_bottom(worker))
         }
         Target::Scroll(Pane::Modal, top) => scroll_modal(app, top),
+        Target::Scroll(Pane::ChatInfo, top) if !app.has_overlay() && app.show_chat_info => {
+            let next = u16::try_from(top).unwrap_or(u16::MAX);
+            let changed = app.info_scroll != next;
+            app.info_scroll = next;
+            changed
+        }
+        Target::Scroll(Pane::AttachmentQueue, top)
+            if app.active_overlay() == Some(ActiveOverlay::Attachments) =>
+        {
+            let p = app.attachments.as_mut().unwrap();
+            let before = p.queue_offset;
+            p.queue_offset = top.min(p.selected.len().saturating_sub(p.queue_visible));
+            before != p.queue_offset
+        }
         Target::Scroll(Pane::Chats, top) => {
             let changed = top != app.chat_offset;
             app.chat_offset = top;
+            if top + app.chat_visible >= app.store.chat_ids().count() {
+                app.load_chat_list(worker, app.store.selected_list);
+            }
             changed
         }
-        Target::Backdrop
-            if app.action_menu.is_some()
-                || app.show_help
-                || app.show_settings
-                || app.quick_switcher.is_some()
-                || app.link_picker.is_some()
-                || app.inline_picker.is_some()
-                || app.instant_view.is_some()
-                || (app.show_chat_info && app.chat_info_modal)
-                || app.preview_message.is_some()
-                || app.show_folders
-                || app.sticker_picker
-                || app.attachments.is_some() =>
-        {
-            app.close_overlays();
+        Target::Backdrop if app.has_overlay() => {
+            app.dismiss_overlay();
             true
         }
         _ => false,
@@ -1912,17 +2311,190 @@ mod tests {
         )
     }
     fn target(app: &App, wanted: Target) -> Rect {
-        app.hit_targets
-            .iter()
-            .find(|(_, t)| *t == wanted)
-            .map(|(rect, _)| *rect)
-            .expect("visible target")
+        target_rect(app, wanted).expect("visible target")
     }
     fn click(app: &mut App, worker: &TdWorker, wanted: Target) -> bool {
         let rect = target(app, wanted);
         event(app, worker, MouseEventKind::Down(MouseButton::Left), rect);
         event(app, worker, MouseEventKind::Up(MouseButton::Left), rect)
     }
+    #[test]
+    fn stale_mouse_targets_and_confirmation_shortcuts_do_not_leak() {
+        let mut app = ui::tests::fixture();
+        let (worker, _requests) = TdWorker::test_pair();
+        draw(&mut app, 80, 24);
+        app.confirm_delete = Some(2);
+        assert!(!click(&mut app, &worker, Target::Command(Action::Search)));
+        assert!(app.input_mode == InputMode::Off);
+        handle_ready_key(&mut app, &worker, KeyCode::Char('?'));
+        assert_eq!(app.active_overlay(), Some(ActiveOverlay::Help));
+        assert!(app.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn proxy_pops_to_settings_and_every_backdrop_dismisses() {
+        let mut app = ui::tests::fixture();
+        let (worker, _requests) = TdWorker::test_pair();
+        perform(&mut app, &worker, Action::Settings);
+        let mut visited = vec![];
+        for _ in 0..7 {
+            handle_ready_key(&mut app, &worker, KeyCode::Tab);
+            visited.push(app.settings_focus.unwrap());
+        }
+        for a in [
+            Action::ApiSetup,
+            Action::OpenLink,
+            Action::CycleTheme,
+            Action::ProxySettings,
+            Action::CleanStorage,
+            Action::ToggleMouse,
+        ] {
+            assert!(visited.contains(&a));
+        }
+        if crate::notifications::supported() {
+            assert!(visited.contains(&Action::ToggleNotifications));
+        }
+        for escape in [true, false] {
+            handle_ready_key(&mut app, &worker, KeyCode::Char('p'));
+            draw(&mut app, 80, 24);
+            assert_eq!(app.active_overlay(), Some(ActiveOverlay::Proxy));
+            if escape {
+                handle_ready_key(&mut app, &worker, KeyCode::Esc);
+            } else {
+                assert!(click(&mut app, &worker, Target::Backdrop));
+            }
+            assert_eq!(app.active_overlay(), Some(ActiveOverlay::Settings));
+        }
+        app.close_overlays();
+        for overlay in [
+            ActiveOverlay::Topics,
+            ActiveOverlay::Forward,
+            ActiveOverlay::DeleteConfirm,
+            ActiveOverlay::Proxy,
+        ] {
+            match overlay {
+                ActiveOverlay::Topics => app.show_topics = true,
+                ActiveOverlay::Forward => app.forward_message = Some(2),
+                ActiveOverlay::DeleteConfirm => app.confirm_delete = Some(2),
+                _ => app.proxy.open = true,
+            }
+            draw(&mut app, 80, 24);
+            assert_eq!(app.active_overlay(), Some(overlay));
+            assert!(click(&mut app, &worker, Target::Backdrop));
+            assert!(!app.has_overlay());
+        }
+    }
+
+    #[test]
+    fn chat_info_owns_keys_and_docked_scroll_is_independent() {
+        let mut app = ui::tests::fixture();
+        let (worker, _requests) = TdWorker::test_pair();
+        app.show_chat_info = true;
+        draw(&mut app, 80, 12);
+        for key in [
+            KeyCode::Char('j'),
+            KeyCode::PageDown,
+            KeyCode::Char('f'),
+            KeyCode::Char('d'),
+            KeyCode::Tab,
+        ] {
+            assert!(!handle_ready_key(&mut app, &worker, key));
+        }
+        assert!(app.modal_scroll > 1);
+        assert_eq!(app.info_focus, Some(Action::ToggleMute));
+        assert_eq!(app.selected_message, Some(2));
+        assert!(app.forward_message.is_none() && app.confirm_delete.is_none());
+        assert!(!handle_ready_key(&mut app, &worker, KeyCode::Char('q')));
+        assert!(!app.has_overlay());
+        app.show_chat_info = true;
+        draw(&mut app, 120, 12);
+        let panel = target(&app, Target::Panel(Pane::ChatInfo));
+        assert!(event(&mut app, &worker, MouseEventKind::ScrollDown, panel));
+        let scroll = app.info_scroll;
+        assert!(scroll > 0);
+        perform(&mut app, &worker, Action::ChatMenu);
+        draw(&mut app, 120, 12);
+        assert!(scroll_modal(&mut app, 2));
+        assert_eq!(app.action_menu, Some(2));
+        assert_eq!(app.info_scroll, scroll);
+        open_attachments(&mut app, false);
+        let p = app.attachments.as_mut().unwrap();
+        p.visible = 1;
+        p.entries.resize(
+            4,
+            crate::attachments::Entry {
+                path: Default::default(),
+                identity: Default::default(),
+                directory: false,
+                bytes: Some(1),
+            },
+        );
+        assert!(scroll_modal(&mut app, 2));
+        assert_eq!(app.attachments.as_ref().unwrap().offset, 2);
+        assert_eq!(app.info_scroll, scroll);
+    }
+
+    #[test]
+    fn transient_input_never_becomes_a_chat_draft() {
+        let mut app = ui::tests::fixture();
+        let (worker, _requests) = TdWorker::test_pair();
+        begin_input(&mut app, InputMode::Send);
+        app.draft = "keep".into();
+        handle_ready_key(&mut app, &worker, KeyCode::Esc);
+        assert!(app.input_mode == InputMode::Off && !app.composer_focus);
+        assert_eq!(app.draft, "keep");
+        for mode in [InputMode::Search, InputMode::Edit(1), InputMode::React(2)] {
+            begin_input(&mut app, mode);
+            app.draft = "temporary".into();
+            assert_eq!(app.local_draft_preview(1), Some("keep"));
+        }
+        perform(&mut app, &worker, Action::ToggleMultiSelect);
+        assert_eq!(app.draft, "keep");
+        assert!(app.suspended_input.is_none());
+        app.multi_select.clear();
+        begin_input(&mut app, InputMode::Reply(2));
+        app.draft.clear();
+        begin_input(&mut app, InputMode::Search);
+        app.draft = "query".into();
+        assert_eq!(app.local_draft_preview(1), None);
+        app.selected_chat = Some(2);
+        app.open_selected();
+        begin_input(&mut app, InputMode::Search);
+        app.draft = "discard".into();
+        begin_input(&mut app, InputMode::React(1));
+        assert!(app.suspended_input.is_none() && app.draft.is_empty());
+        app.selected_chat = Some(1);
+        app.open_selected();
+        assert!(app.input_mode == InputMode::Reply(2) && app.draft.is_empty());
+    }
+
+    #[test]
+    fn keyboard_select_all_and_menu_shortcuts_match_actions() {
+        let mut app = long_chat();
+        let (worker, _requests) = TdWorker::test_pair();
+        draw(&mut app, 80, 24);
+        handle_ready_key(&mut app, &worker, KeyCode::Char('V'));
+        handle_ready_key(&mut app, &worker, KeyCode::Char('a'));
+        assert!(
+            app.visible_messages.len() > 1
+                && app
+                    .visible_messages
+                    .iter()
+                    .all(|id| app.multi_select.contains(id))
+        );
+        for (key, action) in [
+            ('C', Action::CommentThread),
+            ('J', Action::JumpToQuote),
+            ('F', Action::Folders),
+            ('M', Action::ToggleMute),
+            ('P', Action::TogglePin),
+        ] {
+            assert_eq!(ui::action_for_key(key), Some(action));
+        }
+        perform(&mut app, &worker, Action::Stickers);
+        assert!(app.multi_select.is_empty());
+    }
+
     fn long_chat() -> App {
         let mut app = ui::tests::fixture();
         app.store.messages = (1..=60)
@@ -1940,6 +2512,63 @@ mod tests {
         app
     }
 
+    #[test]
+    fn small_button_drag_activates_only_inside_original_target() {
+        let mut app = ui::tests::fixture();
+        let (worker, _) = TdWorker::test_pair();
+        let area = Rect::new(1, 1, 3, 1);
+        app.hit_targets
+            .push((area, Target::Command(Action::Search)));
+        for x in [4, 2] {
+            event(
+                &mut app,
+                &worker,
+                MouseEventKind::Down(MouseButton::Left),
+                area,
+            );
+            let end = Rect::new(x, 1, 1, 1);
+            event(
+                &mut app,
+                &worker,
+                MouseEventKind::Drag(MouseButton::Left),
+                end,
+            );
+            assert!(event(
+                &mut app,
+                &worker,
+                MouseEventKind::Up(MouseButton::Left),
+                end
+            ));
+            assert!(app.mouse_press.is_none());
+            assert_eq!(app.input_mode == InputMode::Search, x == 2);
+        }
+    }
+    #[test]
+    fn stage5b_inline_buttons_preserve_copy_text_reject_insecure_links_and_switch_bot() {
+        let mut app = ui::tests::fixture();
+        let (worker, _) = TdWorker::test_pair();
+        app.store
+            .apply_user(&json!({"username":"examplebot"}), 37, false);
+        app.store.messages[1].sender = Some(crate::store::Sender::User(37));
+        let row=["CopyText","WebApp","LoginUrl","SwitchInline"].map(|name|json!({"text":"button","type":{"@type":format!("inlineKeyboardButtonType{name}"),"url":"http://example.org","text":"hello","query":"weather"}}));
+        app.store.apply(&json!({"@type":"updateMessageEdited","message_id":2,"chat_id":1,"reply_markup":{"@type":"replyMarkupInlineKeyboard","rows":[row]}}));
+        assert_eq!(
+            app.store.messages[1].info.extras().inline_keyboard[0][0].kind,
+            crate::store::InlineButtonKind::CopyText("hello".into())
+        );
+        for i in [1, 2] {
+            perform_target(&mut app, &worker, Target::InlineButton(2, 0, i));
+            assert!(app.notice.as_deref().unwrap().contains("HTTPS"));
+        }
+        perform_target(&mut app, &worker, Target::InlineButton(2, 0, 3));
+        assert_eq!(app.draft, "@examplebot weather");
+        app.store
+            .apply_user(&json!({"username":"otherbot"}), 38, false);
+        app.store.messages[1].info.extras_mut().via_bot_user_id = 38;
+        perform_target(&mut app, &worker, Target::InlineButton(2, 0, 3));
+        assert_eq!(app.draft, "@otherbot weather");
+        assert!(app.composer_focus);
+    }
     #[test]
     fn keyboard_and_mouse_activate_the_same_bot_callback() {
         use crate::store::{InlineButton, InlineButtonKind};
@@ -2021,9 +2650,12 @@ mod tests {
         assert_eq!(app.selected_message, Some(5));
         draw(&mut app, 80, 24);
         assert_eq!(app.visible_media, [105]);
-        handle_ready_key(&mut app, &worker, KeyCode::Char('['));
+        handle_ready_key(&mut app, &worker, KeyCode::Char('h'));
         assert_eq!(app.selected_message, Some(4));
         handle_ready_key(&mut app, &worker, KeyCode::Char('o'));
+        assert!(app.preview_message.is_none());
+        assert!(app.notice.as_deref().unwrap().contains("先按 v 下载"));
+        handle_ready_key(&mut app, &worker, KeyCode::Char('v'));
         assert_eq!(app.preview_message, Some(4));
         let TdCommand::Request(preview) = requests.try_recv().unwrap() else {
             panic!()
@@ -2034,7 +2666,7 @@ mod tests {
         assert!(matches!(app.input_mode, InputMode::Reply(4)));
         handle_ready_key(&mut app, &worker, KeyCode::Esc);
         handle_ready_key(&mut app, &worker, KeyCode::Char('V'));
-        handle_ready_key(&mut app, &worker, KeyCode::Char(']'));
+        handle_ready_key(&mut app, &worker, KeyCode::Right);
         handle_ready_key(&mut app, &worker, KeyCode::Char(' '));
         assert_eq!(app.multi_select, [4, 5]);
         handle_ready_key(&mut app, &worker, KeyCode::Char('j'));
@@ -2892,7 +3524,15 @@ mod tests {
         let text = app
             .hit_targets
             .iter()
-            .find(|(_, t)| matches!(t, Target::Text(_)))
+            .find(|(_, t)| {
+                matches!(
+                    t,
+                    Target::TextRow(ui::TextRowHit {
+                        source: ui::RowSource::Message(_),
+                        ..
+                    })
+                )
+            })
             .unwrap()
             .0;
         let area = target(&app, Target::Panel(Pane::Timeline));

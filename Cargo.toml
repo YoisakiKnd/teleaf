@@ -1,19 +1,20 @@
 [package]
 name = "teleaf"
-version = "0.3.4"
+version = "0.4.0"
 edition = "2024"
 description = "A lightweight Telegram terminal client with inline media and mouse controls"
 repository = "https://github.com/YoisakiKnd/teleaf"
 license = "MIT"
 
 [dependencies]
-ratatui = "0.30.2"
+ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29.0"
 libloading = "0.8.9"
 serde_json = "1.0.151"
 base64 = "0.22.1"
 directories = "6.0.0"
 getrandom = "0.2.17"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 unicode-width = "0.2.2"
 unicode-segmentation = "1.13.3"
 ratatui-image = { version = "11.0.6", default-features = false, features = ["crossterm"] }

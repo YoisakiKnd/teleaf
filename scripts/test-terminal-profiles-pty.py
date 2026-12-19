@@ -17,11 +17,7 @@ for protocol, env, marker in [
     with tempfile.TemporaryDirectory(prefix='tg-terminal-smoke-') as folder:
         terminal=Terminal(folder,args=('--demo',),width=80,height=24,image_protocol=protocol,environment=env)
         try:
-            terminal.wait('离线演示')
-            for _ in range(40):
-                terminal.read(.1)
-                if '点击打开离线演示会话'.encode() in re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]',b'',terminal.output): break
-            else: raise AssertionError('Demo chat list was not ready')
+            terminal.wait_demo_ready()
             terminal.send(b'\r') # Open the selected chat; narrow view shows its last media first
             for _ in range(25):
                 terminal.read(.2)

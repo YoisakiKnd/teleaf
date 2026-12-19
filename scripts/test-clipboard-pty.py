@@ -11,8 +11,7 @@ with tempfile.TemporaryDirectory(prefix='teleaf-clipboard-keys-') as folder:
     terminal = Terminal(folder, args=('--demo',), width=110, height=40,
                         environment={'SSH_TTY': 'isolated-test'})
     try:
-        terminal.wait('离线演示')
-        terminal.read(.5)
+        terminal.wait_demo_ready()
         terminal.click(10, 3)
         terminal.wait('图片直接放在这条消息里')
         terminal.read(.5)

@@ -3,6 +3,7 @@
 Requires: cargo build; python -m pip install pywinpty==3.0.5 pyte==0.8.2
 ConPTY exercises native console input, not Windows Terminal's GPU renderer.
 """
+import json
 import os
 import re
 import select
@@ -77,10 +78,11 @@ class Terminal:
         assert self.proc.exitstatus == 0
 
 
-def toggle_mouse_off(terminal):
+def toggle_mouse_off(terminal, ready=False):
     terminal.send('\x1bOS')  # F4's SS3 encoding, accepted by the ConPTY input parser.
     terminal.wait('设置与连接')
-    terminal.send('\t\t\t\r')
+    # Back past Logout (when ready) and Notifications to Mouse.
+    terminal.send('\x1b[Z' * (3 if ready else 2) + '\r')
     terminal.wait('鼠标：关')
     terminal.send('\x1b')
     terminal.read(.3)
@@ -211,7 +213,7 @@ for demo, protocol in [(False, 'halfblocks'), (True, 'auto'), (True, 'sixel')]:
         try:
             terminal.wait('离线演示' if demo else 'API ID')
             terminal.read(.5)
-            toggle_mouse_off(terminal)
+            toggle_mouse_off(terminal, ready=demo)
             if demo:
                 terminal.send('\r')
                 terminal.read(.5)
@@ -234,14 +236,15 @@ for demo, protocol in [(False, 'halfblocks'), (True, 'auto'), (True, 'sixel')]:
                 terminal.send('private-test-hash')
                 terminal.wait('•')
                 assert 'private-test-hash' not in terminal.output
-                assert not (Path(directory) / 'config.json').exists()
+                saved = json.loads((Path(directory) / 'config.json').read_text(encoding='utf-8'))
+                assert saved == {'mouse_enabled': False}, f'unexpected config: {saved}'
             terminal.send('\x1bOS')
             terminal.wait('设置与连接')
             if protocol == 'sixel':
                 # The headless ConPTY host may consume graphics; verify the
                 # configured encoder and native keyboard path, not GPU output.
                 assert 'Sixel' in terminal.read(.2) + ANSI.sub('', terminal.output)
-            terminal.send('\x1b[Z\x1b[Z\r')  # Skip Notifications, then enable Mouse.
+            terminal.send('\x1b[Z' * (3 if demo else 2) + '\r')  # Back past Logout/Notifications to Mouse.
             terminal.wait('鼠标：开')
             terminal.send('\x1b[17~')  # F6 disables it again.
             terminal.wait('鼠标：关')

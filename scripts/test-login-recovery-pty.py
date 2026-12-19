@@ -92,6 +92,15 @@ class Terminal:
         self.output.extend(data)
         return re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', data)
 
+    def wait_demo_ready(self):
+        # The app header appears before the offline worker supplies chat rows.
+        for _ in range(50):
+            self.read(.1)
+            plain = re.sub(rb'\x1b\[[0-?]*[ -/]*[@-~]', b'', self.output)
+            if '点击打开离线'.encode() in plain:
+                return
+        raise AssertionError('Demo chat list was not ready')
+
     def wait(self, needle):
         data = bytearray()
         for _ in range(50):
@@ -113,7 +122,7 @@ class Terminal:
     def close(self):
         if self.done:
             return
-        self.send(b'\x03')
+        self.send(b'\x11')
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             self.read(.1)

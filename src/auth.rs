@@ -106,6 +106,29 @@ impl AuthFlow {
         }
     }
 
+    pub fn can_go_back(&self) -> bool {
+        self.setup
+            .as_ref()
+            .map_or(self.prompt == Prompt::LastName, |form| {
+                form.new_login
+                    || form.recovering
+                    || self.config.is_some()
+                    || self.state == "authorizationStateReady"
+            })
+    }
+    pub fn back(&mut self) -> bool {
+        if self.setup.is_some() {
+            return self.cancel_setup();
+        }
+        if self.prompt != Prompt::LastName {
+            return false;
+        }
+        self.prompt = Prompt::FirstName;
+        self.input = std::mem::take(&mut self.first_name);
+        self.cursor = usize::MAX;
+        self.clear_message();
+        true
+    }
     pub fn cancel_setup(&mut self) -> bool {
         if let Some(form) = &mut self.setup {
             if form.new_login {
@@ -121,8 +144,14 @@ impl AuthFlow {
                 return true;
             }
         }
-        if self.config.is_some() && self.setup.is_some() {
+        if self.setup.is_some() && self.can_go_back() {
             self.setup = None;
+            if matches!(
+                self.state.as_str(),
+                "authorizationStateWaitTdlibParameters" | "authorizationStateWaitEncryptionKey"
+            ) {
+                self.restart = true;
+            }
             self.clear_message();
             true
         } else {
@@ -263,7 +292,10 @@ impl AuthFlow {
                 if self.setup.is_none() {
                     self.clear_message();
                 }
-                self.confirmation_link = auth["link"].as_str().map(str::to_owned);
+                self.confirmation_link = auth["link"]
+                    .as_str()
+                    .filter(|s| s.len() <= 4096)
+                    .map(str::to_owned);
                 self.detail = match state {
                     "authorizationStateWaitPhoneNumber" => {
                         "填写带国家区号的手机号，例如 +86 138…".into()
@@ -344,9 +376,16 @@ impl AuthFlow {
                     && matches!(message, "Wrong database encryption key" | "Wrong password")
                 {
                     self.begin_recovery();
+                    self.config = None;
                     self.message = "本地密钥不匹配，请重试；不知道密钥可选择重新登录。".into();
                     self.is_error = true;
                     return None;
+                }
+                if self.setup.is_some() {
+                    return None;
+                }
+                if self.prompt == Prompt::LastName {
+                    self.back();
                 }
                 self.message = match message {
                     "UPDATE_APP_TO_LOGIN" => {
@@ -432,6 +471,19 @@ impl AuthFlow {
         self.setup.is_some() || self.prompt != Prompt::None
     }
 
+    pub fn active_text_mut(&mut self) -> Option<(&mut String, &mut usize)> {
+        if let Some(form) = &mut self.setup {
+            if form.new_login {
+                return None;
+            }
+            let index = form.focused;
+            Some((form.field_mut(), &mut self.setup_cursors[index]))
+        } else if self.prompt != Prompt::None {
+            Some((&mut self.input, &mut self.cursor))
+        } else {
+            None
+        }
+    }
     pub fn clear_input(&mut self) {
         if let Some(form) = &mut self.setup {
             if !form.new_login {
@@ -445,6 +497,9 @@ impl AuthFlow {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.setup.is_none() && self.prompt == Prompt::None {
+            return;
+        }
         let text: String = text
             .chars()
             .filter(|c| !c.is_control())
@@ -475,6 +530,16 @@ impl AuthFlow {
     }
 
     pub fn key(&mut self, key: KeyCode) -> Option<Value> {
+        if key == KeyCode::F(5)
+            && self.setup.is_none()
+            && self.state == "authorizationStateWaitPhoneNumber"
+        {
+            return Some(json!({"@type":"requestQrCodeAuthentication","other_user_ids":[]}));
+        }
+        if key == KeyCode::Esc {
+            self.back();
+            return None;
+        }
         if let Some(form) = &mut self.setup {
             match key {
                 KeyCode::F(5) if form.recovering => self.choose_new_login(),
@@ -491,7 +556,9 @@ impl AuthFlow {
                 KeyCode::Enter => self.save_setup(),
                 key if !form.new_login => {
                     let index = form.focused;
-                    crate::text::edit(form.field_mut(), &mut self.setup_cursors[index], key);
+                    if crate::text::edit(form.field_mut(), &mut self.setup_cursors[index], key) {
+                        self.clear_message();
+                    }
                 }
                 _ => {}
             }
@@ -523,19 +590,21 @@ impl AuthFlow {
                         json!({"@type": "checkAuthenticationEmailCode", "code": {"@type": "emailAddressAuthenticationCode", "code": input.trim()}})
                     }
                     Prompt::FirstName => {
-                        self.first_name = input;
+                        self.first_name = input.trim().into();
                         self.prompt = Prompt::LastName;
                         self.message.clear();
                         return None;
                     }
                     Prompt::LastName => {
-                        json!({"@type": "registerUser", "first_name": self.first_name, "last_name": input, "disable_notification": false})
+                        json!({"@type": "registerUser", "first_name": self.first_name, "last_name": input.trim(),"@extra":"register", "disable_notification": false})
                     }
                     Prompt::None => unreachable!(),
                 });
             }
-            key if self.has_input() => {
-                crate::text::edit(&mut self.input, &mut self.cursor, key);
+            key if self.has_input()
+                && crate::text::edit(&mut self.input, &mut self.cursor, key) =>
+            {
+                self.clear_message();
             }
             _ => {}
         }
@@ -552,6 +621,48 @@ impl AuthFlow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn setup_cancel_restarts_deferred_auth_and_bad_key_disables_cancel() {
+        let mut auth = flow();
+        auth.config = Some(Config::fixture());
+        for state in [
+            "authorizationStateWaitTdlibParameters",
+            "authorizationStateWaitEncryptionKey",
+        ] {
+            auth.begin_setup();
+            assert!(auth.on_update(&json!({"@type":"updateAuthorizationState","authorization_state":{"@type":state}})).is_none());
+            assert!(auth.cancel_setup());
+            assert!(auth.take_restart());
+        }
+        auth.on_update(
+            &json!({"@type":"error","@extra":"database-key","message":"Wrong password"}),
+        );
+        assert!(auth.config.is_none());
+        assert!(auth.is_recovering());
+        assert_eq!(auth.setup.as_ref().unwrap().api_id, "123");
+        let notice = auth.message.clone();
+        auth.on_update(&json!({"@type":"error","message":"unrelated"}));
+        assert_eq!(auth.message, notice);
+    }
+    #[test]
+    fn registration_back_and_errors_restore_first_name() {
+        let mut auth = flow();
+        auth.on_update(&json!({"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateWaitRegistration"}}));
+        auth.input = " Ada ".into();
+        auth.key(KeyCode::Enter);
+        auth.key(KeyCode::Esc);
+        assert_eq!(auth.input, "Ada");
+        auth.key(KeyCode::Enter);
+        auth.input = " B ".into();
+        let request = auth.key(KeyCode::Enter).unwrap();
+        assert_eq!(request["last_name"], "B");
+        auth.on_update(&json!({"@type":"error","@extra":"register"}));
+        assert!(auth.prompt == Prompt::FirstName);
+        assert_eq!(auth.input, "Ada");
+        assert!(auth.is_error);
+        auth.key(KeyCode::Backspace);
+        assert!(!auth.is_error);
+    }
     use super::*;
 
     fn flow() -> AuthFlow {

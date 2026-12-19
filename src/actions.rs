@@ -28,10 +28,11 @@ fn text_content(text: Value) -> Value {
     })
 }
 
-pub fn send_text(chat_id: i64, text: String, reply_to: Option<i64>) -> Value {
+pub fn send_text(chat_id: i64, text: String, reply_to: Option<i64>, quote: Option<&str>) -> Value {
+    let quote=quote.map(|s|json!({"@type":"inputTextQuote","text":{"@type":"formattedText","text":s.chars().take(256).collect::<String>(),"entities":[]},"position":0}));
     let reply_to = reply_to.map(|message_id| {
         json!({"@type": "inputMessageReplyToMessage", "message_id": message_id,
-            "quote": null, "checklist_task_id": 0})
+            "quote": quote, "checklist_task_id": 0})
     });
     json!({
         "@type": "sendMessage", "chat_id": chat_id, "topic_id": null,
@@ -87,14 +88,65 @@ pub fn forward(from_chat_id: i64, message_id: i64, target_chat_id: i64) -> Value
 }
 
 pub fn forward_many(from_chat_id: i64, message_ids: Vec<i64>, target_chat_id: i64) -> Value {
+    forward_many_with_options(from_chat_id, message_ids, target_chat_id, false, false)
+}
+pub fn forward_many_with_options(
+    from_chat_id: i64,
+    message_ids: Vec<i64>,
+    target_chat_id: i64,
+    send_copy: bool,
+    remove_caption: bool,
+) -> Value {
     json!({
         "@type": "forwardMessages", "chat_id": target_chat_id,
         "topic_id": null, "from_chat_id": from_chat_id,
         "message_ids": message_ids, "options": null,
-        "send_copy": false, "remove_caption": false
+        "send_copy": send_copy || remove_caption, "remove_caption": remove_caption
     })
 }
 
+pub fn edit_caption(chat_id: i64, message_id: i64, text: &str, above: bool) -> Value {
+    json!({"@type":"editMessageCaption","chat_id":chat_id,"message_id":message_id,"caption":crate::markdown::formatted_text(text),"show_caption_above_media":above,"reply_markup":null})
+}
+pub fn pin_message(chat_id: i64, message_id: i64, disable_notification: bool) -> Value {
+    json!({"@type":"pinChatMessage","chat_id":chat_id,"message_id":message_id,"disable_notification":disable_notification,"only_for_self":false})
+}
+pub fn unpin_message(chat_id: i64, message_id: i64) -> Value {
+    json!({"@type":"unpinChatMessage","chat_id":chat_id,"message_id":message_id})
+}
+pub fn get_message_link(chat_id: i64, message_id: i64) -> Value {
+    json!({"@type":"getMessageLink","chat_id":chat_id,"message_id":message_id,"media_timestamp":0,"for_album":false,"in_message_thread":false,"@extra":"copy-message-link"})
+}
+pub fn set_poll_answer(chat: i64, message: i64, ids: Vec<usize>) -> Value {
+    json!({"@type":"setPollAnswer","chat_id":chat,"message_id":message,"option_ids":ids})
+}
+pub fn stop_poll(chat: i64, message: i64) -> Value {
+    json!({"@type":"stopPoll","chat_id":chat,"message_id":message,"reply_markup":null})
+}
+pub fn archive(chat: i64, archive: bool) -> Value {
+    json!({"@type":"addChatToList","chat_id":chat,"chat_list":{"@type":if archive{"chatListArchive"}else{"chatListMain"}}})
+}
+pub fn mark_unread(chat: i64, marked: bool) -> Value {
+    json!({"@type":"toggleChatIsMarkedAsUnread","chat_id":chat,"is_marked_as_unread":marked})
+}
+pub fn leave_chat(chat: i64) -> Value {
+    json!({"@type":"leaveChat","chat_id":chat})
+}
+pub fn join_chat(chat: i64) -> Value {
+    json!({"@type":"joinChat","chat_id":chat})
+}
+pub fn get_internal_link_type(link: &str) -> Value {
+    json!({"@type":"getInternalLinkType","link":link})
+}
+pub fn check_chat_invite_link(link: &str) -> Value {
+    json!({"@type":"checkChatInviteLink","invite_link":link})
+}
+pub fn join_chat_by_invite_link(link: &str) -> Value {
+    json!({"@type":"joinChatByInviteLink","invite_link":link})
+}
+pub fn block_user(user: i64, block: bool) -> Value {
+    json!({"@type":"setMessageSenderBlockList","sender_id":{"@type":"messageSenderUser","user_id":user},"block_list":block.then(||json!({"@type":"blockListMain"}))})
+}
 pub fn react(chat_id: i64, message_id: i64, emoji: String) -> Value {
     json!({
         "@type": "addMessageReaction", "chat_id": chat_id,
@@ -163,6 +215,9 @@ pub fn search_chats(query: String) -> Value {
     })
 }
 
+pub fn get_chat_message_by_date(chat_id: i64, unix_date: i32) -> Value {
+    json!({"@type":"getChatMessageByDate","chat_id":chat_id,"date":unix_date,"@extra":format!("date:{chat_id}")})
+}
 pub fn search(chat_id: i64, query: String) -> Value {
     json!({
         "@type": "searchChatMessages", "chat_id": chat_id,
@@ -183,7 +238,7 @@ pub fn download(file_id: i32) -> Value {
 pub fn resend(chat_id: i64, message_id: i64) -> Value {
     json!({"@type":"resendMessages", "chat_id":chat_id,
         "message_ids":[message_id], "paid_message_star_count":0,
-        "@extra":format!("resend:{chat_id}")})
+        "@extra":format!("resend:{chat_id}:{message_id}")})
 }
 
 pub fn recent_stickers() -> Value {
@@ -195,6 +250,9 @@ pub fn saved_animations() -> Value {
     json!({"@type": "getSavedAnimations", "@extra": "saved-animations"})
 }
 
+pub fn add_saved_animation(file_id: i32) -> Value {
+    json!({"@type":"addSavedAnimation","animation":{"@type":"inputFileId","id":file_id},"@extra":"refresh-saved-animations"})
+}
 pub fn remove_saved_animation(file_id: i32) -> Value {
     json!({
         "@type": "removeSavedAnimation",
@@ -234,10 +292,20 @@ pub fn send_animation(chat_id: i64, file_id: i32, width: i32, height: i32, durat
     })
 }
 
-pub fn view_messages(chat_id: i64, ids: Vec<i64>) -> Value {
+pub fn view_messages(
+    chat_id: i64,
+    ids: Vec<i64>,
+    scope: Option<crate::store::MessageScope>,
+) -> Value {
+    use crate::store::MessageScope;
+    let source = match scope {
+        Some(MessageScope::Forum(_)) => "messageSourceForumTopicHistory",
+        Some(MessageScope::Discussion(_)) => "messageSourceMessageThreadHistory",
+        None => "messageSourceChatHistory",
+    };
     json!({
         "@type": "viewMessages", "chat_id": chat_id,
-        "message_ids": ids, "source": {"@type":"messageSourceChatHistory"}, "force_read": false
+        "message_ids": ids, "source": {"@type":source}, "force_read": false
     })
 }
 
@@ -375,7 +443,7 @@ mod tests {
     #[test]
     fn sent_text_is_formatted_but_synced_drafts_keep_the_original_markup() {
         let input = "中文😀 **测试**";
-        let sent = send_text(7, input.into(), Some(11));
+        let sent = send_text(7, input.into(), Some(11), None);
         let text = &sent["input_message_content"]["text"];
         assert_eq!(sent["reply_to"]["message_id"], 11);
         assert_eq!(text["text"], "中文😀 测试");
@@ -389,7 +457,7 @@ mod tests {
 
     #[test]
     fn reply_and_forward_keep_source_and_target_ids() {
-        let reply = send_text(10, "你好".into(), Some(20));
+        let reply = send_text(10, "你好".into(), Some(20), None);
         assert_eq!(reply["chat_id"], 10);
         assert_eq!(reply["reply_to"]["message_id"], 20);
         assert_eq!(reply["input_message_content"]["text"]["text"], "你好");
