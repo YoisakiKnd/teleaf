@@ -173,9 +173,23 @@ Windows CI 在一次性桌面写入合成剪贴板，ConPTY 验证 CF_DIB 截图
 - `teleaf-0.3.3-linux-x86_64.tar.gz` SHA-256：`07266889da0360563b21a63aadb57bccd6213260eec61b0d4394c298528b519c`
 - `teleaf-0.3.3-windows-x86_64.zip` SHA-256：`2a037a77e8dc4af06ab8489a2055f9ba37a5f34ba22b9c27b52ab60c536eebb5`
 
+## 0.3.4 发布验证
+
+2026-11-27（北京时间）已发布 [v0.3.4](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.3.4)，标签对应 `6be06319df6f051a885bdbfa3d3688241efe29d7`。本版新增聊天时间线画面内动图实时渲染播放（有界 4 槽位 `InlinePool`、每槽 `<= 2 MiB` RGBA / 最多 36 帧、合计 `<= 8 MiB`、独立 Kitty 槽位 `34..=37`、支持 `SlicedProtocol` 滚动裁切，滚出画面/打开浮层/切换会话/终端失焦立即停播释放；`<= 6 MiB` 自动下载；跳过 `thumbnailFormatMpeg4`/`Webm`/`Tgs` 视频缩略图；macOS `ffmpeg` 探测兼容 Homebrew 路径）；贴纸面板升级为「贴纸 / GIF」面板（接入 `getSavedAnimations`、`inputMessageAnimation` 与 `removeSavedAnimation`，面板内仅当前高亮选中项下载并实时播放，未选中项保持静态缩略图）；并修复压缩图片放大查看变糊问题（压缩上限升至对齐 Telegram 高清规格的 `2560px`、`CatmullRom` 锐利重采样、JPEG 质量 `90`、`<= 1.5 MiB` JPEG 零转码透传，以及 `pending_preview_download` 补齐 `Photo` 原图下载），详见 `CHANGELOG.md`、`docs/USAGE.md` 与 `MEMORY_BUDGET.md`。
+
+[分支 CI 45933605358](https://github.com/YoisakiKnd/teleaf/actions/runs/45933605358)、[标签 CI 45933605329](https://github.com/YoisakiKnd/teleaf/actions/runs/45933605329) 与 [正式发布 45933605325](https://github.com/YoisakiKnd/teleaf/actions/runs/45933605325) 五个平台一次全部通过（`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、228 项本机全量单元测试含 `TERM=xterm-256color` 与 macOS 私有剪贴板测试、8 项打包测试、9 组 macOS PTY 回归、TDLib 1.8.61 加载及发布前内置凭据登录验证；Windows CI 通过 ConPTY 键鼠/剪贴板与原生 WinRT 通知回归）。
+
+已核对 `v0.3.4` Release 五个平台归档、GitHub 资产摘要、`SHA256SUMS`、`teleaf.rb`、`teleaf.json` 与 MIT 许可证元数据。Homebrew 分发在 `YoisakiKnd/homebrew-tap` 通过 [同步任务 45934778008](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/45934778008) 更新 `Formula/teleaf.rb`（提交 `ee3134b25c8e30f8cfce8024fe094e8f7d067492`）并通过全部四平台 [配方安装测试 45934796570](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/45934796570)；本机 macOS ARM64 另下载校验正式归档，`--version` 输出 `Teleaf 0.3.4`，`--check` 正常加载随包 `TDLib 1.8.61`。自有 Scoop 在 `YoisakiKnd/scoop-bucket` 通过 [同步任务 45934784447](https://github.com/YoisakiKnd/scoop-bucket/actions/runs/45934784447) 更新 `bucket/teleaf.json`（提交 `fa702cec402e2c9bfd0f12a71cc558256f87a72e`）。两份安装清单与 Release 附带文件逐字节一致，许可证均为 `MIT`。主仓库未重建有效 `Formula/teleaf.rb` 并保留 `tap_migrations.json`，未在 `Mythos-404/eimer` 创建或更新 PR。
+
+- `teleaf-0.3.4-macos-aarch64.tar.gz` SHA-256：`238e1c9c32131866e6f297b0c35a9792021fadea2a7826732ea33ea131bf3735`
+- `teleaf-0.3.4-macos-x86_64.tar.gz` SHA-256：`7813fc24e210de96355ef742c43e3192aa994cb2bbd76d69fc33fb3e04a33676`
+- `teleaf-0.3.4-linux-aarch64.tar.gz` SHA-256：`4fa1f4bdb878cbea0bd4bb666ac1205005ab984581fc5c714b4d6a71262cded0`
+- `teleaf-0.3.4-linux-x86_64.tar.gz` SHA-256：`ae0082937dd09fe398bd5663281871518db151b913f50e04f02154c957350a39`
+- `teleaf-0.3.4-windows-x86_64.zip` SHA-256：`c8b152b1adabf8024b2028c5a3438dec03e2494d76cdd4684eea8d2d1d8347a1`
+
 ## 用户安装
 
-[v0.3.3](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.3.3) 及安装清单已发布：
+[v0.3.4](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.3.4) 及安装清单已发布：
 
 ```sh
 brew tap YoisakiKnd/tap
