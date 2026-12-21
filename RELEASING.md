@@ -201,9 +201,23 @@ Windows CI 在一次性桌面写入合成剪贴板，ConPTY 验证 CF_DIB 截图
 - `teleaf-0.4.0-linux-x86_64.tar.gz` SHA-256：`743e0973c1ee3d8d0a0e712c1e08234ddd7e19d6926c934249bfedd58e456e08`
 - `teleaf-0.4.0-windows-x86_64.zip` SHA-256：`6ebf63ad6bd7e10e2b305e8e416a06327783bd60d2dfebb7ea4d1bf787dad7ef`
 
+## 0.4.1 发布验证
+
+2026-12-21（北京时间）已发布 [v0.4.1](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.4.1)，标签对应 `9cf49f3a659f788aedbd09f07fe66dbd52b79893`。本版修复 v0.4.0 贴纸/动图/图片排队下载误判失败回归（`observe_auto_download` 不再把排队中的 `is_downloading_active: false` 拉黑进 `failed_files`，切会话/重开贴纸面板/网络恢复自动清理临时失败集合）；贴纸选择器优先拉取 WebP 静态缩略图、新增有界 `custom_emojis` 缓存按需调用 `getCustomEmojiStickers` 将自定义 Emoji 回应中的 `✦` 解析为真实对应 Emoji，并在 `draw_line` 中对所有宽字符/Emoji 宽度差异启用 `ForcedWidth`；恢复宽敞输入框（空闲 3 行、输入默认 2 行正文共 4 行、最高 8 行），收窄左右侧栏并新增 `Ctrl+B` 与 `[◁]`/`[▷]` 侧栏折叠开关；同时加固 Windows 鼠标捕获初始化（显式启用 `ENABLE_VIRTUAL_TERMINAL_PROCESSING` 并在启动图形探测后补发并 flush 鼠标追踪序列），详见 `CHANGELOG.md`。
+
+[分支 CI 50741520636](https://github.com/YoisakiKnd/teleaf/actions/runs/50741520636)、[标签 CI 50741521069](https://github.com/YoisakiKnd/teleaf/actions/runs/50741521069) 与 [正式发布 50741521070](https://github.com/YoisakiKnd/teleaf/actions/runs/50741521070) 五个平台一次全部通过（`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、300 项单元测试、打包与 PTY 回归、随包 TDLib 1.8.61 加载及发布前内置凭据登录验证；Windows CI 通过 ConPTY 键鼠/剪贴板与原生通知回归）。
+
+已核对 `v0.4.1` Release 五个平台归档、GitHub 资产摘要、`SHA256SUMS`、`teleaf.rb`、`teleaf.json` 与 MIT 许可证元数据。Homebrew 分发在 `YoisakiKnd/homebrew-tap` 通过 [同步任务 50744369124](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/50744369124) 更新 `Formula/teleaf.rb`（提交 `a7647d2e3be89e3fc7a0946da1a772f3fe4fe34b`）并通过全部四平台 [配方安装测试 50744393806](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/50744393806)。自有 Scoop 在 `YoisakiKnd/scoop-bucket` 通过 [同步任务 50744378816](https://github.com/YoisakiKnd/scoop-bucket/actions/runs/50744378816) 更新 `bucket/teleaf.json`（提交 `e310235b221586b5203fa546cc90af062dc32af9`）。两份安装清单与 Release 附带文件逐字节一致，许可证均为 `MIT`。主仓库未重建有效 `Formula/teleaf.rb` 并保留 `tap_migrations.json`，未在 `Mythos-404/eimer` 创建或更新 PR。
+
+- `teleaf-0.4.1-macos-aarch64.tar.gz` SHA-256：`9a86ecd0b1e66e7cb6cf129da35ef8f38e487f4b89033ca56e03b6804f5f6a44`
+- `teleaf-0.4.1-macos-x86_64.tar.gz` SHA-256：`9c4e0fadd606585daf1b48fbaed153c3f3bec062bf81d92d16cd215e42d6fe39`
+- `teleaf-0.4.1-linux-aarch64.tar.gz` SHA-256：`7061f091cb8b126bf6bb88a537d5a10f721a9d3e3a8ca44ad839547ff18d4bc0`
+- `teleaf-0.4.1-linux-x86_64.tar.gz` SHA-256：`26132a6582f60b97c748faa24e94d0a5c823bbf1a914b35190b98afe9bca4eb7`
+- `teleaf-0.4.1-windows-x86_64.zip` SHA-256：`9aa14ff8e18b5c73c379ba77d0ad25f3d3ca4fc215565d196bf9d5f632a0a202`
+
 ## 用户安装
 
-[v0.4.0](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.4.0) 及安装清单已发布：
+[v0.4.1](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.4.1) 及安装清单已发布：
 
 ```sh
 brew tap YoisakiKnd/tap
