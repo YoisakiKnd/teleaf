@@ -166,7 +166,7 @@ pub(super) fn chat_list(
                 Action::QuickSwitch,
             );
         }
-        if area.width >= 26 {
+        if area.width >= 20 {
             frame.render_widget(
                 Block::new()
                     .borders(Borders::RIGHT)

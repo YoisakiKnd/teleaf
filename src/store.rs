@@ -887,6 +887,9 @@ pub struct Store {
     sender_names: HashMap<Sender, SenderMetadata>,
     recent_senders: VecDeque<Sender>,
     requested_senders: HashSet<Sender>,
+    custom_emojis: HashMap<i64, String>,
+    recent_custom_emojis: VecDeque<i64>,
+    requested_custom_emojis: HashSet<i64>,
 }
 
 impl Store {
@@ -1198,6 +1201,70 @@ impl Store {
 
     pub fn retry_sender(&mut self, sender: Sender) {
         self.requested_senders.remove(&sender);
+    }
+
+    pub fn custom_emoji(&self, id: i64) -> Option<&str> {
+        self.custom_emojis.get(&id).map(String::as_str)
+    }
+
+    pub fn save_custom_emoji(&mut self, id: i64, emoji: String) {
+        if id == 0 || emoji.is_empty() {
+            return;
+        }
+        if !self.custom_emojis.contains_key(&id) {
+            self.recent_custom_emojis.push_back(id);
+            while self.recent_custom_emojis.len() > 512 {
+                if let Some(old) = self.recent_custom_emojis.pop_front() {
+                    self.custom_emojis.remove(&old);
+                    self.requested_custom_emojis.remove(&old);
+                }
+            }
+        }
+        self.custom_emojis.insert(id, emoji);
+        self.requested_custom_emojis.remove(&id);
+    }
+
+    pub fn custom_emoji_request(&mut self, extra_ids: &[i64]) -> Option<(Vec<i64>, Value)> {
+        if self.requested_custom_emojis.len() >= 512 {
+            self.requested_custom_emojis.clear();
+        }
+        let mut ids = Vec::new();
+        let candidates = self
+            .messages
+            .iter()
+            .chain(&self.search_results)
+            .flat_map(|message| message.info.extras().reactions.iter())
+            .filter_map(|reaction| reaction.custom_emoji_id)
+            .chain(extra_ids.iter().copied());
+        for id in candidates {
+            if id != 0
+                && !self.custom_emojis.contains_key(&id)
+                && self.requested_custom_emojis.insert(id)
+            {
+                ids.push(id);
+                if ids.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        if ids.is_empty() {
+            return None;
+        }
+        let payload: Vec<String> = ids.iter().map(i64::to_string).collect();
+        Some((
+            ids,
+            serde_json::json!({
+                "@type": "getCustomEmojiStickers",
+                "custom_emoji_ids": payload,
+                "@extra": "custom-emoji-stickers"
+            }),
+        ))
+    }
+
+    pub fn retry_custom_emojis(&mut self, ids: &[i64]) {
+        for id in ids {
+            self.requested_custom_emojis.remove(id);
+        }
     }
 
     pub fn user_status(&self, id: i64) -> UserStatus {
@@ -2240,6 +2307,23 @@ impl Store {
             "file" => return self.update_file(update),
             "stickers" => {
                 let extra = update["@extra"].as_str().unwrap_or("");
+                if extra == "custom-emoji-stickers" {
+                    let mut updated = false;
+                    for sticker in update["stickers"].as_array().into_iter().flatten().take(64) {
+                        let id = integer(sticker.pointer("/full_type/custom_emoji_id"));
+                        let emoji = sticker
+                            .get("emoji")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        if id != 0
+                            && let Some(emoji) = emoji
+                        {
+                            self.save_custom_emoji(id, emoji.chars().take(32).collect());
+                            updated = true;
+                        }
+                    }
+                    return updated;
+                }
                 let items = || {
                     update["stickers"]
                         .as_array()
@@ -3200,7 +3284,13 @@ fn parse_sticker(value: &Value) -> Option<Sticker> {
             }),
         )
     } else if format == Some("stickerFormatWebp") {
-        (MediaKind::Sticker, file, None)
+        (
+            MediaKind::Sticker,
+            static_thumbnail(value)
+                .filter(|thumb| integer(thumb.get("id")) > 0)
+                .unwrap_or(file),
+            None,
+        )
     } else {
         (
             MediaKind::Sticker,

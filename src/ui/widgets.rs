@@ -305,8 +305,9 @@ pub(super) fn draw_line(frame: &mut Frame, area: Rect, line: &Line<'_>, base: St
             cell.set_symbol(if grapheme == "\t" { " " } else { grapheme })
                 .set_style(span_style);
             // Skip continuation cells even when replacing old text. A write
-            // into the second cell can erase the entire VS16 emoji.
-            if grapheme.contains('\u{fe0f}') {
+            // into the second cell can erase a wide emoji or VS16 sequence.
+            use ratatui::buffer::CellWidth;
+            if grapheme.contains('\u{fe0f}') || width != grapheme.cell_width() {
                 cell.set_diff_option(CellDiffOption::ForcedWidth(
                     std::num::NonZeroU16::new(width).unwrap(),
                 ));

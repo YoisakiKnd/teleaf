@@ -202,6 +202,7 @@ pub(crate) enum Action {
     CycleTheme,
     QuickSwitch,
     ChatInfo,
+    ToggleSidebar,
     ToggleMute,
     TogglePin,
     DismissPinBanner,
@@ -960,6 +961,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sidebar_toggle_and_custom_emoji_reactions_render() {
+        let mut app = fixture();
+        let area = Rect::new(0, 1, 110, 30);
+        assert_eq!(chat_column(&app, area).width, 110 - 27);
+        app.sidebar_hidden = true;
+        assert_eq!(chat_column(&app, area).width, 110);
+        app.show_chat_info = true;
+        let out = snapshot(&mut app, 120, 32);
+        assert!(out.contains("[▷]") && out.contains("会话详情"));
+        app.sidebar_hidden = false;
+        app.show_chat_info = false;
+
+        app.store.messages[0]
+            .info
+            .extras_mut()
+            .reactions
+            .push(crate::store::Reaction {
+                emoji: "✦".into(),
+                custom_emoji_id: Some(777),
+                count: 2,
+                chosen: false,
+            });
+        assert!(snapshot(&mut app, 110, 32).contains("✦ 2"));
+        let (ids, req) = app.store.custom_emoji_request(&[]).unwrap();
+        assert_eq!(ids, vec![777]);
+        assert_eq!(req["@type"], "getCustomEmojiStickers");
+        assert!(app.store.apply(&serde_json::json!({
+            "@type": "stickers",
+            "@extra": "custom-emoji-stickers",
+            "stickers": [{
+                "full_type": {"@type": "stickerFullTypeCustomEmoji", "custom_emoji_id": "777"},
+                "emoji": "🎉"
+            }]
+        })));
+        let rendered = snapshot(&mut app, 110, 32);
+        assert!(rendered.contains("🎉 2"));
+        assert!(!rendered.contains("✦ 2"));
+    }
+
+    #[test]
     fn compact_composer_and_shortcuts_follow_modal_context() {
         for (width, height) in [(80, 24), (120, 36)] {
             let mut app = fixture();
@@ -971,7 +1012,7 @@ pub(crate) mod tests {
                 .find(|(_, target)| *target == Target::Composer)
                 .unwrap()
                 .0;
-            assert_eq!(composer.height, 2);
+            assert_eq!(composer.height, 3);
             for action in [Action::Photo, Action::File, Action::Stickers] {
                 let rect = app
                     .hit_targets
@@ -999,6 +1040,10 @@ pub(crate) mod tests {
             }));
         }
         let mut app = fixture();
+        assert_eq!(composer_height(&app, 70, 12), 2);
+        app.input_mode = InputMode::Send;
+        assert_eq!(composer_height(&app, 70, 30), 4);
+        app.input_mode = InputMode::Off;
         app.proxy.open = true;
         assert!(shortcut_hint(&app, 40).contains("新增"));
         app.proxy.open = false;

@@ -132,24 +132,41 @@ pub(super) fn styled_message_line(
     Line::from(spans)
 }
 
+pub(super) fn sidebar_width(total: u16) -> u16 {
+    (total / 4).clamp(22, 28)
+}
+
 pub(super) fn chat_column(app: &App, area: Rect) -> Rect {
-    if area.width < 78 {
+    let wide = area.width >= 78;
+    let show_sidebar = wide && (!app.sidebar_hidden || app.store.active_chat.is_none());
+    let inline_info = app.show_chat_info && area.width >= 120 && app.store.active_chat.is_some();
+    if !show_sidebar && !inline_info {
         return area;
     }
-    let chat_w = (area.width / 3).clamp(26, 36);
-    if app.show_chat_info && area.width >= 120 {
+    if show_sidebar && inline_info {
         let column = Layout::horizontal([
-            Constraint::Length(chat_w),
+            Constraint::Length(sidebar_width(area.width)),
             Constraint::Min(1),
-            Constraint::Length(32),
+            Constraint::Length(28),
         ])
         .split(area)[1];
         Rect {
             width: column.width - 1,
             ..column
         }
+    } else if show_sidebar {
+        Layout::horizontal([
+            Constraint::Length(sidebar_width(area.width)),
+            Constraint::Min(1),
+        ])
+        .split(area)[1]
     } else {
-        Layout::horizontal([Constraint::Length(chat_w), Constraint::Min(1)]).split(area)[1]
+        let column =
+            Layout::horizontal([Constraint::Min(1), Constraint::Length(28)]).split(area)[0];
+        Rect {
+            width: column.width - 1,
+            ..column
+        }
     }
 }
 
@@ -157,20 +174,26 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
     let wide = area.width >= 78;
     let inline_info = app.show_chat_info && area.width >= 120 && app.store.active_chat.is_some();
     app.chat_info_modal = !inline_info;
-    let show_chat = wide || !app.focus_messages || app.store.active_chat.is_none();
-    let columns = if inline_info {
+    let show_chat = if wide {
+        !app.sidebar_hidden || !app.focus_messages || app.store.active_chat.is_none()
+    } else {
+        !app.focus_messages || app.store.active_chat.is_none()
+    };
+    let columns = if show_chat && wide && inline_info {
         Layout::horizontal([
-            Constraint::Length((area.width / 3).clamp(26, 36)),
+            Constraint::Length(sidebar_width(area.width)),
             Constraint::Min(1),
-            Constraint::Length(32),
+            Constraint::Length(28),
         ])
         .split(area)
-    } else if wide {
+    } else if show_chat && wide {
         Layout::horizontal([
-            Constraint::Length((area.width / 3).clamp(26, 36)),
+            Constraint::Length(sidebar_width(area.width)),
             Constraint::Min(1),
         ])
         .split(area)
+    } else if !show_chat && inline_info {
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(28)]).split(area)
     } else {
         Layout::horizontal([Constraint::Percentage(100), Constraint::Length(0)]).split(area)
     };
@@ -178,7 +201,11 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
         chat_list(frame, app, columns[0], !app.focus_messages, true);
     }
     if wide || !show_chat {
-        let message_area = if wide { columns[1] } else { columns[0] };
+        let message_area = if show_chat && wide {
+            columns[1]
+        } else {
+            columns[0]
+        };
         let chrome_width = message_area.width - u16::from(inline_info);
         let ch = composer_height(app, chrome_width, message_area.height);
         if inline_info {
@@ -246,6 +273,8 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             base_title
         };
+        let show_sidebar_btn = wide && chrome_width >= 34 && app.store.active_chat.is_some();
+        let sidebar_btn_w = if show_sidebar_btn { 4 } else { 0 };
         let show_topic_btn = rows[0].width >= 44 && is_forum && app.active_thread.is_none();
         let show_info_btn = rows[0].width >= 38 && app.store.active_chat.is_some();
         let show_search_btn = rows[0].width >= 26;
@@ -255,9 +284,10 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
                 + u16::from(show_info_btn)
                 + u16::from(show_topic_btn));
         let focused_timeline = app.focus_messages && app.input_mode == InputMode::Off;
-        let budget = usize::from(
-            chrome_width.saturating_sub(control_width + 1 + u16::from(focused_timeline) * 2),
-        );
+        let budget =
+            usize::from(chrome_width.saturating_sub(
+                sidebar_btn_w + control_width + 1 + u16::from(focused_timeline) * 2,
+            ));
         let prefix = if focused_timeline { "▸ " } else { "" };
         let title = if online_title && budget > 11 {
             Line::from(vec![
@@ -274,9 +304,15 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
             ))
         };
         let header = Rect::new(rows[0].x, rows[0].y, chrome_width, 1);
+        let title_rect = Rect::new(
+            header.x + sidebar_btn_w,
+            header.y,
+            header.width.saturating_sub(sidebar_btn_w),
+            1,
+        );
         draw_line(
             frame,
-            header,
+            title_rect,
             &title,
             palette()
                 .surface_base()
@@ -287,6 +323,15 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
                 })
                 .add_modifier(Modifier::BOLD),
         );
+        if show_sidebar_btn {
+            button(
+                frame,
+                app,
+                Rect::new(header.x, header.y, 4, 1),
+                if app.sidebar_hidden { "[▷]" } else { "[◁]" },
+                Action::ToggleSidebar,
+            );
+        }
         let search = app.input_mode == InputMode::Search;
         let inset = 1 + u16::from(search);
         let inner = Rect::new(
@@ -372,7 +417,7 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     if inline_info {
-        let col = columns[2];
+        let col = columns[columns.len() - 1];
         let inner = Rect::new(col.x, col.y + 1, col.width, col.height - 1);
         draw_line(
             frame,
@@ -383,7 +428,7 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
         button(
             frame,
             app,
-            Rect::new(columns[2].right().saturating_sub(5), columns[2].y, 3, 1),
+            Rect::new(col.right().saturating_sub(5), col.y, 3, 1),
             "[×]",
             Action::ChatInfo,
         );
@@ -1494,7 +1539,11 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 let mut rx = area.x + 2;
                 let max_x = area.x + 2 + width;
                 for (idx, r) in message.info.extras().reactions.iter().enumerate() {
-                    let pill = format!(" {} {} ", r.emoji, r.count);
+                    let emoji = r
+                        .custom_emoji_id
+                        .and_then(|id| app.store.custom_emoji(id))
+                        .unwrap_or(&r.emoji);
+                    let pill = format!(" {emoji} {} ", r.count);
                     let pw = text_width(pill.as_str()) as u16;
                     let left = message.info.extras().reactions.len() - idx;
                     let reserve = if left > 1 {

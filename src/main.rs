@@ -102,9 +102,13 @@ fn disable_mouse_capture(writer: &mut impl io::Write) -> io::Result<()> {
 
 fn enable_mouse_capture(writer: &mut impl io::Write) -> io::Result<()> {
     #[cfg(windows)]
-    execute!(writer, crossterm::event::EnableMouseCapture)?;
+    {
+        terminal::enable_console_vt_output();
+        execute!(writer, crossterm::event::EnableMouseCapture)?;
+    }
     // A single-mode terminal must receive the final enable AFTER disabling 1003.
-    execute!(writer, crossterm::style::Print(MOUSE_CAPTURE))
+    execute!(writer, crossterm::style::Print(MOUSE_CAPTURE))?;
+    writer.flush()
 }
 
 static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -218,6 +222,7 @@ struct App {
     presence_deadline: Option<Instant>,
     show_help: bool,
     show_settings: bool,
+    sidebar_hidden: bool,
     show_chat_info: bool,
     chat_info_modal: bool,
     info_scroll: u16,
@@ -346,6 +351,7 @@ impl App {
             presence_deadline: None,
             show_help: false,
             show_settings: false,
+            sidebar_hidden: false,
             show_chat_info: false,
             chat_info_modal: true,
             info_scroll: 0,
@@ -433,7 +439,7 @@ impl App {
         self.notifications.set_viewed(viewed);
     }
 
-    fn observe_auto_download(&mut self, file: &Value, response: bool) -> bool {
+    fn observe_auto_download(&mut self, file: &Value) -> bool {
         let Some(id) = file["id"].as_i64().and_then(|v| i32::try_from(v).ok()) else {
             return false;
         };
@@ -445,12 +451,11 @@ impl App {
         if !self.requested_files.contains(&id) {
             return false;
         }
-        // A tagged reply can itself report a failed start. An unsolicited
-        // partial snapshot may precede the first active update.
-        let stopped = local["is_downloading_active"] == false
-            && (response
-                || self.active_downloads.contains(&id)
-                || local["is_downloading_completed"] == false);
+        // Only treat a download as stopped after it actually became active, or
+        // when TDLib reports the file cannot be downloaded. Queued downloads
+        // commonly report is_downloading_active == false before starting.
+        let stopped =
+            local["is_downloading_active"] == false && self.active_downloads.contains(&id);
         if stopped || local["can_be_downloaded"] == false {
             self.active_downloads.remove(&id);
             self.requested_files.remove(&id);
@@ -522,6 +527,9 @@ impl App {
                 if self.last_update == "updateConnectionState" {
                     let connection = value.pointer("/state/@type").and_then(Value::as_str);
                     self.proxy_connection_state(connection.unwrap_or_default(), Instant::now());
+                    if connection == Some("connectionStateReady") {
+                        self.failed_files.clear();
+                    }
                     self.connection_label = match connection {
                         Some("connectionStateReady") => "在线",
                         Some("connectionStateUpdating") => "同步中",
@@ -535,9 +543,9 @@ impl App {
                 let media_changed = match self.last_update.as_str() {
                     "updateFile" => {
                         self.observe_large_file(&value["file"])
-                            | self.observe_auto_download(&value["file"], false)
+                            | self.observe_auto_download(&value["file"])
                     }
-                    "file" => self.observe_auto_download(&value, true),
+                    "file" => self.observe_auto_download(&value),
                     _ => false,
                 };
                 if self.last_update == "error" && value["@extra"].as_str() == Some("sender-name") {
@@ -883,6 +891,7 @@ impl App {
         self.selected_message = None;
         self.close_preview();
         self.media.switch_chat();
+        self.failed_files.clear();
         self.clear_message_search();
         self.show_topics = false;
         self.active_thread = None;
@@ -2816,6 +2825,11 @@ fn run(demo: bool) -> io::Result<()> {
         App::new()
     };
     app.demo = demo;
+    // Re-assert mouse capture after startup graphics queries (detect_picker)
+    // finish so ConPTY / host terminals keep mouse tracking active.
+    if app.mouse_enabled {
+        let _ = enable_mouse_capture(terminal.terminal.backend_mut());
+    }
     let mut dirty = true;
     let mut capture = true;
     let mut last_draw = None::<Instant>;
@@ -2850,6 +2864,19 @@ fn run(demo: bool) -> io::Result<()> {
             if !send_request(&mut app, &worker, request) {
                 app.store.retry_sender(sender);
             }
+        }
+        let extra_custom_emojis: Vec<i64> = app
+            .reaction_choices()
+            .into_iter()
+            .filter_map(|choice| match choice {
+                parity::ReactionChoice::Custom(id) => Some(id),
+                parity::ReactionChoice::Emoji(_) => None,
+            })
+            .collect();
+        if let Some((ids, request)) = app.store.custom_emoji_request(&extra_custom_emojis)
+            && !send_request(&mut app, &worker, request)
+        {
+            app.store.retry_custom_emojis(&ids);
         }
         if let Some(request) = app
             .pending_preview_download()
@@ -3054,6 +3081,7 @@ fn run(demo: bool) -> io::Result<()> {
                     {
                         if modifiers == KeyModifiers::CONTROL {
                             let action = match key.code {
+                                KeyCode::Char('b') => ui::Action::ToggleSidebar,
                                 KeyCode::Char('k') => ui::Action::QuickSwitch,
                                 KeyCode::Char('o') => ui::Action::File,
                                 KeyCode::Char('f')

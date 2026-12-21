@@ -66,6 +66,7 @@ impl App {
 pub fn open(app: &mut App, worker: &TdWorker) {
     app.close_overlays();
     app.multi_select.clear();
+    app.failed_files.clear();
     app.sticker_picker = true;
     app.focus_messages = true;
     app.sticker_cursor = 0;

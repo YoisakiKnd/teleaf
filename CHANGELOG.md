@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.4.1 · 2026-12-21
+
+- 修复 v0.4.0 贴纸 / 动图 / 图片排队下载误判失败回归：`observe_auto_download` 不再将 TDLib 异步排队返回的 `is_downloading_active: false` 直接拉黑进 `failed_files`，仅在不可下载、接口报错或已开始下载后异常中断时标记失败；切换会话、重开贴纸面板与网络恢复时自动清理临时失败集合。
+- 完善 Emoji 与贴纸体验：贴纸选择器对 WebP 贴纸优先拉取轻量静态缩略图加快加载；新增有界 `custom_emojis` 缓存并按需调用 `getCustomEmojiStickers`，将自定义 Emoji 回应与选择器中的 `✦` 解析为真实对应 Emoji；`draw_line` 对所有宽字符/Emoji 宽度差异启用 `ForcedWidth` 防止重绘残缺。
+- 优化聊天窗口与输入框空间：恢复常规高度下宽敞输入框（空闲 3 行、输入模式默认 2 行正文共 4 行，多行最高 8 行）；左侧会话栏收窄至 `(width / 4).clamp(22, 28)`、右侧详情栏收窄至 28 列，并新增 `Ctrl+B` 与聊天标题栏 `[◁]`/`[▷]` 侧栏折叠开关，一键全宽看消息。
+- 加固 Windows 终端鼠标捕获初始化：启用鼠标捕获前显式开启 `STD_OUTPUT_HANDLE` 的 `ENABLE_VIRTUAL_TERMINAL_PROCESSING`，并在启动图形能力探测完成后重新补发并 flush 鼠标追踪序列。
+
 ## 0.4.0 · 2026-12-19
 
 - 重构前端架构与视觉排版：将 `src/ui.rs` 拆分为 8 个高内聚模块（`src/ui/{mod,widgets,chrome,chat_list,timeline,composer,media,modals}.rs`），以统一 `ActiveOverlay` 调度替代 16 个平铺弹窗标志，加入宽字符边界清洗与 `draw_line` 单元选项重置，彻底消除弹窗边框撕裂、按钮重叠、浮层残边与窄屏键盘穿透；改用共享单线分割、两态自适应输入框与顶部内联搜索条（`80×24` 有效消息视口增至 19 行），新增连续同发送者消息分组、左侧语义色条与群聊 6 色稳态配色、零抖动选中态、显式剧透切换与行级文本命中优化。

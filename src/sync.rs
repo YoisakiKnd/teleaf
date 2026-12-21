@@ -2304,7 +2304,7 @@ mod tests {
             let local = match id {
                 1 => json!({"is_downloading_completed":true}),
                 2 => json!({"can_be_downloaded":false}),
-                _ => json!({"is_downloading_active":false}),
+                _ => json!({"is_downloading_active":false,"is_downloading_completed":false}),
             };
             let mut file = json!({"@type":"file","id":id,"local":local});
             if id == 3 {
@@ -2313,7 +2313,16 @@ mod tests {
                 file = json!({"@type":"updateFile","file":file});
             }
             app.apply(TdEvent::Update(file));
-            assert_eq!(app.failed_files.contains(&id), id != 1);
+            if id == 4 {
+                // Queued download response (is_downloading_active: false before starting)
+                // must NOT be marked failed; it completes once TDLib delivers the file.
+                assert!(!app.failed_files.contains(&id));
+                assert!(app.requested_files.contains(&id));
+                app.apply(TdEvent::Update(json!({"@type":"updateFile","file":{"id":id,"local":{"is_downloading_completed":true,"path":"/sticker.webp"}}})));
+                assert!(!app.failed_files.contains(&id));
+            } else {
+                assert_eq!(app.failed_files.contains(&id), id != 1);
+            }
         }
         assert!(app.requested_files.is_empty());
     }

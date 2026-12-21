@@ -32,6 +32,24 @@ pub fn disable_console_mouse() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn enable_console_vt_output() {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        SetConsoleMode,
+    };
+    let mut mode = 0;
+    // SAFETY: stdout handle is borrowed, and mode is writable.
+    unsafe {
+        let output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if GetConsoleMode(output, &mut mode) != 0
+            && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0
+        {
+            let _ = SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+}
+
 pub fn sync_output() -> bool {
     std::env::var("TG_SYNC_OUTPUT").as_deref() != Ok("0")
 }

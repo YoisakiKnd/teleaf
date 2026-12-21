@@ -10,14 +10,16 @@ fn bottom_input(app: &App) -> (InputMode, &str, usize) {
 
 pub(super) fn composer_height(app: &App, column_width: u16, column_height: u16) -> u16 {
     let (mode, value, _) = bottom_input(app);
-    if !app.multi_select.is_empty()
-        || matches!(mode, InputMode::React(_))
-        || (mode == InputMode::Off && value.is_empty())
-    {
+    if !app.multi_select.is_empty() || matches!(mode, InputMode::React(_)) {
         return 2;
     }
-    let rows = text::row_count(value, usize::from(column_width.saturating_sub(1)).max(1));
-    (2 + rows).clamp(3, usize::from(column_height.saturating_sub(5).clamp(3, 6))) as u16
+    if mode == InputMode::Off && value.is_empty() {
+        return if column_height >= 16 { 3 } else { 2 };
+    }
+    let min_rows = if column_height >= 16 { 2 } else { 1 };
+    let rows =
+        text::row_count(value, usize::from(column_width.saturating_sub(1)).max(1)).max(min_rows);
+    (2 + rows).clamp(3, usize::from(column_height.saturating_sub(5).clamp(3, 8))) as u16
 }
 
 fn input_field(frame: &mut Frame, app: &mut App, area: Rect, hint: &str) {
@@ -73,10 +75,9 @@ fn reactions(frame: &mut Frame, app: &mut App, area: Rect) {
         .take(8)
         .enumerate()
     {
-        let emoji = if matches!(reaction, crate::parity::ReactionChoice::Custom(_)) {
-            "✦"
-        } else {
-            reaction.label()
+        let emoji = match reaction {
+            crate::parity::ReactionChoice::Custom(id) => app.store.custom_emoji(*id).unwrap_or("✦"),
+            _ => reaction.label(),
         };
         let label = format!("{}{}", idx + 1, emoji);
         let width = text_width(&label) as u16;
@@ -262,15 +263,20 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             "点击写消息 · i"
         };
-        draw_line(
-            frame,
-            Rect {
-                width: area.width - 12,
-                ..tools
-            },
-            &muted(hint),
-            palette().surface_base(),
-        );
+        if area.height >= 3 {
+            let prompt = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+            draw_line(frame, prompt, &muted(hint), palette().base());
+        } else {
+            draw_line(
+                frame,
+                Rect {
+                    width: area.width.saturating_sub(12),
+                    ..tools
+                },
+                &muted(hint),
+                palette().surface_base(),
+            );
+        }
     } else {
         let rows = text::rows(value, usize::from(area.width - 1));
         let current = rows
@@ -375,9 +381,9 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
             Action::Cancel,
         );
     } else {
-        let compact = idle;
+        let compact = idle && area.height < 3;
         let w = if compact { 4 } else { 7 };
-        let start = if idle { tools.right() - 12 } else { tools.x };
+        let start = if compact { tools.right() - 12 } else { tools.x };
         let labels = if compact {
             ["[图]", "[件]", "[贴]"]
         } else {

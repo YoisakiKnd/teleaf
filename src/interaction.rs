@@ -689,6 +689,14 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 ..Default::default()
             });
         }
+        Action::ToggleSidebar => {
+            if app.store.active_chat.is_some() {
+                app.sidebar_hidden = !app.sidebar_hidden;
+                if app.sidebar_hidden {
+                    app.focus_messages = true;
+                }
+            }
+        }
         Action::ToggleNotifications => {
             app.notifications.toggle();
             app.persist(crate::config::Preferences {
