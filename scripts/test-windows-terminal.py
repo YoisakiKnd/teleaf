@@ -81,6 +81,10 @@ class Terminal:
 def toggle_mouse_off(terminal, ready=False):
     terminal.send('\x1bOS')  # F4's SS3 encoding, accepted by the ConPTY input parser.
     terminal.wait('设置与连接')
+    if ready:
+        # The demo header appears before authorizationStateReady. Until Logout
+        # joins the focus order, three reverse tabs select Theme instead of Mouse.
+        terminal.wait('退出登录')
     # Back past Logout (when ready) and Notifications to Mouse.
     terminal.send('\x1b[Z' * (3 if ready else 2) + '\r')
     terminal.wait('鼠标：关')
@@ -212,7 +216,8 @@ for demo, protocol in [(False, 'halfblocks'), (True, 'auto'), (True, 'sixel')]:
         terminal = Terminal(directory, demo, protocol)
         try:
             terminal.wait('离线演示' if demo else 'API ID')
-            terminal.read(.5)
+            if demo:
+                terminal.wait('产品讨论')
             toggle_mouse_off(terminal, ready=demo)
             if demo:
                 terminal.send('\r')
