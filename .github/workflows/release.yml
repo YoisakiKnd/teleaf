@@ -3,11 +3,18 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Optional: publish a new prerelease from main after verification (e.g. v0.5.0-beta.2). Leave empty to build only.'
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
   native:
     uses: ./.github/workflows/native-preview.yml
+    with:
+      release_build: ${{ github.event_name == 'push' || inputs.prerelease != '' }}
     secrets:
       TELEAF_APP_API_ID: ${{ secrets.TELEAF_APP_API_ID }}
       TELEAF_APP_API_HASH: ${{ secrets.TELEAF_APP_API_HASH }}
@@ -42,7 +49,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y patchelf libc++1-18 libc++abi1-18 libssl3t64
       - name: macOS runtime dependencies
         if: runner.os == 'macOS'
-        run: brew install openssl@3
+        run: brew list --versions openssl@3 || brew install openssl@3
       - name: Check, build and package
         shell: bash
         env:
@@ -74,9 +81,11 @@ jobs:
           path: target/dist/*
           if-no-files-found: error
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.ref == 'refs/heads/main' && inputs.prerelease != '')
     needs: [build, native]
     runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ inputs.prerelease || github.ref_name }}
     permissions:
       contents: write
     steps:
@@ -84,17 +93,21 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+      - name: Check release version and reject existing manual tags
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$RELEASE_TAG" == "v$version" ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$version" == *-* ]] || exit 1
+            if git show-ref --quiet --verify "refs/tags/$RELEASE_TAG"; then exit 1; fi
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: target/dist
           merge-multiple: true
       - name: Verify bundled application login before publication
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: python3 scripts/verify-bundled-release.py --version "${RELEASE_TAG#v}"
       - name: Generate package manifests from release assets
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           (cd target/dist && sha256sum --check *.sha256)
           python3 scripts/generate-packages.py --native --repository "$GITHUB_REPOSITORY" --version "${RELEASE_TAG#v}" --assets target/dist --output target/packages
@@ -103,10 +116,12 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          args=()
+          args=(--verify-tag)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            args=(--target "$GITHUB_SHA")
+          fi
           if [[ "$RELEASE_TAG" == *-* ]]; then args+=(--prerelease); fi
           awk -v version="${RELEASE_TAG#v}" '/^## / { if (found) exit; found=($2 == version); next } found' CHANGELOG.md > release-notes.md
           grep -q '[^[:space:]]' release-notes.md
-          gh release create "$RELEASE_TAG" target/dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "Teleaf $RELEASE_TAG" --notes-file release-notes.md "${args[@]}"
+          gh release create "$RELEASE_TAG" target/dist/* --repo "$GITHUB_REPOSITORY" --title "Teleaf $RELEASE_TAG" --notes-file release-notes.md "${args[@]}"

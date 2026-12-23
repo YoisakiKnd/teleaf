@@ -4,7 +4,7 @@
 
 支持鼠标、聊天文件夹、聊天内图片和贴纸预览，以及 macOS、Linux、Windows 桌面通知。仍在开发中，适合日常文字聊天和文件收发。
 
-[桌面公测版](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0-beta.1) · [终端稳定版](https://github.com/YoisakiKnd/teleaf/releases/latest) · [使用指南](docs/USAGE.md) · [终端配置](docs/CONFIGURATION.md) · [更新记录](CHANGELOG.md)
+[桌面公测版](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0-beta.2) · [终端稳定版](https://github.com/YoisakiKnd/teleaf/releases/latest) · [使用指南](docs/USAGE.md) · [终端配置](docs/CONFIGURATION.md) · [更新记录](CHANGELOG.md)
 
 ## 原生桌面版 · Beta
 

@@ -232,11 +232,10 @@ pub fn test_image() -> TemporaryImage {
     stage_image(1, 1, &[255, 0, 0, 255]).unwrap()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_private_pasteboard_reads_images_files_and_text_without_touching_user_clipboard() {
         let source = test_image();

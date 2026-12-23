@@ -2,6 +2,10 @@ name: Native desktop preview
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release_build:
+        type: boolean
+        required: true
     secrets:
       TELEAF_APP_API_ID:
         required: true
@@ -32,7 +36,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev patchelf libc++1-18 libc++abi1-18 libssl3t64 xvfb xauth xdotool xterm i3-wm dbus-x11 fonts-noto-cjk
       - if: runner.os == 'macOS'
-        run: brew install openssl@3
+        run: brew list --versions openssl@3 || brew install openssl@3
       - name: Test desktop GUI and packaging
         shell: bash
         run: |
@@ -44,10 +48,11 @@ jobs:
       - name: Build and verify the desktop archive
         shell: bash
         env:
-          TELEAF_APP_API_ID: ${{ github.event_name == 'push' && secrets.TELEAF_APP_API_ID || '' }}
-          TELEAF_APP_API_HASH: ${{ github.event_name == 'push' && secrets.TELEAF_APP_API_HASH || '' }}
+          RELEASE_BUILD: ${{ inputs.release_build }}
+          TELEAF_APP_API_ID: ${{ inputs.release_build && secrets.TELEAF_APP_API_ID || '' }}
+          TELEAF_APP_API_HASH: ${{ inputs.release_build && secrets.TELEAF_APP_API_HASH || '' }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == push && ( -z "$TELEAF_APP_API_ID" || -z "$TELEAF_APP_API_HASH" ) ]]; then
+          if [[ "$RELEASE_BUILD" == true && ( -z "$TELEAF_APP_API_ID" || -z "$TELEAF_APP_API_HASH" ) ]]; then
             echo '::error::Missing application credentials for desktop release.'
             exit 1
           fi

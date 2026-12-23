@@ -8,6 +8,8 @@
 
 标签触发的 **Release packages** 同时构建终端版并调用 **Native desktop preview** 构建图形版。两组各五个平台的产物全部成功后，核验运行库、凭据、SHA-256 与版本，发布到同一个 Release。标签构建为两个前端注入项目凭据；独立手动预演不注入图形版凭据。包管理器清单仍只指向终端版，预发布不替换稳定版。发布前同步三个 Cargo 包版本、Cargo.lock 与 nsh.json，在 CHANGELOG.md 新建对应版本章节作为发布说明。
 
+**公测版先验证后打标签**：在 main 上手动运行 **Release packages**，将 `prerelease` 填为与 Cargo 版本匹配且尚不存在的预发布标签，例如 `v0.5.0-beta.2`。与标签构建一样，两个前端都使用项目应用凭据。所有平台通过校验后才创建标签和 GitHub Pre-release。留空只生成 Actions artifacts。此入口不能发布稳定版。
+
 ### 原生桌面预演（不发布）
 
 手动运行 **Native desktop preview**，在 Linux、macOS（各 x64 / ARM64）和 Windows x64 原生构建机上测试并打包图形版。仅上传 Actions artifacts，不打标签、不使用项目 API Secrets、不更新稳定版、Homebrew 或 Scoop。版本读取自 `crates/teleaf-nsh/Cargo.toml`，并与 `nsh.json` 保持一致。预览包带 `teleaf-nsh-preview-` 前缀，现有 TUI 发布包名称不变。
@@ -32,7 +34,7 @@ Telegram 官网注册错误仍需在官网解决；已有应用无需再次创�
 ### 打包与同步
 
 1. 使用 `YoisakiKnd/teleaf` 仓库，将当前源码连同 `.github/`、`packaging/` 和 `scripts/` 推送到默认分支。`target/`、本地账号数据和 `.env` 不提交。
-2. 在 Actions 页面手动运行 **Release packages**，先检查五个平台能否构建和加载 TDLib。手动运行只生成 Actions artifacts，不发布 Release 或修改包清单。
+2. 在 Actions 页面手动运行 **Release packages**，留空 `prerelease`，先检查五个平台能否构建和加载 TDLib，不发布 Release 或修改包清单。
 3. 确认 `Cargo.toml` 的版本后，推送对应标签，例如 `v0.1.6`。标签必须与 Cargo 版本完全一致。
 4. 标签触发构建、运行库打包和加载检查；全部成功后创建 GitHub Release，发布各平台压缩包、SHA-256、Homebrew 配方和 Scoop 清单。
 5. [homebrew-tap](https://github.com/YoisakiKnd/homebrew-tap) 每小时读取主仓库最新稳定 Release，核对四个平台的 URL、`SHA256SUMS`、GitHub 资产摘要、版本和 MIT 元数据，将随包 `teleaf.rb` 同步为 `Formula/teleaf.rb`；更新后在 macOS / Linux、ARM64 / x64 上运行 Homebrew 安装和测试。[scoop-bucket](https://github.com/YoisakiKnd/scoop-bucket) 同样每小时核验 Windows 安装包并同步 Release 附带的 `teleaf.json`。主仓库不再保留有效配方，也不再由发布任务写回 `Formula/`；保留 `tap_migrations.json` 供旧 tap 用户迁移。
