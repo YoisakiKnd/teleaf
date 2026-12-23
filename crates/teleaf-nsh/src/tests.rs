@@ -647,9 +647,15 @@ fn native_paste_files_and_screenshot() -> Result<(), String> {
         a.wait_for("1 / 10 项")?;
         a.press("dismiss")?;
         event.files.clear();
+        // Match the native clipboard's file:///C:/... URI, not file://C:\...
+        // (which would treat the drive as a remote authority).
+        let dir = env!("CARGO_MANIFEST_DIR")
+            .replace('\\', "/")
+            .replace('%', "%25")
+            .replace(' ', "%20");
         event
             .uris
-            .push(format!("file://{}/nsh.json", env!("CARGO_MANIFEST_DIR")));
+            .push(format!("file:///{}/nsh.json", dir.trim_start_matches('/')));
         a.paste("composer", &event)?;
         a.wait_for("nsh.json")
     })
