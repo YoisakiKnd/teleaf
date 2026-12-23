@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -124,6 +125,13 @@ with tempfile.TemporaryDirectory() as folder:
             self.assertEqual(value['architecture']['64bit']['hash'], checksum(folder / 'teleaf-0.1.0-windows-x86_64.zip'))
             self.assertIn('example/teleaf/releases/download/v0.1.0/', value['architecture']['64bit']['url'])
             self.assertEqual(len((folder / 'SHA256SUMS').read_text().splitlines()), 5)
+            with self.assertRaises(FileNotFoundError):
+                packages.generate('example/teleaf', '0.1.0', folder, folder / 'generated', native=True)
+            for archive in folder.glob('teleaf-0.1.0-*'):
+                archive.with_name(archive.name.replace('teleaf-', 'teleaf-nsh-preview-', 1)).write_bytes(b'gui')
+            packages.generate('example/teleaf', '0.1.0', folder, folder / 'generated', native=True)
+            self.assertEqual(len((folder / 'SHA256SUMS').read_text().splitlines()), 10)
+            self.assertEqual(json.loads(manifest.read_text()), value)
             self.assertIn('libexec.install', formula.read_text())
             self.assertEqual(formula.read_text().count('sha256 "'), 4)
             if shutil.which('ruby'):
@@ -155,6 +163,44 @@ with tempfile.TemporaryDirectory() as folder:
                 self.assertIn('teleaf', names)
                 self.assertIn('tdlib/libtdjson.dylib', names)
                 self.assertFalse(any('.app/' in name for name in names))
+
+    def test_native_preview_is_separate_and_relocatable(self):
+        metadata = json.loads((ROOT / 'crates/teleaf-nsh/nsh.json').read_text(encoding='utf-8'))
+        version = metadata['version']
+        for platform, library in [('macos-aarch64', 'libtdjson.dylib'),
+                                  ('linux-x86_64', 'libtdjson.so'), ('windows-x86_64', 'tdjson.dll')]:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
+                folder = Path(folder)
+                binary = folder / 'sample'
+                binary.write_bytes(b'GUI')
+
+                def install_fixture(runtime, *_args, **_kwargs):
+                    runtime.mkdir()
+                    (runtime / library).write_bytes(b'runtime')
+
+                replacements = dict(current_platform=lambda: platform, install=install_fixture,
+                                    macos_dependencies=lambda _: None, linux_dependencies=lambda _: None,
+                                    windows_crt=lambda _: None)
+                with patch.multiple(release, **replacements), patch.object(release.subprocess, 'run') as run:
+                    archive = release.package(binary, platform, version, folder, native=True)
+                self.assertTrue(archive.name.startswith(f'teleaf-nsh-preview-{version}-{platform}.'))
+                self.assertEqual(archive.with_name(archive.name + '.sha256').read_text().split()[0], checksum(archive))
+                unpacked = folder / 'unpacked'
+                shutil.unpack_archive(archive, unpacked)
+                self.assertTrue((unpacked / 'LICENSE').is_file())
+                self.assertTrue((unpacked / 'LICENSES/TDLib-LICENSE.txt').is_file())
+                bindir = unpacked
+                if platform.startswith('macos-'):
+                    contents = unpacked / 'Teleaf.app/Contents'
+                    info = plistlib.loads((contents / 'Info.plist').read_bytes())
+                    self.assertEqual(info['CFBundleIdentifier'], metadata['id'])
+                    self.assertEqual(info['CFBundleExecutable'], 'teleaf-nsh')
+                    bindir = contents / 'MacOS'
+                program = 'teleaf-nsh.exe' if platform.startswith('windows-') else 'teleaf-nsh'
+                self.assertEqual((bindir / program).read_bytes(), b'GUI')
+                self.assertEqual((bindir / 'tdlib' / library).read_bytes(), b'runtime')
+                checked, arg = run.call_args.args[0]
+                self.assertEqual((Path(checked).name, arg), (program, '--check'))
 
     def test_archive_keeps_runtime_next_to_executable(self):
         with tempfile.TemporaryDirectory() as folder:

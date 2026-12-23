@@ -1,10 +1,16 @@
 # Teleaf
 
-**在终端里使用 Telegram。**
+**轻量的 Telegram 客户端，提供原生桌面版和终端版。**
 
 支持鼠标、聊天文件夹、聊天内图片和贴纸预览，以及 macOS、Linux、Windows 桌面通知。仍在开发中，适合日常文字聊天和文件收发。
 
-[下载](https://github.com/YoisakiKnd/teleaf/releases/latest) · [使用指南](docs/USAGE.md) · [终端配置](docs/CONFIGURATION.md) · [更新记录](CHANGELOG.md)
+[桌面公测版](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0-beta.1) · [终端稳定版](https://github.com/YoisakiKnd/teleaf/releases/latest) · [使用指南](docs/USAGE.md) · [终端配置](docs/CONFIGURATION.md) · [更新记录](CHANGELOG.md)
+
+## 原生桌面版 · Beta
+
+下载 `teleaf-nsh-preview-` 开头的压缩包，核对 `SHA256SUMS` 后完整解压。macOS 15+ 打开 `Teleaf.app`（临时签名，未经公证），Windows x64 运行 `teleaf-nsh.exe`，Linux 运行 `./teleaf-nsh`（GTK 4.14+）。桌面版支持自适应分栏、图片浏览、贴纸与 GIF、通知隐私和代理设置。详见[桌面版指南](crates/teleaf-nsh/README.md)。
+
+使用 `--demo` 可离线体验。两个前端共享账号目录，不可同时打开同一账号目录。建议先备份，或用 `TG_DATA_DIR` 指向新的绝对路径进行隔离测试。下方包管理器安装方式与操作说明针对终端版。
 
 ## 功能
 
@@ -14,7 +20,7 @@
 - **桌面通知**：遵循 Telegram 通知和静音设置，支持同组替换及已读撤回。
 - **按需加载**：只准备可见媒体，限制缓存与队列；界面有变化时才重绘。
 
-## 安装
+## 安装终端版
 
 ### macOS / Linux · Homebrew
 

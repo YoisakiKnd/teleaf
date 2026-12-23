@@ -200,7 +200,12 @@ mod tests {
         );
         assert_eq!(selected_text(&app).unwrap(), Some("👨‍👩‍👧‍👦".into()));
         assert!(remove_from_draft(&mut app));
-        crate::text::insert(&mut app.draft, &mut app.draft_cursor, "好", 262144);
+        crate::text::insert(
+            &mut app.core.draft,
+            &mut app.core.draft_cursor,
+            "好",
+            262144,
+        );
         assert_eq!(app.draft, "hello e\u{301} 好 中文");
     }
 }

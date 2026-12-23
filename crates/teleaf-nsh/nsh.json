@@ -1,0 +1,9 @@
+{
+  "name": "Teleaf",
+  "id": "com.yoisakiknd.teleaf",
+  "version": "0.5.0-beta.1",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "appearance": "system"
+}

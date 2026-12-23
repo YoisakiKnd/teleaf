@@ -1,0 +1,72 @@
+name: Native desktop preview
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      TELEAF_APP_API_ID:
+        required: true
+      TELEAF_APP_API_HASH:
+        required: true
+permissions:
+  contents: read
+jobs:
+  preview:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: GTK 4, TDLib and tiling smoke test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev patchelf libc++1-18 libc++abi1-18 libssl3t64 xvfb xauth xdotool xterm i3-wm dbus-x11 fonts-noto-cjk
+      - if: runner.os == 'macOS'
+        run: brew install openssl@3
+      - name: Test desktop GUI and packaging
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p teleaf-nsh --all-targets -- -D warnings
+          cargo test --locked -p teleaf-nsh -- --nocapture 2>&1 | tee native-tests.log
+          if grep -Fq 'panicked at' native-tests.log; then exit 1; fi
+          python scripts/test-packaging.py
+      - name: Build and verify the desktop archive
+        shell: bash
+        env:
+          TELEAF_APP_API_ID: ${{ github.event_name == 'push' && secrets.TELEAF_APP_API_ID || '' }}
+          TELEAF_APP_API_HASH: ${{ github.event_name == 'push' && secrets.TELEAF_APP_API_HASH || '' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && ( -z "$TELEAF_APP_API_ID" || -z "$TELEAF_APP_API_HASH" ) ]]; then
+            echo '::error::Missing application credentials for desktop release.'
+            exit 1
+          fi
+          cargo build --locked --release -p teleaf-nsh
+          version=$(python -c 'import tomllib; print(tomllib.load(open("crates/teleaf-nsh/Cargo.toml", "rb"))["package"]["version"])')
+          binary=target/release/teleaf-nsh
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
+          python scripts/package-release.py --native --binary "$binary" --version "$version" --output target/native-preview
+      - name: Exercise the unpacked GTK application under i3
+        if: runner.os == 'Linux'
+        run: |
+          cd target/native-preview
+          sha256sum -c *.sha256
+          unpacked=$(mktemp -d)
+          tar -xzf *.tar.gz -C "$unpacked"
+          "$unpacked/teleaf-nsh" --check
+          bash ../../scripts/test-native-i3.sh "$unpacked/teleaf-nsh"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-preview-${{ matrix.runner }}
+          path: target/native-preview/*
+          if-no-files-found: error

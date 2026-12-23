@@ -1,74 +1,19 @@
 //! Decode and encode only requested images, off the UI thread.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-use std::thread;
-use std::time::{Duration, Instant};
-
-use image::ImageDecoder;
 use ratatui::layout::Size;
 use ratatui_image::Resize;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::sliced::SlicedProtocol;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+pub use teleaf_core::media::View;
+use teleaf_core::media::{
+    DecodeJob, DecodeOutcome, DecodeProfile, DecodedImage, ImageDecoderPool, ImageKey as Key,
+    NATIVE_PIXELS, SubmitError,
+};
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub struct View {
-    pub zoom: u16,
-    pub x: u16,
-    pub y: u16,
-    pub inline: bool,
-    pub preview: bool,
-}
-impl Default for View {
-    fn default() -> Self {
-        Self {
-            zoom: 100,
-            x: 500,
-            y: 500,
-            inline: false,
-            preview: false,
-        }
-    }
-}
-impl View {
-    pub fn step(&mut self, direction: isize) -> bool {
-        const LEVELS: [u16; 5] = [100, 150, 200, 300, 400];
-        let before = *self;
-        let current = LEVELS.iter().position(|z| *z == self.zoom).unwrap_or(0);
-        self.zoom = LEVELS[current
-            .saturating_add_signed(direction)
-            .min(LEVELS.len() - 1)];
-        if self.zoom == 100 {
-            self.x = 500;
-            self.y = 500;
-        }
-        before != *self
-    }
-}
-type Key = (i32, u16, u16, View);
-struct DecodedImage {
-    file_id: i32,
-    path: String,
-    image: image::DynamicImage,
-    cropped_view: Option<View>,
-    preview: bool,
-}
-type Decoded = VecDeque<DecodedImage>;
-const DECODED_BUDGET: usize = 8 * 1024 * 1024;
-const NATIVE_PIXELS: u64 = 1_500_000;
-const SOURCE_EDGE: u32 = 32_768;
-
-struct Job {
-    key: Key,
-    path: String,
-    kitty_id: u32,
-}
+type Job = DecodeJob<u32>;
 
 enum Encoded {
     Regular(Protocol, usize),
@@ -98,49 +43,6 @@ impl Encoded {
 
 const ENCODED_BUDGET: usize = 12 * 1024 * 1024;
 
-#[derive(Default)]
-struct Epochs {
-    chat: AtomicU64,
-    preview: AtomicU64,
-}
-
-impl Epochs {
-    fn for_view(&self, view: View) -> (u64, u64) {
-        (
-            self.chat.load(Ordering::Relaxed),
-            if view.preview {
-                self.preview.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-        )
-    }
-
-    fn refresh_decoded(&self, previous: &mut (u64, u64), decoded: &mut Decoded) {
-        let current = self.for_view(View {
-            preview: true,
-            ..View::default()
-        });
-        if previous.0 != current.0 {
-            decoded.clear();
-        } else if previous.1 != current.1 {
-            decoded.retain(|image| !image.preview);
-        }
-        *previous = current;
-    }
-}
-
-enum Work {
-    Prepare(Job, (u64, u64)),
-    Wake,
-}
-
-struct Finished {
-    key: Key,
-    epoch: (u64, u64),
-    result: Option<Result<Encoded, String>>,
-}
-
 pub struct MediaManager {
     picker: Picker,
     pub animation: crate::animation::Player,
@@ -148,11 +50,9 @@ pub struct MediaManager {
     pub inline_animations: crate::animation::InlinePool,
     inline_animation_images:
         [Option<(i32, usize, Size, SlicedProtocol)>; crate::animation::MAX_INLINE_SLOTS],
-    jobs: SyncSender<Work>,
-    epochs: Arc<Epochs>,
+    decoder: ImageDecoderPool<Encoded, u32>,
     prune_next_frame: bool,
     idle_deadline: Option<Instant>,
-    finished: Receiver<Finished>,
     pending: HashSet<Key>,
     failed: HashSet<Key>,
     cache: HashMap<Key, Encoded>,
@@ -176,82 +76,19 @@ impl MediaManager {
         let protocol_name = format!("{:?}", picker.protocol_type());
         let is_kitty = picker.protocol_type() == ProtocolType::Kitty;
         let animation_picker = picker.clone();
-        let (jobs, job_receiver) = mpsc::sync_channel::<Work>(2);
-        let (result_sender, finished) = mpsc::sync_channel::<Finished>(2);
-        let epochs = Arc::new(Epochs::default());
-        let worker_epochs = Arc::clone(&epochs);
-        thread::spawn(move || {
-            let mut decoded = Decoded::new();
-            let mut previous = (0, 0);
-            loop {
-                let first = match job_receiver.recv_timeout(Duration::from_secs(30)) {
-                    Ok(work) => work,
-                    Err(RecvTimeoutError::Timeout) => {
-                        decoded.clear();
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-                worker_epochs.refresh_decoded(&mut previous, &mut decoded);
-                // Drain at most the queue capacity. Superseded jobs still
-                // acknowledge their keys and terminal image slots.
-                let mut batch = VecDeque::<(Job, (u64, u64))>::new();
-                for work in std::iter::once(first)
-                    .chain(std::iter::from_fn(|| job_receiver.try_recv().ok()).take(2))
-                {
-                    let Work::Prepare(job, epoch) = work else {
-                        continue;
-                    };
-                    if let Some(index) = batch.iter().position(|(old, _)| {
-                        old.key.0 == job.key.0
-                            && old.key.1 == job.key.1
-                            && old.key.2 == job.key.2
-                            && old.key.3.inline == job.key.3.inline
-                            && old.key.3.preview == job.key.3.preview
-                    }) {
-                        let (old, epoch) = batch.remove(index).expect("job");
-                        if result_sender
-                            .send(Finished {
-                                key: old.key,
-                                epoch,
-                                result: None,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    batch.push_back((job, epoch));
-                }
-                for (job, epoch) in batch {
-                    worker_epochs.refresh_decoded(&mut previous, &mut decoded);
-                    let result = (worker_epochs.for_view(job.key.3) == epoch)
-                        .then(|| prepare(&picker, &job, &mut decoded, job.kitty_id));
-                    worker_epochs.refresh_decoded(&mut previous, &mut decoded);
-                    if result_sender
-                        .send(Finished {
-                            key: job.key,
-                            epoch,
-                            result,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        });
+        let decoder =
+            ImageDecoderPool::with_encoder(decode_profile(&picker), None, move |job, source| {
+                encode(&picker, job, source)
+            });
         Self {
             picker: animation_picker,
             animation: Default::default(),
             animation_image: None,
             inline_animations: Default::default(),
             inline_animation_images: std::array::from_fn(|_| None),
-            jobs,
-            epochs,
+            decoder,
             prune_next_frame: false,
             idle_deadline: None,
-            finished,
             pending: HashSet::new(),
             failed: HashSet::new(),
             cache: HashMap::new(),
@@ -449,8 +286,7 @@ impl MediaManager {
 
     pub fn close_preview(&mut self) {
         self.stop_animation();
-        self.epochs.preview.fetch_add(1, Ordering::Relaxed);
-        let _ = self.jobs.try_send(Work::Wake);
+        self.decoder.close_preview();
         self.failed.retain(|key| !key.3.preview);
         self.visible.retain(|key| !key.3.preview);
         self.retain_cache(|key, _| !key.3.preview);
@@ -459,8 +295,7 @@ impl MediaManager {
 
     pub fn switch_chat(&mut self) {
         self.stop_all_animations();
-        self.epochs.chat.fetch_add(1, Ordering::Relaxed);
-        let _ = self.jobs.try_send(Work::Wake);
+        self.decoder.switch_chat();
         self.visible.clear();
         self.failed.clear();
         self.last_error = None;
@@ -549,20 +384,17 @@ impl MediaManager {
         let job = Job {
             key,
             path: path.to_owned(),
-            kitty_id,
+            context: kitty_id,
         };
-        match self
-            .jobs
-            .try_send(Work::Prepare(job, self.epochs.for_view(view)))
-        {
+        match self.decoder.try_submit(job) {
             Ok(()) => {
                 self.pending.insert(key);
                 if self.is_kitty {
                     self.kitty_slots.insert(key, kitty_id);
                 }
             }
-            Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => {
+            Err(SubmitError::Full) => {}
+            Err(SubmitError::Disconnected) => {
                 self.last_error = Some("图片处理线程已停止".into());
             }
         }
@@ -607,39 +439,37 @@ impl MediaManager {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(finished) = self.finished.try_recv() {
-            self.pending.remove(&finished.key);
-            let visible = self.visible.contains(&finished.key);
-            if finished.epoch != self.epochs.for_view(finished.key.3)
-                || (!visible && self.frame_pinning && self.idle_deadline.is_none())
-            {
-                self.kitty_slots.remove(&finished.key);
-                changed |= visible;
+        while let Ok((key, result)) = self.decoder.try_recv() {
+            self.pending.remove(&key);
+            let visible = self.visible.contains(&key);
+            if !visible && self.frame_pinning && self.idle_deadline.is_none() {
+                self.kitty_slots.remove(&key);
                 continue;
             }
-            match finished.result {
-                Some(Ok(protocol)) => {
+            match result {
+                DecodeOutcome::Ready(Ok(protocol)) => {
                     self.cache_bytes += protocol.weight();
-                    if let Some(old) = self.cache.insert(finished.key, protocol) {
+                    if let Some(old) = self.cache.insert(key, protocol) {
                         self.cache_bytes -= old.weight();
                     }
-                    self.recent.retain(|key| *key != finished.key);
-                    self.recent.push_back(finished.key);
+                    self.recent.retain(|candidate| *candidate != key);
+                    self.recent.push_back(key);
                     self.evict_hidden();
                     self.last_error = None;
                 }
-                Some(Err(error)) => {
-                    self.kitty_slots.remove(&finished.key);
+                DecodeOutcome::Ready(Err(error)) => {
+                    self.kitty_slots.remove(&key);
                     if self.failed.len() >= 64
                         && let Some(old) = self.failed.iter().next().copied()
                     {
                         self.failed.remove(&old);
                     }
-                    self.failed.insert(finished.key);
+                    self.failed.insert(key);
                     self.last_error = Some(error);
                 }
-                None => {
-                    self.kitty_slots.remove(&finished.key);
+                DecodeOutcome::Cancelled | DecodeOutcome::Superseded => {
+                    changed |= visible && matches!(result, DecodeOutcome::Cancelled);
+                    self.kitty_slots.remove(&key);
                     continue;
                 }
             }
@@ -677,132 +507,18 @@ impl MediaManager {
     }
 }
 
-fn prepare(
-    picker: &Picker,
-    job: &Job,
-    decoded: &mut Decoded,
-    kitty_id: u32,
-) -> Result<Encoded, String> {
-    if let Some(index) = decoded.iter().position(|cached| {
-        cached.file_id == job.key.0
-            && cached.path == job.path
-            && cached.preview == job.key.3.preview
-            && cached.cropped_view.is_none_or(|view| view == job.key.3)
-    }) {
-        let cached = decoded.remove(index).expect("image");
-        decoded.push_back(cached);
+fn decode_profile(picker: &Picker) -> DecodeProfile {
+    if picker.protocol_type() == ProtocolType::Halfblocks {
+        DecodeProfile::Compact
     } else {
-        let metadata = fs::metadata(&job.path).map_err(|error| error.to_string())?;
-        if metadata.len() > 32 * 1024 * 1024 {
-            return Err("图片文件超过预览限制（32 MiB），请用外部程序打开".into());
-        }
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(64 * 1024 * 1024);
-        limits.max_image_width = Some(SOURCE_EDGE);
-        limits.max_image_height = Some(SOURCE_EDGE);
-        let mut reader = image::ImageReader::open(&job.path)
-            .map_err(|error| error.to_string())?
-            .with_guessed_format()
-            .map_err(|error| error.to_string())?;
-        reader.limits(limits.clone());
-        let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
-        let (width, height) = decoder.dimensions();
-        if width > SOURCE_EDGE
-            || height > SOURCE_EDGE
-            || u64::from(width) * u64::from(height) > 16_000_000
-        {
-            return Err("图片像素过大，请用外部程序打开".into());
-        }
-        // Reclaim old decoded sources before allocating a new large original.
-        // Evicting only after decode lets both source working sets overlap.
-        reserve_decoded(
-            decoded,
-            (u64::from(width) * u64::from(height) * 4).min(DECODED_BUDGET as u64) as usize,
-        );
-        limits
-            .reserve(decoder.total_bytes())
-            .map_err(|error| error.to_string())?;
-        decoder
-            .set_limits(limits)
-            .map_err(|error| error.to_string())?;
-        let orientation = decoder
-            .orientation()
-            .unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut image =
-            image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
-        image.apply_orientation(orientation);
-        let (width, height) = (image.width(), image.height());
-        let (image, cropped_view) = if picker.protocol_type() == ProtocolType::Halfblocks {
-            let (w, h) = bounded_pixels(width, height, 768, 768 * 768);
-            let image = if (w, h) == (width, height) {
-                image
-            } else {
-                image::DynamicImage::ImageRgba8(crate::resample::crop_resize(
-                    &image,
-                    (0, 0, width, height),
-                    w,
-                    h,
-                ))
-            };
-            (image, None)
-        } else if u64::from(image.width()) * u64::from(image.height()) * 4 <= DECODED_BUDGET as u64
-        {
-            // Retain enough source detail for zoom instead of permanently shrinking
-            // every image to 1024 px before its crop is known.
-            (image, None)
-        } else {
-            let view = job.key.3;
-            let (x, y, width, height) = crop_region(image.width(), image.height(), view);
-            let (w, h) = bounded_pixels(width, height, 2048, NATIVE_PIXELS);
-            (
-                image::DynamicImage::ImageRgba8(crate::resample::crop_resize(
-                    &image,
-                    (x, y, width, height),
-                    w,
-                    h,
-                )),
-                Some(view),
-            )
-        };
-        // Keep RGB/grayscale sources in their compact 8-bit layouts. Only
-        // higher-precision formats need conversion to fit the cache budget.
-        let image = match image {
-            image::DynamicImage::ImageRgb8(_)
-            | image::DynamicImage::ImageRgba8(_)
-            | image::DynamicImage::ImageLuma8(_)
-            | image::DynamicImage::ImageLumaA8(_) => image,
-            other => image::DynamicImage::ImageRgba8(other.into_rgba8()),
-        };
-        decoded.push_back(DecodedImage {
-            file_id: job.key.0,
-            path: job.path.clone(),
-            image,
-            cropped_view,
-            preview: job.key.3.preview,
-        });
-        while decoded.len() > 2
-            || decoded
-                .iter()
-                .map(|cached| cached.image.as_bytes().len())
-                .sum::<usize>()
-                > DECODED_BUDGET
-        {
-            decoded.pop_front();
-        }
+        DecodeProfile::Native
     }
-    let cached = decoded.back().expect("decoded");
-    let image = &cached.image;
+}
+
+fn encode(picker: &Picker, job: &Job, source: &DecodedImage) -> Result<Encoded, String> {
+    let image = &source.image;
     let view = job.key.3;
-    let (x, y, width, height) = crop_region(
-        image.width(),
-        image.height(),
-        if cached.cropped_view.is_some() {
-            View::default()
-        } else {
-            view
-        },
-    );
-    let region = (x, y, width, height);
+    let region @ (_, _, width, height) = source.region(view);
     let mut size = Size::new(job.key.1.min(160), job.key.2.min(60));
     if picker.protocol_type() == ProtocolType::Halfblocks {
         let size = fitted_cells(width, height, picker.font_size(), size);
@@ -863,7 +579,7 @@ fn prepare(
         ratatui_image::protocol::kitty::Kitty::new(
             pixels,
             size,
-            kitty_id,
+            job.context,
             crate::terminal::is_tmux(),
         )
         .map(|image| {
@@ -901,21 +617,6 @@ fn opaque(image: image::DynamicImage) -> image::DynamicImage {
     image::DynamicImage::ImageRgba8(rgba)
 }
 
-fn reserve_decoded(decoded: &mut Decoded, incoming: usize) {
-    while decoded.len() >= 2
-        || decoded
-            .iter()
-            .map(|cached| cached.image.as_bytes().len())
-            .sum::<usize>()
-            + incoming
-            > DECODED_BUDGET
-    {
-        if decoded.pop_front().is_none() {
-            break;
-        }
-    }
-}
-
 fn fitted_cells(width: u32, height: u32, font: ratatui_image::FontSize, available: Size) -> Size {
     let (width, height) = crate::resample::fit(
         width,
@@ -929,28 +630,16 @@ fn fitted_cells(width: u32, height: u32, font: ratatui_image::FontSize, availabl
     )
 }
 
-fn crop_region(width: u32, height: u32, view: View) -> (u32, u32, u32, u32) {
-    let crop_width = (width * 100 / u32::from(view.zoom.clamp(100, 400))).max(1);
-    let crop_height = (height * 100 / u32::from(view.zoom.clamp(100, 400))).max(1);
-    let x = (width - crop_width) * u32::from(view.x.min(1000)) / 1000;
-    let y = (height - crop_height) * u32::from(view.y.min(1000)) / 1000;
-    (x, y, crop_width, crop_height)
-}
-
-fn bounded_pixels(width: u32, height: u32, edge: u32, pixels: u64) -> (u32, u32) {
-    let ratio = (f64::from(edge) / f64::from(width.max(height)))
-        .min((pixels as f64 / (u64::from(width) * u64::from(height)).max(1) as f64).sqrt())
-        .min(1.0);
-    (
-        ((f64::from(width) * ratio) as u32).max(1),
-        ((f64::from(height) * ratio) as u32).max(1),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{fs, thread};
+    use teleaf_core::media::{DECODED_BUDGET, DecodedCache, SOURCE_EDGE};
+
+    fn prepare(picker: &Picker, job: &Job, decoded: &mut DecodedCache) -> Result<Encoded, String> {
+        encode(picker, job, decoded.decode(job)?)
+    }
     // Large debug-mode encodes can starve each other's worker deadlines
     // when libtest runs every high-DPI and large-source fixture in parallel.
     static LARGE_IMAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -958,14 +647,14 @@ mod tests {
     #[test]
     fn preview_uses_rotated_jpeg_dimensions() {
         let input = crate::attachments::rotated_fixture();
-        let mut decoded = Decoded::new();
+        let mut decoded = DecodedCache::new(DecodeProfile::Compact);
         let job = Job {
             key: (1, 10, 10, View::default()),
             path: input.path.display().to_string(),
-            kitty_id: 0,
+            context: 0,
         };
-        prepare(&Picker::halfblocks(), &job, &mut decoded, 0).unwrap();
-        let image = &decoded.back().unwrap().image;
+        prepare(&Picker::halfblocks(), &job, &mut decoded).unwrap();
+        let image = &decoded.entries().back().unwrap().image;
         assert_eq!((image.width(), image.height()), (4, 8));
     }
     #[test]
@@ -1037,28 +726,35 @@ mod tests {
         );
         assert!(!manager.poll());
 
-        let mut decoded = Decoded::new();
+        let mut decoded = DecodedCache::new(DecodeProfile::Compact);
         for (file_id, view) in [(1, inline), (9, preview)] {
             let job = Job {
                 key: (file_id, 10, 7, view),
                 path: path_str.into(),
-                kitty_id: 0,
+                context: 0,
             };
-            prepare(&Picker::halfblocks(), &job, &mut decoded, 0).unwrap();
+            prepare(&Picker::halfblocks(), &job, &mut decoded).unwrap();
         }
         assert!(
             decoded
+                .entries()
                 .iter()
                 .all(|source| source.image.as_rgb8().is_some())
         );
-        let mut epochs = manager.epochs.for_view(preview);
+        let mut epochs = manager.decoder.epochs().for_view(preview);
         manager.close_preview();
-        manager.epochs.refresh_decoded(&mut epochs, &mut decoded);
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].file_id, 1);
+        manager
+            .decoder
+            .epochs()
+            .refresh_decoded(&mut epochs, &mut decoded);
+        assert_eq!(decoded.entries().len(), 1);
+        assert_eq!(decoded.entries()[0].file_id, 1);
         manager.switch_chat();
-        manager.epochs.refresh_decoded(&mut epochs, &mut decoded);
-        assert!(decoded.is_empty());
+        manager
+            .decoder
+            .epochs()
+            .refresh_decoded(&mut epochs, &mut decoded);
+        assert!(decoded.entries().is_empty());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1083,9 +779,14 @@ mod tests {
                     },
                 ),
                 path: path.to_string_lossy().into_owned(),
-                kitty_id: 1,
+                context: 1,
             };
-            let encoded = prepare(&picker, &job, &mut Decoded::new(), 1).unwrap();
+            let encoded = prepare(
+                &picker,
+                &job,
+                &mut DecodedCache::new(decode_profile(&picker)),
+            )
+            .unwrap();
             assert!(encoded.weight() <= ENCODED_BUDGET);
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 4)).unwrap();
@@ -1122,11 +823,11 @@ mod tests {
         let job = Job {
             key: (1, 8, 8, View::default()),
             path: path.to_string_lossy().into_owned(),
-            kitty_id: 1,
+            context: 1,
         };
-        let mut decoded = Decoded::new();
-        assert!(prepare(&Picker::halfblocks(), &job, &mut decoded, 1).is_err());
-        assert!(decoded.is_empty());
+        let mut decoded = DecodedCache::new(DecodeProfile::Compact);
+        assert!(prepare(&Picker::halfblocks(), &job, &mut decoded).is_err());
+        assert!(decoded.entries().is_empty());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1233,18 +934,22 @@ mod tests {
         let job = Job {
             key: (1, 16, 8, view),
             path: path.to_string_lossy().into_owned(),
-            kitty_id: 1,
+            context: 1,
         };
-        let mut decoded = Decoded::new();
-        prepare(&picker, &job, &mut decoded, 1).unwrap();
-        assert_eq!(decoded[0].cropped_view, Some(view));
+        let mut decoded = DecodedCache::new(decode_profile(&picker));
+        prepare(&picker, &job, &mut decoded).unwrap();
+        assert_eq!(decoded.entries()[0].cropped_view, Some(view));
         assert_eq!(
-            (decoded[0].image.width(), decoded[0].image.height()),
+            (
+                decoded.entries()[0].image.width(),
+                decoded.entries()[0].image.height()
+            ),
             (512, 512),
             "4x zoom must use the original 512px crop, not a shrunken-source 256px crop"
         );
         assert!(
             decoded
+                .entries()
                 .iter()
                 .map(|image| image.image.as_bytes().len())
                 .sum::<usize>()
@@ -1310,14 +1015,14 @@ mod tests {
         )
         .save(&path)
         .unwrap();
-        let mut decoded = Decoded::new();
+        let mut decoded = DecodedCache::new(DecodeProfile::Compact);
         let job = Job {
-            kitty_id: 1,
+            context: 1,
             key: (51, 160, 60, View::default()),
             path: path.to_string_lossy().into_owned(),
         };
-        let encoded = prepare(&Picker::halfblocks(), &job, &mut decoded, 1).unwrap();
-        let image = &decoded[0].image;
+        let encoded = prepare(&Picker::halfblocks(), &job, &mut decoded).unwrap();
+        let image = &decoded.entries()[0].image;
         assert_eq!(image.color(), image::ColorType::Rgba8);
         assert!(image.width() <= 768 && image.height() <= 768);
         assert!(image.as_bytes().len() <= 768 * 768 * 4);
@@ -1339,11 +1044,15 @@ mod tests {
         let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([240, 80, 40, 255]));
         image.save(&path).expect("write image fixture");
         let job = Job {
-            kitty_id: 1,
+            context: 1,
             key: (1, 4, 4, View::default()),
             path: path.to_string_lossy().into_owned(),
         };
-        let result = prepare(&Picker::halfblocks(), &job, &mut Decoded::new(), 1);
+        let result = prepare(
+            &Picker::halfblocks(),
+            &job,
+            &mut DecodedCache::new(DecodeProfile::Compact),
+        );
         let _ = fs::remove_file(&path);
         if let Err(error) = result {
             panic!("halfblock preview failed: {error}");
@@ -1356,13 +1065,13 @@ mod tests {
             image::Rgb([(x * 7) as u8, (y * 7) as u8, 50])
         });
         image.save(&path).unwrap();
-        let mut decoded = Decoded::new();
+        let mut decoded = DecodedCache::new(DecodeProfile::Compact);
         let mut job = Job {
-            kitty_id: 1,
+            context: 1,
             key: (999, 8, 8, View::default()),
             path: path.to_string_lossy().into_owned(),
         };
-        let first = prepare(&Picker::halfblocks(), &job, &mut decoded, 1).unwrap();
+        let first = prepare(&Picker::halfblocks(), &job, &mut decoded).unwrap();
         let first = first.regular().unwrap();
         std::fs::remove_file(&path).unwrap();
         job.key.3 = View {
@@ -1371,7 +1080,7 @@ mod tests {
             y: 1000,
             ..View::default()
         };
-        let second = prepare(&Picker::halfblocks(), &job, &mut decoded, 1).unwrap();
+        let second = prepare(&Picker::halfblocks(), &job, &mut decoded).unwrap();
         let second = second.regular().unwrap();
         let render = |protocol: &Protocol| {
             let mut terminal =
@@ -1389,7 +1098,7 @@ mod tests {
             "zoom must magnify content without shrinking its display area"
         );
         assert_ne!(render(first), render(second));
-        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded.entries().len(), 1);
     }
     #[test]
     fn inline_scroll_clips_pixels_without_rescaling_or_reencoding() {
@@ -1399,7 +1108,7 @@ mod tests {
             .save(&path)
             .unwrap();
         let job = Job {
-            kitty_id: 1,
+            context: 1,
             key: (
                 44,
                 8,
@@ -1411,7 +1120,12 @@ mod tests {
             ),
             path: path.to_string_lossy().into_owned(),
         };
-        let prepared = prepare(&Picker::halfblocks(), &job, &mut Decoded::new(), 1).unwrap();
+        let prepared = prepare(
+            &Picker::halfblocks(),
+            &job,
+            &mut DecodedCache::new(DecodeProfile::Compact),
+        )
+        .unwrap();
         let full = prepared.inline().unwrap();
         let render = |top: i16, height: u16| {
             let mut terminal =

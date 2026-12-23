@@ -64,10 +64,12 @@ with tempfile.TemporaryDirectory(prefix='tg-attachments-smoke-') as folder:
         terminal.click(48,26) # First thumbnail above the composer
         terminal.wait('贴纸已提交')
         terminal.read(.3)
-        terminal.click(65,23) # GIF tab above the status row
+        # At 110x40 the retained draft leaves a four-row composer. The tray
+        # tabs start at (31, 22), with ten columns per tab (zero-based).
+        terminal.click(55,22) # GIF tab
         terminal.wait('已保存的 GIF')
         terminal.read(.3)
-        terminal.click(75,23) # Installed pack tab above the status row
+        terminal.click(65,22) # First installed pack tab
         terminal.wait('演示贴纸包')
         terminal.read(.3)
         terminal.send(b'/')

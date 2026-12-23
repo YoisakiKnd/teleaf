@@ -872,9 +872,9 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
         .and_then(|id| app.store.chat(id))
         .map_or(0, |chat| chat.read_inbox);
     let source = if app.show_search {
-        &app.store.search_results
+        &app.core.store.search_results
     } else {
-        &app.store.messages
+        &app.core.store.messages
     };
     let unread_divider_id = if app.store.message_scope.is_none()
         && !app.show_search

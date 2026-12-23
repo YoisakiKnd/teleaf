@@ -2,7 +2,9 @@
 """Build a relocatable release archive including TDLib and non-system runtimes."""
 import argparse
 import gzip
+import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -76,7 +78,7 @@ def write_archive(staging, archive):
             for path in paths:
                 info = zipfile.ZipInfo(path.relative_to(staging).as_posix())
                 info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = (0o755 if path.name == 'teleaf.exe' else 0o644) << 16
+                info.external_attr = (0o755 if path.name in ('teleaf.exe', 'teleaf-nsh.exe') else 0o644) << 16
                 with path.open('rb') as source, output.open(info, 'w') as target:
                     shutil.copyfileobj(source, target, 1024 * 1024)
     else:
@@ -89,7 +91,23 @@ def write_archive(staging, archive):
                     output.addfile(info, stream)
 
 
-def package(binary, name, version, output, archive=None):
+def macos_app(staging, version):
+    metadata = json.loads((ROOT / 'crates/teleaf-nsh/nsh.json').read_text(encoding='utf-8'))
+    if metadata['version'] != version:
+        raise ValueError('nsh.json 与打包版本不符')
+    app = staging / 'Teleaf.app'
+    contents = app / 'Contents'
+    (contents / 'MacOS').mkdir(parents=True)
+    (contents / 'Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleName': metadata['name'], 'CFBundleIdentifier': metadata['id'],
+        'CFBundleExecutable': 'teleaf-nsh', 'CFBundlePackageType': 'APPL',
+        'CFBundleShortVersionString': version.split('-')[0],
+        'CFBundleVersion': str(metadata['build']), 'NSHighResolutionCapable': True,
+    }))
+    return app
+
+
+def package(binary, name, version, output, archive=None, *, native=False):
     if name != current_platform():
         raise ValueError('运行库打包和加载测试必须在同架构的本机构建机运行')
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?', version):
@@ -98,22 +116,30 @@ def package(binary, name, version, output, archive=None):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='teleaf-package-') as temporary:
         staging = Path(temporary)
-        runtime = staging / 'tdlib'
+        app = macos_app(staging, version) if native and name.startswith('macos-') else None
+        bindir = app / 'Contents/MacOS' if app else staging
+        runtime = bindir / 'tdlib'
         install(runtime, name, archive=archive)
-        executable = staging / ('teleaf.exe' if name.startswith('windows-') else 'teleaf')
+        program = 'teleaf-nsh' if native else 'teleaf'
+        executable = bindir / (program + ('.exe' if name.startswith('windows-') else ''))
         shutil.copyfile(binary, executable)
         executable.chmod(0o755)
         if name.startswith('macos-'):
             macos_dependencies(runtime)
-            subprocess.run(['codesign', '--force', '--sign', '-', str(executable)], check=True)
+            subprocess.run(['codesign', '--force', '--sign', '-', str(app or executable)], check=True)
+            if app:
+                subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
         elif name.startswith('linux-'):
             linux_dependencies(runtime)
         else:
             windows_crt(staging)
-        shutil.copyfile(ROOT / 'README.md', staging / 'README.md')
-        shutil.copytree(ROOT / 'docs', staging / 'docs')
-        for document in ('CHANGELOG.md', 'RELEASING.md', 'MEMORY_BUDGET.md', 'PLAN.md', 'FRONTEND_REVIEW.md'):
-            shutil.copyfile(ROOT / document, staging / document)
+        if native:
+            for document in ('README.md', 'FRONTEND_REVIEW.md'):
+                shutil.copyfile(ROOT / 'crates/teleaf-nsh' / document, staging / document)
+        else:
+            shutil.copytree(ROOT / 'docs', staging / 'docs')
+            for document in ('README.md', 'CHANGELOG.md', 'RELEASING.md', 'MEMORY_BUDGET.md', 'PLAN.md', 'FRONTEND_REVIEW.md'):
+                shutil.copyfile(ROOT / document, staging / document)
         shutil.copytree(ROOT / 'packaging/licenses', staging / 'LICENSES')
         if (ROOT / 'LICENSE').exists():
             shutil.copyfile(ROOT / 'LICENSE', staging / 'LICENSE')
@@ -121,9 +147,10 @@ def package(binary, name, version, output, archive=None):
         environment = dict(os.environ)
         for key in ('TDLIB_PATH', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH'):
             environment.pop(key, None)
-        subprocess.run([str(executable), '--check'], cwd=staging, env=environment, check=True)
+        subprocess.run([str(executable), '--check'], cwd=staging, env=environment, check=True, timeout=30)
         extension = 'zip' if name.startswith('windows-') else 'tar.gz'
-        result = output / f'teleaf-{version}-{name}.{extension}'
+        prefix = 'teleaf-nsh-preview' if native else 'teleaf'
+        result = output / f'{prefix}-{version}-{name}.{extension}'
         write_archive(staging, result)
     result.with_name(result.name + '.sha256').write_text(f'{checksum(result)}  {result.name}\n', encoding='utf-8')
     print(result)
@@ -134,9 +161,10 @@ if __name__ == '__main__':
     configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--native', action='store_true', help='Package the desktop GUI preview instead of the TUI')
     parser.add_argument('--platform', choices=METADATA['sha256'], default=current_platform())
     parser.add_argument('--version', required=True)
     parser.add_argument('--output', type=Path, default=ROOT / 'target/dist')
     parser.add_argument('--archive', type=Path)
     args = parser.parse_args()
-    package(args.binary, args.platform, args.version, args.output, args.archive)
+    package(args.binary, args.platform, args.version, args.output, args.archive, native=args.native)

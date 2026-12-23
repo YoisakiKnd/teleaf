@@ -19,7 +19,7 @@ pub(super) fn inline_media_view(
     }
     let size = Size::new(area.width, full_height);
     if media.kind == MediaKind::Animation
-        && app.terminal_focused
+        && app.window_focused
         && !app.has_overlay()
         && let (detail_id, Some(detail_path)) = media.detail_file()
         && detail_id > 0
@@ -117,7 +117,7 @@ pub(super) fn animation_view(frame: &mut Frame, app: &mut App, area: Rect, media
     let size = Size::new(viewport.width, viewport.height);
     let (file, path) = media.detail_file();
     let mut playing = false;
-    let hint = if !app.terminal_focused {
+    let hint = if !app.window_focused {
         "动图已停止 · o 用系统程序打开"
     } else if let Some(path) = path {
         if let Some(image) = app.media.animation_view(file, path, size) {

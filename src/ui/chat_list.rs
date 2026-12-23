@@ -206,7 +206,7 @@ pub(super) fn chat_list(
     let start = app.chat_offset;
     let mut pinned = false;
     for (row, &id) in ids.iter().skip(start).take(visible).enumerate() {
-        let Some(chat) = app.store.chat(id) else {
+        let Some(chat) = app.core.store.chat(id) else {
             continue;
         };
         let y = inner.y + (row * 2) as u16;
@@ -214,7 +214,7 @@ pub(super) fn chat_list(
         let active = Some(id) == app.store.active_chat;
         let chosen = Some(id) == app.selected_chat;
         let status = app.store.chat_status(chat);
-        crate::track_presence(&mut app.presence_deadline, status);
+        crate::track_presence(&mut app.core.presence_deadline, status);
         let accent = Style::default().fg(palette().accent);
         let muted = if chosen {
             palette().muted_on_selection()

@@ -1,204 +1,29 @@
 //! Shared actions and layered mouse routing. Motion alone never requests a redraw.
 
-use crate::{App, InputMode, TdWorker, actions, send_request, submit_composer, text, ui};
+use crate::{App, InputMode, TdWorker, text, ui};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ui::{Action, ActiveOverlay, Editor, Pane, Target};
 
-impl App {
-    pub(crate) fn pinned_target(&self) -> Option<i64> {
-        self.store
-            .chat(self.store.active_chat?)?
-            .pinned_message
-            .as_ref()
-            .map(|pin| pin.id)
-    }
-    pub(crate) fn quote_target(&self) -> Option<i64> {
-        let reply = self.selected_message()?.info.extras().reply.as_ref()?;
-        (!self.show_search
-            && Some(reply.chat_id) == self.store.active_chat
-            && reply.message_id != 0)
-            .then_some(reply.message_id)
-    }
+use teleaf_core::{Command, interaction as core_actions};
+fn dispatch(app: &mut App, worker: &TdWorker, cmd: Command) -> bool {
+    let delta = app.core.dispatch(worker, cmd, std::time::Instant::now());
+    app.sync_layout();
+    !delta.is_empty()
 }
-
-pub fn open_attachments(app: &mut App, photos: bool) {
-    let reply = if let InputMode::Reply(id) = app.input_mode {
-        Some(id)
-    } else {
-        None
-    };
-    app.close_overlays();
-    app.attachments = Some(crate::attachments::Picker::new(photos, reply));
-}
-
+#[cfg(test)]
+pub use teleaf_core::interaction::{open_attachments, poll_attachments};
+pub use teleaf_core::interaction::{open_message_url, zoomable};
 fn begin_input(app: &mut App, mode: InputMode) {
-    app.completion = Default::default();
-    if matches!(mode, InputMode::Send | InputMode::Reply(_)) {
-        app.reply_quote = None;
-    }
-    if app.input_mode != mode {
-        if matches!(mode, InputMode::Send | InputMode::Reply(_)) {
-            if matches!(
-                app.input_mode,
-                InputMode::Edit(_) | InputMode::Search | InputMode::React(_)
-            ) {
-                finish_input(app);
-            }
-        } else {
-            if app.suspended_input.is_none()
-                && let Some((saved, _, cursor)) = app.draft_source()
-            {
-                app.suspended_input = Some((saved, std::mem::take(&mut app.draft), cursor));
-            }
-            app.draft.clear();
-            app.draft_cursor = usize::MAX;
-        }
-    }
-    app.selection = None;
-    app.input_mode = mode;
-    app.composer_focus = true;
-    app.focus_messages = true;
+    core_actions::begin_input(app, mode);
+    app.sync_layout();
 }
-
 pub fn finish_input(app: &mut App) {
-    if app.suspended_input.is_none() {
-        app.reply_quote = None;
-    }
-    app.completion = Default::default();
-    app.clear_reactions();
-    app.selection = None;
-    app.draft.clear();
-    app.draft_cursor = usize::MAX;
-    app.input_mode = InputMode::Off;
-    app.composer_focus = false;
-    if let Some((mode, draft, cursor)) = app.suspended_input.take() {
-        app.input_mode = mode;
-        app.draft = draft;
-        app.draft_cursor = cursor;
-        app.composer_focus = true;
-    }
+    core_actions::finish_input(app);
+    app.sync_layout();
 }
-
-pub(crate) fn zoomable(app: &App) -> bool {
-    app.preview_message
-        .and_then(|id| app.active_messages().iter().find(|m| m.id == id))
-        .and_then(|m| m.media.as_ref())
-        .is_some_and(|m| {
-            matches!(
-                m.kind,
-                crate::store::MediaKind::Photo | crate::store::MediaKind::Sticker
-            )
-        })
+pub fn menu_action(app: &mut App, worker: &TdWorker, action: Action) -> bool {
+    crate::menu::take_action(app, action) && perform(app, worker, action)
 }
-
-fn open_message_url(app: &mut App, worker: &TdWorker, url: &str) -> bool {
-    if crate::sync::internal_link(url) {
-        let url = if url.starts_with("t.me/") {
-            format!("https://{url}")
-        } else {
-            url.into()
-        };
-        app.start_link(worker, url.clone(), actions::get_internal_link_type(&url));
-        true
-    } else {
-        external_link(app, url)
-    }
-}
-pub(crate) fn external_link(app: &mut App, url: &str) -> bool {
-    let allowed = text::web_url(url)
-        || (["tg://", "mailto:", "tel:"]
-            .iter()
-            .any(|scheme| url.starts_with(scheme))
-            && !url.contains(|ch: char| ch.is_whitespace() || ch.is_control()));
-    let result = if allowed {
-        crate::open_url(url)
-    } else {
-        Err("链接地址无效".into())
-    };
-    match result {
-        Ok(()) => app.notice = Some(format!("已打开链接：{url}")),
-        Err(error) => {
-            app.notice = Some(error);
-            app.notice_error = true;
-        }
-    }
-    true
-}
-
-pub fn poll_attachments(app: &mut App, worker: &TdWorker) -> bool {
-    let Some(picker) = &mut app.attachments else {
-        return false;
-    };
-    let Some(job) = &picker.preparing else {
-        return false;
-    };
-    let result = match job.result.try_recv() {
-        Ok(result) => result,
-        Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("图片压缩已中断".into()),
-    };
-    picker.preparing = None;
-    match result {
-        Ok(photos) => submit_attachments(app, worker, photos),
-        Err(error) => picker.error = Some(error),
-    }
-    true
-}
-
-fn submit_attachments(
-    app: &mut App,
-    worker: &TdWorker,
-    photos: Vec<crate::attachments::PreparedPhoto>,
-) {
-    let Some(chat) = app.store.active_chat else {
-        return;
-    };
-    let picker = app.attachments.as_mut().unwrap();
-    let mut request = match picker.send_request(chat, &photos) {
-        Ok(request) => request,
-        Err(error) => {
-            picker.error = Some(error);
-            return;
-        }
-    };
-    let tag = app.clipboard.upload_tag();
-    request["@extra"] = serde_json::json!(tag);
-    if send_request(app, worker, request) {
-        let picker = app.attachments.take().unwrap();
-        let mut staged = picker
-            .clipboard_images
-            .into_iter()
-            .filter(|file| request_uses_source(&picker.selected, &photos, &file.path))
-            .collect::<Vec<_>>();
-        staged.extend(photos.into_iter().filter_map(|photo| photo.staged));
-        if !staged.is_empty() {
-            app.clipboard.submitted(tag, staged);
-        }
-        if picker.consume_path_draft {
-            finish_input(app);
-            if app.input_mode == InputMode::Off {
-                app.input_mode = InputMode::Send;
-                app.composer_focus = true;
-            }
-        }
-        app.notice = Some("附件已提交，上传结果见聊天记录".into());
-    }
-}
-
-fn request_uses_source(
-    selected: &[std::path::PathBuf],
-    photos: &[crate::attachments::PreparedPhoto],
-    path: &std::path::Path,
-) -> bool {
-    photos.is_empty()
-        || std::fs::canonicalize(path).is_ok_and(|path| {
-            selected
-                .iter()
-                .zip(photos)
-                .any(|(source, photo)| *source == path && photo.staged.is_none())
-        })
-}
-
 pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
     if app.show_settings
         && matches!(
@@ -214,207 +39,18 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
     {
         app.settings_focus = Some(action);
     }
-    if action == Action::Cancel {
-        app.quick_message.cancel_preparation();
+    if action == Action::ChatInfo {
+        app.info_scroll = 0;
+        app.info_focus = None;
+        app.modal_scroll = 0;
     }
-    if action == Action::Edit && app.selected_message().is_some_and(|m| !m.editable_text()) {
-        app.notice = Some("当前仅支持编辑文字消息".into());
-        return true;
+    if action == Action::Bottom {
+        app.timeline_top = app.timeline_max;
     }
-    if !crate::menu::authorize(app, worker, action) {
-        return true;
-    }
-    if app.operation(worker, action) {
-        return true;
-    }
-    if matches!(action, Action::ZoomIn | Action::ZoomOut | Action::ZoomReset) && !zoomable(app) {
-        return false;
+    if action == Action::ResetDownloads {
+        app.settings_focus = Some(Action::Logout);
     }
     match action {
-        Action::Complete(i) => app.accept_completion(i),
-        Action::BotToggle => app.toggle_keyboard(),
-        Action::BotSend(i) => app.send_button(worker, i),
-        Action::Submit => {
-            if app.sticker_picker {
-                crate::stickers::close(app);
-            }
-            if app.input_mode == InputMode::Off {
-                begin_input(app, InputMode::Send);
-            }
-            return submit_composer(app, worker);
-        }
-        Action::Confirm => {
-            if app.attachments.is_some() {
-                let picker = app.attachments.as_mut().unwrap();
-                if picker.preparing.is_some() {
-                    return false;
-                }
-                if picker.photos {
-                    let budget = app.clipboard.budget(&picker.clipboard_images);
-                    match picker.start_preparation(&app.photo_worker_busy, budget) {
-                        Ok(worker) => app.photo_worker = Some(worker),
-                        Err(error) => picker.error = Some(error),
-                    }
-                } else {
-                    submit_attachments(app, worker, Vec::new());
-                }
-            } else if (app.confirm_delete_many && app.confirm_delete.is_some())
-                || (app.forward_many && app.forward_message.is_some())
-            {
-                app.confirm_batch(worker);
-            } else if let Some(message_id) = app.confirm_delete {
-                if let Some(chat) = app.store.active_chat {
-                    let ids = if app.confirm_delete_many && !app.multi_select.is_empty() {
-                        app.multi_select.clone()
-                    } else {
-                        vec![message_id]
-                    };
-                    if send_request(
-                        app,
-                        worker,
-                        actions::delete_many(chat, ids, app.delete_revoke),
-                    ) {
-                        app.confirm_delete = None;
-                        if app.confirm_delete_many {
-                            app.confirm_delete_many = false;
-                            app.multi_select.clear();
-                        }
-                    }
-                }
-            } else if let Some(message_id) = app.forward_message {
-                if let (Some(from), Some(to)) = (app.store.active_chat, app.selected_chat) {
-                    let ids = if app.forward_many && !app.multi_select.is_empty() {
-                        app.multi_select.clone()
-                    } else {
-                        vec![message_id]
-                    };
-                    if send_request(
-                        app,
-                        worker,
-                        actions::forward_many_with_options(
-                            from,
-                            ids,
-                            to,
-                            app.forward.copy,
-                            app.forward.strip,
-                        ),
-                    ) {
-                        app.forward_message = None;
-                        app.forward = Default::default();
-                        if app.forward_many {
-                            app.forward_many = false;
-                            app.multi_select.clear();
-                        }
-                        app.selected_chat = app.store.active_chat;
-                        app.reveal_chat = true;
-                    }
-                }
-            } else if app.sticker_picker {
-                if let Some(sticker) = app.sticker_items().get(app.sticker_cursor)
-                    && let Some(chat) = app.store.active_chat
-                {
-                    let (request, notice, refresh) = if sticker.is_animation {
-                        (
-                            actions::send_animation(
-                                chat,
-                                sticker.file_id,
-                                sticker.width,
-                                sticker.height,
-                                sticker.duration,
-                            ),
-                            "GIF 已提交",
-                            actions::saved_animations(),
-                        )
-                    } else {
-                        (
-                            actions::send_sticker(
-                                chat,
-                                sticker.file_id,
-                                &sticker.emoji,
-                                sticker.width,
-                                sticker.height,
-                            ),
-                            "贴纸已提交",
-                            actions::recent_stickers(),
-                        )
-                    };
-                    if send_request(app, worker, request) {
-                        app.notice = Some(notice.into());
-                        send_request(app, worker, refresh);
-                    }
-                }
-            } else if app.auth.setup.is_some() || app.auth.state != "authorizationStateReady" {
-                if let Some(request) = app.auth.key(KeyCode::Enter)
-                    && let Err(error) = worker.request(request)
-                {
-                    app.auth.message = error;
-                    app.auth.is_error = true;
-                }
-            } else {
-                return submit_composer(app, worker);
-            }
-        }
-        Action::AttachmentPhotos | Action::AttachmentFiles => {
-            if let Some(picker) = &mut app.attachments {
-                picker.set_photos(action == Action::AttachmentPhotos);
-            }
-        }
-        Action::PasteClipboard => {
-            crate::start_clipboard_paste(app);
-        }
-        Action::AttachmentParent => {
-            if let Some(picker) = &mut app.attachments
-                && let Some(parent) = picker.directory.parent()
-            {
-                picker.navigate(parent.to_path_buf());
-            }
-        }
-        Action::StickerPrevious => return crate::stickers::cycle_tab(app, worker, -1),
-        Action::StickerNext => return crate::stickers::cycle_tab(app, worker, 1),
-        Action::StickerSearch => crate::stickers::search(app, worker),
-        Action::StickerFavorite => crate::stickers::favorite(app, worker),
-        Action::Cancel => {
-            if app.has_overlay() {
-                app.dismiss_overlay();
-            } else if app.auth.setup.is_some() {
-                app.auth.cancel_setup();
-            } else if app.input_mode != InputMode::Off {
-                finish_input(app);
-            } else {
-                return false;
-            }
-        }
-        Action::Back if app.auth.setup.is_some() || app.auth.state != "authorizationStateReady" => {
-            return app.auth.back();
-        }
-        Action::Back => {
-            app.composer_focus = false;
-            app.focus_messages = false;
-        }
-        Action::Bottom => {
-            app.return_to_latest(worker);
-            app.quote_back = None;
-            app.timeline_anchor = None;
-            app.timeline_top = app.timeline_max;
-            app.pending_messages = 0;
-        }
-        Action::Menu => {
-            crate::menu::open_message(app, worker);
-        }
-        Action::ChatMenu => {
-            crate::menu::open(app, worker, crate::menu::Scope::Chat);
-        }
-        Action::Folders => {
-            app.close_overlays();
-            app.show_folders = true;
-            app.folder_cursor = app
-                .store
-                .chat_lists()
-                .iter()
-                .position(|(list, _)| *list == app.store.selected_list)
-                .unwrap_or(0);
-            app.modal_scroll = 0;
-        }
         Action::CycleTheme => {
             if let Some(theme) = crate::theme::cycle() {
                 app.media.theme_changed();
@@ -432,256 +68,6 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 app.notice_error = true;
             }
         }
-        Action::QuickSwitch => {
-            if app.quick_switcher.is_some() {
-                app.close_quick_switcher();
-            } else {
-                app.close_overlays();
-                app.reset_quick_search();
-                app.quick_switcher = Some(crate::QuickSwitcher::default());
-            }
-        }
-        Action::ChatInfo => {
-            if app.store.active_chat.is_none() {
-                app.notice = Some("请先打开一个会话".into());
-            } else {
-                let next = !app.show_chat_info;
-                if next && app.chat_info_modal {
-                    app.close_overlays();
-                }
-                app.show_chat_info = next;
-                app.info_focus = None;
-                app.info_scroll = 0;
-                app.modal_scroll = 0;
-                if next {
-                    app.request_chat_info(worker);
-                }
-            }
-        }
-        Action::JumpToQuote => {
-            return app
-                .quote_target()
-                .is_some_and(|id| activate(app, worker, Target::ReferencedMessage(id)));
-        }
-        Action::JumpToPinned => {
-            return app
-                .pinned_target()
-                .is_some_and(|id| activate(app, worker, Target::PinnedBanner(id)));
-        }
-        Action::CommentThread => {
-            return app
-                .selected_message()
-                .filter(|msg| msg.info.can_get_thread && app.active_thread.is_none())
-                .map(|msg| msg.id)
-                .is_some_and(|id| activate(app, worker, Target::CommentThread(id)));
-        }
-        Action::ToggleMute => app.toggle_chat_setting(worker, false),
-        Action::TogglePin => app.toggle_chat_setting(worker, true),
-        Action::DismissPinBanner => {
-            app.collapsed_pin_chat = app.store.active_chat;
-        }
-        Action::QuickReact(index) => return app.pick_reaction(worker, index),
-        Action::MoreGlobal => {
-            app.more_global(worker);
-        }
-        Action::CycleMediaFilter => app.parity.filter = app.parity.filter.next(),
-        Action::CleanStorage => {
-            if app.show_settings && app.auth.state == "authorizationStateReady" {
-                app.parity.storage_confirmation = true;
-            }
-        }
-        Action::ConfirmStorage => app.confirm_storage_cleanup(worker),
-        Action::CancelStorage => app.parity.storage_confirmation = false,
-        Action::ToggleMultiSelect => {
-            if !app.multi_select.is_empty() {
-                app.multi_select.clear();
-            } else if let Some(id) = app.selected_message {
-                if matches!(
-                    app.input_mode,
-                    InputMode::Search | InputMode::Edit(_) | InputMode::React(_)
-                ) {
-                    finish_input(app);
-                }
-                app.selection = None;
-                app.composer_focus = false;
-                app.multi_select.push(id);
-                app.notice = Some("多选模式：Space/点击勾选 · Esc 取消".into());
-            } else {
-                app.notice = Some("请先选择一条消息".into());
-            }
-        }
-        Action::MultiClear => {
-            app.multi_select.clear();
-        }
-        Action::MultiCopy => {
-            if !app.multi_select.is_empty() {
-                let mut combined = String::new();
-                for msg in app.active_messages() {
-                    if app.multi_select.contains(&msg.id) && !msg.text.is_empty() {
-                        if !combined.is_empty() {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&msg.text);
-                    }
-                }
-                if combined.is_empty() {
-                    app.notice = Some("所选消息没有可复制的文字".into());
-                } else {
-                    let count = app.multi_select.len();
-                    app.notice = Some(match copy(&combined) {
-                        Ok(()) => {
-                            app.multi_select.clear();
-                            format!("已复制 {count} 条消息文字")
-                        }
-                        Err(e) => {
-                            app.notice_error = true;
-                            format!("复制失败：{e}；可按 F6 使用终端选字")
-                        }
-                    });
-                }
-            }
-        }
-        Action::MultiForward => {
-            if let Some(&first) = app.multi_select.first() {
-                app.drag = None;
-                app.mouse_press = None;
-                app.forward_many = true;
-                app.forward_message = Some(first);
-                app.reveal_chat = true;
-                app.start_batch(worker, true);
-            }
-        }
-        Action::MultiDelete => {
-            if let Some(&first) = app.multi_select.first() {
-                app.drag = None;
-                app.mouse_press = None;
-                app.confirm_delete_many = true;
-                app.confirm_delete = Some(first);
-                app.start_batch(worker, false);
-            }
-        }
-        Action::OpenMessageLink => {
-            let items = app
-                .selected_message()
-                .map(crate::store::Message::links_and_mentions)
-                .unwrap_or_default();
-            if items.is_empty() {
-                app.notice = Some("当前消息没有链接或提及".into());
-            } else if items.len() == 1
-                && let crate::store::LinkItem::Url(url) = &items[0]
-            {
-                open_message_url(app, worker, url);
-            } else {
-                app.close_overlays();
-                app.link_picker = Some(crate::LinkPicker { items, selected: 0 });
-            }
-        }
-        Action::InlineButtons => {
-            if let Some(message) = app
-                .selected_message()
-                .filter(|message| message.inline_buttons().next().is_some())
-            {
-                let id = message.id;
-                app.close_overlays();
-                app.inline_picker = Some(crate::InlinePicker {
-                    message: id,
-                    selected: 0,
-                });
-            } else {
-                app.notice = Some("当前消息没有 Bot 按钮".into());
-            }
-        }
-        Action::OpenInstantViewBrowser => {
-            if let Some(url) = app.instant_view.as_ref().map(|reader| reader.url.clone()) {
-                return open_message_url(app, worker, &url);
-            }
-            return false;
-        }
-        Action::CloseInstantView => {
-            if app.instant_view.is_some() {
-                app.close_overlays();
-            }
-        }
-        Action::SaveFileAs => app.save_selected_file(),
-        Action::PreviewPrev => {
-            if let Some(req) = app.step_preview(-1) {
-                send_request(app, worker, req);
-            }
-        }
-        Action::PreviewNext => {
-            if let Some(req) = app.step_preview(1) {
-                send_request(app, worker, req);
-            }
-        }
-        Action::ProxySettings => app.open_proxy_modal(worker),
-        Action::ProxyAdd => app.start_add_proxy(false),
-        Action::ProxyImportEnv => app.start_add_proxy(true),
-        Action::ProxyToggle => app.toggle_selected_proxy(worker),
-        Action::ProxyPing => app.ping_selected_proxy(worker),
-        Action::ProxyDelete => app.remove_selected_proxy(worker),
-        Action::ProxyDisableAll => app.disable_all_proxies(worker),
-        Action::ProxySubmit => {
-            app.submit_proxy_form(worker);
-        }
-        Action::ProxyCancelForm => {
-            app.proxy.form = None;
-        }
-        Action::ProxyKindPrev => {
-            if let Some(form) = &mut app.proxy.form {
-                form.kind = form.kind.prev();
-                form.field = form.field.min(form.field_count() - 1);
-            }
-        }
-        Action::ProxyKindNext => {
-            if let Some(form) = &mut app.proxy.form {
-                form.kind = form.kind.next();
-                form.field = form.field.min(form.field_count() - 1);
-            }
-        }
-        Action::Topics => {
-            if let Some(chat_id) = app.store.active_chat
-                && app.store.chat(chat_id).is_some_and(|chat| chat.is_forum)
-            {
-                app.close_overlays();
-                app.show_topics = true;
-                app.topic_cursor = 0;
-                app.request_forum_topics(worker, chat_id);
-            } else {
-                app.notice = Some("当前会话不是话题群".into());
-            }
-        }
-        Action::ExitTopic => app.exit_forum_topic(worker),
-        Action::ExitThread => app.exit_discussion(worker),
-        Action::JumpToMessage => {
-            if let Some(target) = app.selected_message {
-                app.jump_to(worker, target);
-            }
-        }
-        Action::ClearSearch => {
-            app.clear_message_search();
-            app.timeline_heights.clear();
-            app.timeline_anchor = None;
-            app.selection = None;
-        }
-        Action::Settings => {
-            app.close_overlays();
-            app.show_settings = true;
-        }
-        Action::Help => {
-            app.close_overlays();
-            app.show_help = true;
-        }
-        Action::ApiSetup if app.demo => {
-            app.notice = Some("离线演示无需 API 配置".into());
-        }
-        Action::ApiSetup => {
-            app.close_overlays();
-            app.auth.begin_setup();
-        }
-        Action::NextField => {
-            app.auth.key(crossterm::event::KeyCode::Tab);
-        }
-        Action::NewLogin => app.auth.choose_new_login(),
         Action::ToggleMouse => {
             app.mouse_enabled = !app.mouse_enabled;
             app.persist(crate::config::Preferences {
@@ -689,251 +75,58 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                 ..Default::default()
             });
         }
-        Action::ToggleSidebar => {
-            if app.store.active_chat.is_some() {
-                app.sidebar_hidden = !app.sidebar_hidden;
-                if app.sidebar_hidden {
-                    app.focus_messages = true;
-                }
-            }
-        }
-        Action::ToggleNotifications => {
-            app.notifications.toggle();
-            app.persist(crate::config::Preferences {
-                notifications_enabled: Some(app.notifications.enabled),
-                ..Default::default()
-            });
-            if app.auth.state == "authorizationStateReady" && !app.demo {
-                for request in app.notifications.requests() {
-                    send_request(app, worker, request);
-                }
-            }
-        }
-        Action::OpenLink => {
-            let url = if app.auth.setup.is_some() || app.show_settings {
-                "https://my.telegram.org/apps"
-            } else {
-                app.auth
-                    .confirmation_link
-                    .as_deref()
-                    .unwrap_or("https://my.telegram.org/apps")
-            };
-            if let Err(error) = crate::open_url(url) {
-                app.notice = Some(error);
-            }
-        }
-        Action::MoreChats => {
-            if app.store.exhausted_lists.contains(&app.store.selected_list) {
-                app.notice = Some("这个分组的会话已全部加载".into());
-            } else {
-                app.load_chat_list(worker, app.store.selected_list);
-            }
-        }
-        Action::ClearMentions => {
-            app.clear_mentions(worker);
-        }
-        Action::ZoomIn => return app.preview_view.step(1),
-        Action::ZoomOut => return app.preview_view.step(-1),
-        Action::ZoomReset => {
-            let changed = app.preview_view != crate::media::View::default();
-            app.preview_view = crate::media::View::default();
-            return changed;
-        }
-        Action::ToggleSpoiler => {
-            if let Some(id) = app
-                .selected_message()
-                .filter(|m| m.has_spoiler())
-                .map(|m| m.id)
-                && !app.revealed_spoilers.remove(&id)
-            {
-                if app.revealed_spoilers.len() >= 128 {
-                    app.revealed_spoilers.clear();
-                }
-                app.revealed_spoilers.insert(id);
-            }
-        }
-        Action::OpenExternal => app.open_selected_external(),
-        Action::Preview => {
-            if let Some((id, active)) = app.selected_message().and_then(|msg| {
-                let media = msg.media.as_ref()?;
-                let (file_id, path) = media.detail_file();
-                (media.kind.is_large_file() && path.is_none()).then(|| {
-                    (
-                        file_id,
-                        app.large_file_pending(file_id)
-                            || msg
-                                .info
-                                .extras()
-                                .media_meta
-                                .as_ref()
-                                .is_some_and(|meta| meta.downloading),
+        Action::Reply => {
+            if let Some(id) = app.selected_message {
+                let quote = crate::selection::ordered(app).and_then(|(a, b)| {
+                    if a.source != crate::selection::Source::Message(id)
+                        || a.source != b.source
+                        || a == b
+                    {
+                        return None;
+                    }
+                    Some(
+                        app.selected_message()?
+                            .text
+                            .get(a.byte..b.byte)?
+                            .chars()
+                            .take(256)
+                            .collect(),
                     )
-                })
-            }) {
-                app.control_large_file(worker, id, active);
-            } else if let Some(request) = app.preview_selected() {
-                let id = request["file_id"].as_i64().unwrap_or(0) as i32;
-                if !send_request(app, worker, request) {
-                    app.requested_files.remove(&id);
-                    app.mark_file_failed(id);
+                });
+                let result = dispatch(app, worker, Command::PerformAction(action));
+                app.reply_quote = quote;
+                return result;
+            }
+            return false;
+        }
+        Action::Copy => {
+            let value = match crate::selection::selected_text(app) {
+                Ok(Some(value)) => Some(value),
+                Ok(None) => app.selected_message().map(|m| m.text.clone()),
+                Err(error) => {
+                    app.notice = Some(error);
+                    return true;
                 }
+            };
+            if let Some(value) = value {
+                app.notice = Some(match copy(&value) {
+                    Ok(()) => {
+                        if crate::terminal::prefer_terminal_clipboard() {
+                            "已请求终端写入剪贴板".into()
+                        } else {
+                            "已复制文字".into()
+                        }
+                    }
+                    Err(e) => format!("复制失败：{e}；可按 F6 使用终端选字"),
+                });
             }
         }
         _ => {
-            if app.store.active_chat.is_none() {
-                app.notice = Some("请先打开一个会话".into());
-                return true;
-            }
-            match action {
-                Action::Write => begin_input(app, InputMode::Send),
-                Action::Reply => {
-                    if let Some(id) = app.selected_message {
-                        let quote = crate::selection::ordered(app).and_then(|(a, b)| {
-                            if a.source != crate::selection::Source::Message(id)
-                                || a.source != b.source
-                                || a == b
-                            {
-                                return None;
-                            }
-                            Some(
-                                app.selected_message()?
-                                    .text
-                                    .get(a.byte..b.byte)?
-                                    .chars()
-                                    .take(256)
-                                    .collect(),
-                            )
-                        });
-                        begin_input(app, InputMode::Reply(id));
-                        app.reply_quote = quote;
-                    }
-                }
-                Action::Retry => {
-                    if let Some(message) = app.selected_message() {
-                        if message.retryable() {
-                            send_request(
-                                app,
-                                worker,
-                                actions::resend(
-                                    app.store.active_chat.expect("active chat"),
-                                    message.id,
-                                ),
-                            );
-                        } else if let crate::store::Sending::Failed { reason, .. } =
-                            &message.info.sending
-                        {
-                            app.notice = Some(format!("暂不能重试：{reason}"));
-                        } else {
-                            app.notice = Some("这条消息没有发送失败".into());
-                        }
-                    }
-                }
-                Action::QuoteBack => {
-                    if let Some(position) = app.quote_back.take() {
-                        if let Some(id) = position.selected
-                            && !app.store.messages.iter().any(|message| message.id == id)
-                        {
-                            if position.anchor.is_none() {
-                                app.return_to_latest(worker);
-                                app.timeline_anchor = None;
-                            } else {
-                                app.jump_to(worker, id);
-                            }
-                        } else {
-                            app.timeline_anchor = position.anchor;
-                            app.selected_message = position.selected;
-                            app.reveal_message = false;
-                        }
-                    }
-                }
-                Action::React => {
-                    if let Some(id) = app.selected_message {
-                        begin_input(app, InputMode::React(id));
-                        app.request_reactions(worker, id);
-                    }
-                }
-                Action::Edit => {
-                    if let Some((id, value)) = app
-                        .selected_message()
-                        .filter(|m| m.editable_text())
-                        .map(|m| (m.id, m.edit_markdown()))
-                    {
-                        begin_input(app, InputMode::Edit(id));
-                        app.draft = value;
-                        app.draft_cursor = usize::MAX;
-                    } else {
-                        app.notice = Some("当前仅支持编辑文字消息".into());
-                    }
-                }
-                Action::Delete => {
-                    app.drag = None;
-                    app.mouse_press = None;
-                    if let Some(p) = crate::menu::permissions(app) {
-                        app.delete_revoke = p.delete_for_all;
-                        app.delete_toggle = p.delete_for_self && p.delete_for_all;
-                        app.confirm_delete = app.selected_message;
-                    }
-                }
-                Action::Forward => {
-                    app.drag = None;
-                    app.mouse_press = None;
-                    app.forward_message = app.selected_message;
-                    app.reveal_chat = true;
-                }
-                Action::SaveMessage | Action::Repeat => {
-                    crate::quick_message::start(app, worker, action);
-                }
-                Action::Copy => {
-                    let value = match crate::selection::selected_text(app) {
-                        Ok(Some(value)) => Some(value),
-                        Ok(None) => app.selected_message().map(|m| m.text.clone()),
-                        Err(error) => {
-                            app.notice = Some(error);
-                            return true;
-                        }
-                    };
-                    if let Some(value) = value {
-                        app.notice = Some(match copy(&value) {
-                            Ok(()) => {
-                                if crate::terminal::prefer_terminal_clipboard() {
-                                    "已请求终端写入剪贴板".into()
-                                } else {
-                                    "已复制文字".into()
-                                }
-                            }
-                            Err(e) => format!("复制失败：{e}；可按 F6 使用终端选字"),
-                        });
-                    }
-                }
-                Action::Search => {
-                    if app.chat_info_modal {
-                        app.show_chat_info = false;
-                    }
-                    begin_input(app, InputMode::Search);
-                }
-                Action::Photo => open_attachments(app, true),
-                Action::File => open_attachments(app, false),
-                Action::Stickers => {
-                    if app.sticker_picker {
-                        crate::stickers::close(app);
-                    } else {
-                        crate::stickers::open(app, worker);
-                    }
-                }
-                Action::History => {
-                    if let Some(request) = app.load_older()
-                        && !send_request(app, worker, request)
-                    {
-                        app.history_loading = false;
-                    }
-                }
-                _ => return false,
-            }
+            return dispatch(app, worker, Command::PerformAction(action));
         }
     }
     true
 }
-
 pub(crate) fn copy(value: &str) -> Result<(), String> {
     if crate::terminal::prefer_terminal_clipboard() {
         return crate::terminal::terminal_clipboard(value);
@@ -1241,18 +434,14 @@ pub fn refresh_drag(app: &mut App) -> bool {
     false
 }
 pub fn pan_key(app: &mut App, key: KeyCode) -> bool {
-    if app.preview_view.zoom <= 100 {
-        return false;
-    }
-    let before = app.preview_view;
-    match key {
-        KeyCode::Left => app.preview_view.x = app.preview_view.x.saturating_sub(100),
-        KeyCode::Right => app.preview_view.x = (app.preview_view.x + 100).min(1000),
-        KeyCode::Up => app.preview_view.y = app.preview_view.y.saturating_sub(100),
-        KeyCode::Down => app.preview_view.y = (app.preview_view.y + 100).min(1000),
-        _ => {}
-    }
-    before != app.preview_view
+    let (dx, dy) = match key {
+        KeyCode::Left => (-100, 0),
+        KeyCode::Right => (100, 0),
+        KeyCode::Up => (0, -100),
+        KeyCode::Down => (0, 100),
+        _ => return false,
+    };
+    app.preview_view.pan_by(dx, dy)
 }
 fn scroll_modal(app: &mut App, top: usize) -> bool {
     use ActiveOverlay::*;
@@ -1311,7 +500,7 @@ fn scroll_modal(app: &mut App, top: usize) -> bool {
             select(app.action_menu.as_mut().unwrap(), len)
         }
         Proxy if app.proxy.form.is_none() => {
-            select(&mut app.proxy.selected, app.proxy.entries.len())
+            select(&mut app.core.proxy.selected, app.core.proxy.entries.len())
         }
         Topics => {
             let count = app
@@ -1389,18 +578,14 @@ fn move_drag(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                 view,
                 moved: true,
             });
-            if view.zoom <= 100 {
-                return false;
-            }
-            let before = app.preview_view;
-            let shift = |now: u16, origin: u16, size: u16, pan: u16| {
-                let delta = (i64::from(now) - i64::from(origin)) * 100000
-                    / (i64::from(size.max(1)) * i64::from(view.zoom - 100));
-                (i64::from(pan) - delta).clamp(0, 1000) as u16
-            };
-            app.preview_view.x = shift(mouse.column, x, area.width, view.x);
-            app.preview_view.y = shift(mouse.row, y, area.height, view.y);
-            before != app.preview_view
+            app.preview_view.pan_from(
+                view,
+                (
+                    i32::from(mouse.column) - i32::from(x),
+                    i32::from(mouse.row) - i32::from(y),
+                ),
+                (u32::from(area.width), u32::from(area.height)),
+            )
         }
         Drag::Cancelled => false,
     }
@@ -1682,9 +867,9 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                         app.choice_key(
                             worker,
                             if delta < 0 {
-                                KeyCode::Up
+                                text::EditKey::Up
                             } else {
-                                KeyCode::Down
+                                text::EditKey::Down
                             },
                         );
                         return true;
@@ -1776,8 +961,11 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                             .chat_ids()
                             .count()
                             .saturating_sub(app.chat_visible);
-                    let loading =
-                        delta > 0 && at_end && app.load_chat_list(worker, app.store.selected_list);
+                    let loading = delta > 0
+                        && at_end
+                        && app
+                            .core
+                            .load_chat_list(worker, app.core.store.selected_list);
                     before != app.chat_offset || loading
                 }
                 _ => false,
@@ -1794,25 +982,9 @@ pub fn perform_target(app: &mut App, worker: &TdWorker, target: Target) -> bool 
 fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
     match target {
         Target::Folder(list) => {
-            let changed = app.store.select_list(list);
-            let overlay = app.show_folders;
-            app.close_overlays();
-            if changed {
-                app.chat_offset = 0;
-                app.selected_chat = app.store.chat_ids().next();
-                app.reveal_chat = true;
-                let index = app
-                    .store
-                    .chat_lists()
-                    .iter()
-                    .position(|(candidate, _)| *candidate == list)
-                    .unwrap_or(0);
-                app.folder_offset = index;
-                if !app.store.exhausted_lists.contains(&list) {
-                    send_request(app, worker, actions::load_chat_list(list));
-                }
-            }
-            changed || overlay
+            let changed = core_actions::select_folder(app, worker, list);
+            app.sync_layout();
+            changed
         }
         Target::FolderPage(delta) => {
             let before = app.folder_offset;
@@ -1845,16 +1017,19 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
         }
         Target::PreviewLink(id) | Target::InstantViewLink(id) => {
             let link = app
+                .core
                 .active_messages()
                 .iter()
                 .find(|message| message.id == id)
                 .and_then(|message| message.info.extras().link_preview.as_ref());
             match (target, link) {
                 (Target::PreviewLink(_), Some(link)) => {
-                    open_message_url(app, worker, &link.url.clone())
+                    let url = link.url.clone();
+                    open_message_url(app, worker, &url)
                 }
                 (Target::InstantViewLink(_), Some(link)) if link.has_instant_view() => {
-                    app.open_instant_view(worker, link.url.clone())
+                    let url = link.url.clone();
+                    app.open_instant_view(worker, url)
                 }
                 _ => false,
             }
@@ -1906,10 +1081,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
                 || app.selected_chat != Some(id)
                 || app.store.active_chat != Some(id)
                 || !app.focus_messages;
-            app.selected_chat = Some(id);
-            for request in app.open_selected() {
-                send_request(app, worker, request);
-            }
+            dispatch(app, worker, Command::SelectChat(id));
             changed
         }
         Target::ReferencedMessage(id) if !app.multi_select.is_empty() => {
@@ -1926,11 +1098,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             owner.is_some_and(|id| activate(app, worker, Target::Message(id)))
         }
         Target::Quote(_, id) | Target::ReferencedMessage(id) => {
-            app.quote_back.get_or_insert(crate::ReadingPosition {
-                anchor: app.timeline_anchor,
-                selected: app.selected_message,
-            });
-            app.jump_to(worker, id)
+            core_actions::jump_reference(app, worker, id)
         }
         Target::Message(id) => {
             if !app.multi_select.is_empty() {
@@ -1951,14 +1119,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
         }
         Target::GlobalSearchHit(chat, message) => app.open_global_hit(worker, chat, message),
         Target::QuickSwitchChat(0) => perform(app, worker, Action::Saved),
-        Target::QuickSwitchChat(id) => {
-            app.close_quick_switcher();
-            app.selected_chat = Some(id);
-            for request in app.open_selected() {
-                send_request(app, worker, request);
-            }
-            true
-        }
+        Target::QuickSwitchChat(id) => dispatch(app, worker, Command::SelectChat(id)),
         Target::Cursor(Editor::QuickSwitch, position) => {
             if let Some(sw) = &mut app.quick_switcher {
                 let next = text::cursor(&sw.query, position);
@@ -1972,53 +1133,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
         Target::PinnedBanner(id) => {
             app.multi_select.is_empty() && activate(app, worker, Target::ReferencedMessage(id))
         }
-        Target::Reaction(message_id, index) => {
-            let info = app
-                .active_messages()
-                .iter()
-                .find(|m| m.id == message_id)
-                .and_then(|m| m.info.extras().reactions.get(index))
-                .map(|r| (r.emoji.clone(), r.custom_emoji_id, r.chosen));
-            if let (Some(chat_id), Some((emoji, custom_id, chosen))) = (app.store.active_chat, info)
-            {
-                let mut request = if chosen {
-                    actions::remove_reaction(chat_id, message_id, emoji.clone())
-                } else {
-                    actions::react(chat_id, message_id, emoji.clone())
-                };
-                if let Some(id) = custom_id {
-                    request["reaction_type"] = serde_json::json!({
-                        "@type": "reactionTypeCustomEmoji",
-                        "custom_emoji_id": id.to_string()
-                    });
-                }
-                if send_request(app, worker, request) && app.demo {
-                    for message in app
-                        .store
-                        .messages
-                        .iter_mut()
-                        .chain(&mut app.store.search_results)
-                        .filter(|m| m.id == message_id)
-                    {
-                        if let Some(r) = message.info.extras_mut().reactions.get_mut(index) {
-                            if r.chosen {
-                                r.chosen = false;
-                                r.count = r.count.saturating_sub(1);
-                            } else {
-                                r.chosen = true;
-                                r.count = r.count.saturating_add(1);
-                            }
-                        }
-                        message.info.extras_mut().reactions.retain(|r| r.count > 0);
-                        message.info.prune_extras();
-                    }
-                    app.timeline_heights.remove(&message_id);
-                }
-                true
-            } else {
-                false
-            }
-        }
+        Target::Reaction(message_id, index) => app.toggle_reaction_at(worker, message_id, index),
         Target::Composer => {
             if app.sticker_picker {
                 crate::stickers::close(app);
@@ -2042,8 +1157,9 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             changed || moved
         }
         Target::Cursor(Editor::Auth(index), position) => {
-            if let Some(form) = &mut app.auth.setup {
-                let changed = form.focused != index || app.auth.setup_cursors[index] != position;
+            if let Some(form) = &mut app.core.auth.setup {
+                let changed =
+                    form.focused != index || app.core.auth.setup_cursors[index] != position;
                 form.focused = index;
                 app.auth.setup_cursors[index] = position;
                 changed
@@ -2110,102 +1226,18 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             }
         }
         Target::TopicEntry(index) => {
-            let selected = app.store.active_chat.and_then(|chat_id| {
-                app.store
-                    .chat(chat_id)
-                    .and_then(|chat| chat.topics.get(index))
-                    .map(|t| (chat_id, t.thread_id, t.title.clone()))
-            });
-            app.show_topics = false;
-            if let Some((chat_id, thread_id, title)) = selected {
-                app.open_forum_topic(worker, chat_id, thread_id, title);
-                true
-            } else {
-                false
-            }
+            let topic = app
+                .store
+                .active_chat
+                .and_then(|chat| app.store.chat(chat)?.topics.get(index))
+                .map(|topic| topic.thread_id);
+            topic.is_some_and(|id| dispatch(app, worker, Command::SelectTopic(id)))
         }
-        Target::InlineButton(message_id, row, col) => {
-            let button = app
-                .active_messages()
-                .iter()
-                .find(|m| m.id == message_id)
-                .and_then(|m| m.info.extras().inline_keyboard.get(row))
-                .and_then(|r| r.get(col))
-                .cloned();
-            let Some(button) = button else {
-                return false;
-            };
-            if app.inline_picker.is_some() {
-                app.close_overlays();
-            }
-            match button.kind {
-                crate::store::InlineButtonKind::Url(url) if !url.is_empty() => {
-                    open_message_url(app, worker, &url)
-                }
-                crate::store::InlineButtonKind::CopyText(s) => {
-                    let result = copy(&s);
-                    app.notice_error = result.is_err();
-                    app.notice = Some(
-                        result
-                            .map_or_else(|e| format!("复制失败：{e}"), |_| "已复制按钮文本".into()),
-                    );
-                    true
-                }
-                crate::store::InlineButtonKind::WebApp(url)
-                | crate::store::InlineButtonKind::LoginUrl(url) => {
-                    let result = if url.starts_with("https://") && text::web_url(&url) {
-                        crate::open_url(&url)
-                    } else {
-                        Err("仅允许有效 HTTPS 链接".into())
-                    };
-                    app.notice_error = result.is_err();
-                    app.notice =
-                        Some(result.map_or_else(|e| e, |_| "已请求浏览器打开机器人链接".into()));
-                    true
-                }
-                crate::store::InlineButtonKind::SwitchInline(query) => {
-                    let bot = app
-                        .active_messages()
-                        .iter()
-                        .find(|m| m.id == message_id)
-                        .and_then(|m| {
-                            let id = m.info.extras().via_bot_user_id;
-                            if id > 0 {
-                                Some(crate::store::Sender::User(id))
-                            } else {
-                                m.sender
-                            }
-                        })
-                        .and_then(|s| app.store.handle(s))
-                        .or_else(|| {
-                            app.store
-                                .chat(app.store.active_chat?)
-                                .filter(|c| {
-                                    matches!(c.peer, Some(crate::store::ChatPeer::Private(_)))
-                                })
-                                .map(|c| c.username.trim_start_matches('@'))
-                        });
-                    let Some(bot) = bot.filter(|s| !s.is_empty()) else {
-                        app.notice = Some("未找到机器人用户名".into());
-                        return true;
-                    };
-                    let prefix = format!("@{bot} {query}");
-                    begin_input(app, InputMode::Send);
-                    app.draft = prefix;
-                    app.draft_cursor = usize::MAX;
-                    true
-                }
-                crate::store::InlineButtonKind::Callback(data) => {
-                    app.request_callback(worker, message_id, &data)
-                }
-                _ => {
-                    app.notice = Some(format!("暂不支持按钮「{}」的类型", button.text));
-                    true
-                }
-            }
+        Target::InlineButton(id, row, col) => {
+            core_actions::inline_button(app, worker, id, row, col)
         }
         Target::CommentThread(message_id) => app.open_discussion(worker, message_id),
-        Target::Action(action) => crate::menu::execute(app, worker, action),
+        Target::Action(action) => menu_action(app, worker, action),
         Target::Sticker(index) => {
             app.sticker_panel.search_focus = false;
             app.sticker_cursor = index;
@@ -2222,7 +1254,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             if let Some(picker) = &mut app.attachments
                 && index < picker.selected.len()
             {
-                picker.remove(index);
+                picker.remove_selected(index);
             }
             true
         }
@@ -2276,7 +1308,8 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
             let changed = top != app.chat_offset;
             app.chat_offset = top;
             if top + app.chat_visible >= app.store.chat_ids().count() {
-                app.load_chat_list(worker, app.store.selected_list);
+                app.core
+                    .load_chat_list(worker, app.core.store.selected_list);
             }
             changed
         }
@@ -3031,7 +2064,7 @@ mod tests {
         app.auth.paste("中👨‍👩‍👧‍👦文");
         draw(&mut app, 80, 24);
         click(&mut app, &worker, Target::Cursor(Editor::Auth(0), 3));
-        app.auth.key(KeyCode::Char('好'));
+        app.auth.key(crate::text::EditKey::Char('好'));
         draw(&mut app, 80, 24);
         click(&mut app, &worker, Target::Command(Action::Confirm));
         let TdCommand::Request(value) = requests.try_recv().unwrap() else {

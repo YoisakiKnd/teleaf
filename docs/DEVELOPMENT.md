@@ -8,6 +8,8 @@
 
 ## 从源码运行
 
+工作区由根目录的终端版 `teleaf`、共享业务层 `crates/teleaf-core` 和原生前端 `crates/teleaf-nsh` 组成。普通 Cargo 命令默认只构建终端和核心，不要求 GTK。桌面版使用 `cargo run --locked --release -p teleaf-nsh -- --demo` 离线体验，去掉 `--demo` 后使用 TDLib。Linux 构建桌面版需 GTK 4.14+ 开发文件和 pkg-config。完整检查使用 `cargo test --locked --workspace`。详见[原生前端指南](../crates/teleaf-nsh/README.md)。
+
 需 Rust 工具链和 Python 3.9+。macOS 源码版的预编译 TDLib 仍依赖 Homebrew OpenSSL；发布包则已将其随附。
 
 ```sh

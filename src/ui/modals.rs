@@ -294,7 +294,7 @@ pub(super) fn sticker_dialog(frame: &mut Frame, app: &mut App, area: Rect) {
         let mut rendered = false;
         if tile_selected
             && sticker.preview.kind == MediaKind::Animation
-            && app.terminal_focused
+            && app.window_focused
             && let (detail_id, Some(detail_path)) = sticker.preview.detail_file()
             && detail_id > 0
         {
@@ -1760,6 +1760,7 @@ pub(super) fn proxy_dialog(frame: &mut Frame, app: &mut App, area: Rect) {
             scrollbar(frame, app, rows[1], Pane::Modal, selected, count - 1);
         }
         for (row, (idx, entry)) in app
+            .core
             .proxy
             .entries
             .iter()

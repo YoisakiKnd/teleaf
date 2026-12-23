@@ -33,70 +33,8 @@ mod widgets;
 use widgets::*;
 
 use crate::attachments::display_size as format_bytes;
+pub(crate) use teleaf_core::{Action, CoreOverlay as ActiveOverlay};
 pub(crate) use timeline::{scroll_timeline, set_timeline_top};
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActiveOverlay {
-    Proxy,
-    InstantView,
-    InlinePicker,
-    Choice,
-    LinkPicker,
-    Topics,
-    QuickSwitcher,
-    Settings,
-    Help,
-    Folders,
-    Attachments,
-    Stickers,
-    ActionMenu,
-    Forward,
-    DeleteConfirm,
-    Preview,
-    ChatInfo,
-}
-impl App {
-    // The docked details pane is background content. On resize, an already
-    // open dialog keeps priority over the newly floating details pane.
-    pub(crate) fn active_overlay(&self) -> Option<ActiveOverlay> {
-        if self.choice.is_some() {
-            Some(ActiveOverlay::Choice)
-        } else if self.proxy.open {
-            Some(ActiveOverlay::Proxy)
-        } else if self.instant_view.is_some() {
-            Some(ActiveOverlay::InstantView)
-        } else if self.inline_picker.is_some() {
-            Some(ActiveOverlay::InlinePicker)
-        } else if self.link_picker.is_some() {
-            Some(ActiveOverlay::LinkPicker)
-        } else if self.show_topics {
-            Some(ActiveOverlay::Topics)
-        } else if self.quick_switcher.is_some() {
-            Some(ActiveOverlay::QuickSwitcher)
-        } else if self.show_settings {
-            Some(ActiveOverlay::Settings)
-        } else if self.show_help {
-            Some(ActiveOverlay::Help)
-        } else if self.show_folders {
-            Some(ActiveOverlay::Folders)
-        } else if self.attachments.is_some() {
-            Some(ActiveOverlay::Attachments)
-        } else if self.sticker_picker {
-            Some(ActiveOverlay::Stickers)
-        } else if self.action_menu.is_some() {
-            Some(ActiveOverlay::ActionMenu)
-        } else if self.forward_message.is_some() {
-            Some(ActiveOverlay::Forward)
-        } else if self.confirm_delete.is_some() {
-            Some(ActiveOverlay::DeleteConfirm)
-        } else if self.preview_message.is_some() {
-            Some(ActiveOverlay::Preview)
-        } else if self.show_chat_info && self.chat_info_modal {
-            Some(ActiveOverlay::ChatInfo)
-        } else {
-            None
-        }
-    }
-}
 fn sanitize_wide_boundary(frame: &mut Frame, area: Rect) {
     let Some(x) = area.x.checked_sub(1) else {
         return;
@@ -131,131 +69,6 @@ pub(crate) enum Editor {
     AttachmentCaption,
     StickerSearch,
     QuickSwitch,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Action {
-    Choose(usize),
-    Poll,
-    PollOption(i64, usize),
-    PinMessage,
-    UnpinMessage,
-    CopyLink,
-    Silent,
-    AttachmentSpoiler,
-    MoreGlobal,
-    Complete(usize),
-    BotToggle,
-    BotSend(usize),
-    SaveGif,
-    StickerPack,
-    ResetDownloads,
-    ForwardCopy,
-    ForwardStrip,
-    AlbumForward,
-    AlbumDelete,
-    AlbumSave,
-    AlbumExport,
-    Saved,
-    Archive,
-    MarkUnread,
-    MuteDuration,
-    Join,
-    Leave,
-    Block,
-    Logout,
-    QrLogin,
-    Write,
-    Reply,
-    Retry,
-    QuoteBack,
-    Edit,
-    Forward,
-    SaveMessage,
-    Repeat,
-    React,
-    Delete,
-    Photo,
-    File,
-    Stickers,
-    Search,
-    History,
-    MoreChats,
-    Copy,
-    Menu,
-    ChatMenu,
-    Submit,
-    Confirm,
-    Cancel,
-    Bottom,
-    OpenExternal,
-    Preview,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    OpenLink,
-    ApiSetup,
-    Settings,
-    Help,
-    ToggleMouse,
-    ToggleNotifications,
-    CycleTheme,
-    QuickSwitch,
-    ChatInfo,
-    ToggleSidebar,
-    ToggleMute,
-    TogglePin,
-    DismissPinBanner,
-    ToggleSpoiler,
-    ToggleMultiSelect,
-    MultiCopy,
-    MultiForward,
-    MultiDelete,
-    MultiClear,
-    OpenMessageLink,
-    InlineButtons,
-    OpenInstantViewBrowser,
-    CloseInstantView,
-    JumpToMessage,
-    JumpToQuote,
-    JumpToPinned,
-    CommentThread,
-    QuickReact(usize),
-    CycleMediaFilter,
-    CleanStorage,
-    ConfirmStorage,
-    CancelStorage,
-    ProxySettings,
-    ProxyAdd,
-    ProxyImportEnv,
-    ProxyToggle,
-    ProxyPing,
-    ProxyDelete,
-    ProxyDisableAll,
-    ProxySubmit,
-    ProxyCancelForm,
-    ProxyKindPrev,
-    ProxyKindNext,
-    SaveFileAs,
-    PreviewPrev,
-    PreviewNext,
-    Topics,
-    ExitTopic,
-    ExitThread,
-    NextField,
-    NewLogin,
-    Folders,
-    ClearSearch,
-    Back,
-    AttachmentPhotos,
-    AttachmentFiles,
-    ClearMentions,
-    AttachmentParent,
-    PasteClipboard,
-    StickerPrevious,
-    StickerNext,
-    StickerSearch,
-    StickerFavorite,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -353,6 +166,7 @@ pub fn action_for_key(key: char) -> Option<Action> {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    app.sync_layout();
     app.media.begin_frame();
     app.visible_media.clear();
     app.visible_messages.clear();

@@ -4,6 +4,18 @@
 
 ## 发布流程
 
+### 原生桌面版与终端版
+
+标签触发的 **Release packages** 同时构建终端版并调用 **Native desktop preview** 构建图形版。两组各五个平台的产物全部成功后，核验运行库、凭据、SHA-256 与版本，发布到同一个 Release。标签构建为两个前端注入项目凭据；独立手动预演不注入图形版凭据。包管理器清单仍只指向终端版，预发布不替换稳定版。发布前同步三个 Cargo 包版本、Cargo.lock 与 nsh.json，在 CHANGELOG.md 新建对应版本章节作为发布说明。
+
+### 原生桌面预演（不发布）
+
+手动运行 **Native desktop preview**，在 Linux、macOS（各 x64 / ARM64）和 Windows x64 原生构建机上测试并打包图形版。仅上传 Actions artifacts，不打标签、不使用项目 API Secrets、不更新稳定版、Homebrew 或 Scoop。版本读取自 `crates/teleaf-nsh/Cargo.toml`，并与 `nsh.json` 保持一致。预览包带 `teleaf-nsh-preview-` 前缀，现有 TUI 发布包名称不变。
+
+本机先运行 `cargo build --locked --release -p teleaf-nsh`，再运行 `python3 scripts/package-release.py --native --binary target/release/teleaf-nsh --version <版本> --output target/native-preview`（Windows 添加 .exe）。保留完整目录并核对 .sha256。运行包内程序的 `--check` 验证 TDLib 路径和版本，再用 `--demo` 进行离线操作。macOS 包为临时签名的 Teleaf.app，执行文件在 Contents/MacOS/ 内。
+
+Linux 预演会从压缩包解出程序，在独立 Xvfb 中启动 i3，检查整屏、左右分屏、上下再分屏和恢复。正式发布前仍需检查 Wayland 平铺、真实账号登录与收发、各平台通知、签名和运行库许可。通过预演不等同于正式发布；以下稳定版同步要求照常适用。
+
 ### 项目 API 凭据
 
 在 Telegram 为 **Teleaf** 注册一个自己的应用，由发布者提供 API ID / Hash，使用安装包的用户无需逐个创建应用。在主仓库 **Settings → Secrets and variables → Actions → New repository secret** 设置：

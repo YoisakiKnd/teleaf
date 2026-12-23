@@ -1,0 +1,238 @@
+//! NSH owns both the session and the lifetime of its single sleeping task.
+use crate::host::NativeHost;
+use futures_lite::future::or;
+use nsh_core::prelude::*;
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use teleaf_core::{Action, Command, CoreDelta as D, CoreEngine, CoreState, LifecycleEvent};
+
+const PANELS: [D; 12] = [
+    D::AUTH,
+    D::CONNECTION,
+    D::CHAT_LIST,
+    D::ACTIVE_CHAT,
+    D::TIMELINE,
+    D::COMPOSER,
+    D::MEDIA_READY,
+    D::CHAT_INFO,
+    D::OVERLAY,
+    D::NOTICE,
+    D::SETTINGS,
+    D::AVATARS,
+];
+
+#[derive(Clone, Copy)]
+pub struct CoreBridge {
+    engine: Stored<CoreEngine>,
+    rearm: Stored<async_channel::Sender<()>>,
+    revisions: [Signal<u64>; PANELS.len()],
+    pub(crate) error: Signal<Option<String>>,
+    pub(crate) tiles_paused: Signal<bool>,
+    #[cfg(test)]
+    pub(crate) ticks: Stored<u64>,
+}
+impl CoreBridge {
+    pub fn start(demo: bool, directory: Option<PathBuf>) -> Result<Self, String> {
+        Self::with_host(demo, NativeHost::new(directory))
+    }
+    pub(crate) fn with_host(
+        demo: bool,
+        (host, rx): (NativeHost, async_channel::Receiver<()>),
+    ) -> Result<Self, String> {
+        let (rearm, changed) = async_channel::bounded(1);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            use teleaf_core::PlatformHost;
+            let cache = nsh_core::cache_dir().unwrap_or(host.data_dir()?.join("cache"));
+            teleaf_core::staging::set_mobile_cache(cache)?;
+        }
+        let engine = CoreEngine::new(demo, Arc::new(host))?;
+        let bridge = Self {
+            engine: stored(engine),
+            rearm: stored(rearm),
+            revisions: PANELS.map(|_| signal(0)),
+            error: signal(None),
+            tiles_paused: signal(false),
+            #[cfg(test)]
+            ticks: stored(0),
+        };
+        spawn(async move {
+            loop {
+                let deadline = bridge.engine.with(|e| e.next_deadline());
+                // Dropping the losing Delay cancels it. An async-channel send
+                // uses NSH's task Waker, not a platform thread or frame clock.
+                // A moved draft deadline only replaces the timer. It must
+                // not force a TDLib drain on every character typed.
+                let due = async {
+                    match deadline {
+                        Some(at) => timer_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                    Ok(true)
+                };
+                let worker = async { rx.recv().await.map(|_| true) };
+                let reschedule = async { changed.recv().await.map(|_| false) };
+                match or(or(worker, due), reschedule).await {
+                    Ok(true) => (),
+                    Ok(false) => continue,
+                    Err(_) => break,
+                }
+                #[cfg(test)]
+                bridge.ticks.with(|n| *n += 1);
+                let delta = bridge.engine.with(|e| e.tick(Instant::now()));
+                bridge.publish(delta);
+            }
+        });
+        Ok(bridge)
+    }
+    fn publish(self, delta: D) {
+        batch(|| {
+            for (mask, rev) in PANELS.into_iter().zip(self.revisions) {
+                if delta.contains(mask) {
+                    rev.update(|n| *n = n.wrapping_add(1))
+                }
+            }
+        });
+    }
+    fn change(self, f: impl FnOnce(&mut CoreEngine, Instant) -> D) {
+        let (delta, rearm) = self.engine.with(|engine| {
+            let old = engine.next_deadline();
+            let d = f(engine, Instant::now());
+            (d, old != engine.next_deadline())
+        });
+        if rearm {
+            let _ = self.rearm.with(|tx| tx.try_send(()));
+        }
+        self.publish(delta);
+    }
+    pub fn dispatch(self, cmd: Command) {
+        if matches!(cmd, Command::OpenStickers | Command::SelectStickerTab(_)) {
+            self.tiles_paused.set(false);
+        }
+        self.change(|e, now| e.dispatch(cmd, now));
+    }
+    pub(crate) fn bind_lifecycle(self) {
+        use nsh_core::platform::Lifecycle;
+        // Resuming via Inactive is normal on both mobile platforms.
+        let background = stored(false);
+        effect(move || match lifecycle() {
+            Lifecycle::Background => {
+                background.replace(true);
+                self.lifecycle(LifecycleEvent::Background);
+            }
+            Lifecycle::Inactive => self.lifecycle(LifecycleEvent::FocusLost),
+            Lifecycle::Active => self.lifecycle(if background.replace(false) {
+                LifecycleEvent::Foreground
+            } else {
+                LifecycleEvent::FocusGained
+            }),
+        });
+        on_host_event("low-memory", move |_| {
+            self.lifecycle(LifecycleEvent::LowMemory)
+        });
+        #[cfg(any(target_os = "ios", target_os = "android", test))]
+        self.observe_pressure();
+    }
+
+    // Both NSH mobile backends clear the shared image budget on OS memory
+    // warnings. NSH 0.10.1 has no Lifecycle::LowMemory. Register an unleased
+    // zero-byte cache entry to receive those evictions (and LRU pressure).
+    // The callback may run on any thread; only the owner touches CoreEngine.
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
+    fn observe_pressure(self) {
+        use nsh_core::image::{MemoryCache, budget};
+        let (tx, rx) = async_channel::bounded(1);
+        let marker = MemoryCache::with_on_evict(budget(), move |_: &(), _: &()| {
+            let _ = tx.try_send(());
+        });
+        effect(move || {
+            self.watch(D::MEDIA_READY);
+            // Never reinsert in a loop while leased entries exceed the limit.
+            if !marker.contains(&()) && budget().used() <= budget().limit() {
+                drop(marker.insert((), (), 0));
+            }
+        });
+        spawn(async move {
+            while rx.recv().await.is_ok() {
+                self.lifecycle(LifecycleEvent::LowMemory);
+            }
+        });
+    }
+
+    pub fn lifecycle(self, event: LifecycleEvent) {
+        batch(|| {
+            match event {
+                LifecycleEvent::Background | LifecycleEvent::LowMemory => {
+                    self.tiles_paused.set(true)
+                }
+                LifecycleEvent::Foreground | LifecycleEvent::FocusGained => {
+                    self.tiles_paused.set(false)
+                }
+                LifecycleEvent::FocusLost => (),
+            }
+            self.change(|e, now| e.on_lifecycle(event, now));
+        });
+    }
+    pub fn action(self, action: Action) {
+        self.dispatch(Command::PerformAction(action));
+    }
+    pub fn watch(self, mask: D) {
+        for (flag, rev) in PANELS.into_iter().zip(self.revisions) {
+            if mask.contains(flag) {
+                rev.get();
+            }
+        }
+    }
+    pub fn read<R>(self, mask: D, f: impl FnOnce(&CoreState) -> R) -> R {
+        self.watch(mask);
+        self.engine.with(|e| f(e.state()))
+    }
+    pub(crate) fn avatar_ready(self, id: i32) -> bool {
+        self.watch(D::AVATARS);
+        self.engine.with(|e| e.avatar(id).is_some())
+    }
+    pub(crate) fn avatar(self, id: i32) -> Option<nsh_core::element::ImageSrc> {
+        self.engine.with(|e| {
+            e.avatar(id).map(|img| {
+                nsh_core::element::ImageSrc::rgba(img.width(), img.height(), img.as_raw().clone())
+            })
+        })
+    }
+    pub fn media<R>(self, f: impl FnOnce(&CoreEngine) -> R) -> R {
+        self.watch(D::MEDIA_READY);
+        self.engine.with(|e| f(e))
+    }
+
+    /// Retain only a visible cell's small display buffer. A saturated queue
+    /// retries on the next decoder completion, never via a timer.
+    pub(crate) fn tile_source(
+        self,
+        key: teleaf_core::media::ImageKey,
+        path: String,
+    ) -> Signal<Option<nsh_core::element::ImageSrc>> {
+        let submitted = stored(false);
+        let source = signal(None);
+        effect(move || {
+            if source.get().is_some() {
+                return;
+            }
+            if let Some(src) = self.media(|e| {
+                e.decoded_image(key).map(|img| {
+                    nsh_core::element::ImageSrc::rgba(
+                        img.width(),
+                        img.height(),
+                        img.as_raw().clone(),
+                    )
+                })
+            }) {
+                source.set(Some(src));
+            } else if !submitted.get() {
+                submitted.replace(self.request_tile(key, &path));
+            }
+        });
+        source
+    }
+    /// Use the preview epoch so closing the tray cancels queued work.
+    fn request_tile(self, key: teleaf_core::media::ImageKey, path: &str) -> bool {
+        self.engine.with(|e| e.request_image(key, path).is_ok())
+    }
+}

@@ -50,7 +50,9 @@ with tempfile.TemporaryDirectory(prefix='tg-chat-smoke-') as folder:
         terminal.click(105,38)  # Send button on the toolbar inside the composer
         sent = terminal.read(.6)
         assert b'mouse-send-demo' in sent, 'Mouse send did not add a chat message'
-        terminal.click(34,2)  # Folder selector
+        # 110 columns: the sidebar is 27 cells wide. The selector occupies
+        # the two cells immediately before its right border (zero-based).
+        terminal.click(24,2)  # Folder selector
         terminal.wait('Telegram 分组')
         terminal.send(b'\x1b')
         terminal.read(.3)

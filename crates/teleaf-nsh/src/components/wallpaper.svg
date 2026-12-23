@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" width="320" height="320">
+  <g stroke="currentColor" stroke-width="1.55" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Paper plane and its trail -->
+    <path d="M24 35 59 18 49 54 38 42 34 50 33 39Z M33 39 50 26 38 42"/>
+    <path d="M25 52q-3 5-7 5m-6 0q-3-1-4-4M8 46q2-6 7-6t2 6q-4 3-8 1"/>
+    <!-- Tea sprig -->
+    <g transform="translate(138 43) rotate(20)">
+      <path d="M-9 20Q1 10 1-13M0 2Q-14-7 5-26Q15-5 0 2ZM-4 12Q-5-2-23-4Q-22 11-4 12ZM-3 11Q5-6 22-4Q20 12-3 11Z"/>
+    </g>
+    <g transform="translate(249 34) rotate(-12)">
+      <path d="M-17-8H12V5Q10 17-3 17T-17 5ZM12-4q17-5 6 8l-6 2M-21 20H16M-10-14q-4-3 0-7M1-13q5-4 0-9"/>
+      <path d="M-5-8V0L-9 3V9H-1V3L-5 0"/>
+    </g>
+    <!-- Stars, moon, and orbit -->
+    <path d="M87 16q0 10 9 10-9 0-9 10 0-10-9-10 9 0 9-10ZM194 47l4 7 8 1-6 6 1 8-7-4-7 4 1-8-6-6 8-1Z"/>
+    <path d="M291 77a15 15 0 1 0 15 21q-21 4-15-21ZM304 73v10m-5-5h10"/>
+    <g transform="translate(79 115) rotate(-25)">
+      <circle r="17"/><ellipse rx="30" ry="6"/><path d="M-9-6q3-5 9-5M6 10l3-2"/>
+    </g>
+    <!-- Chat, flower, and heart -->
+    <g transform="translate(171 126) rotate(8)">
+      <path d="M-12 12q-9-5-9-14a21 17 0 1 1 17 17l-11 5Z"/>
+      <path d="M-8-6v2M8-6v2M-6 3q6 7 12 0"/>
+    </g>
+    <path d="M232 110c-10-13 10-24 12-8 6-13 21 3 7 9 15 2 6 20-6 11 0 16-20 11-13-3-14 6-16-13 0-9Z"/>
+    <circle cx="241" cy="113" r="4"/>
+    <path d="M25 145C-5 130 16 118 23 131C33 114 48 131 25 145Z"/>
+    <!-- Mountains, envelope, and music -->
+    <path d="M14 225l18-35 12 19 9-12 18 28ZM25 204l6 2 4-5 6 3M44 209l-6 8M12 231h29m7 0h9"/>
+    <circle cx="54" cy="184" r="6"/>
+    <g transform="translate(126 202) rotate(-18)">
+      <rect x="-19" y="-13" width="38" height="26" rx="4"/>
+      <path d="M-18-11 0 3 18-11M-18 11l12-12m12 0 12 12"/>
+    </g>
+    <path d="M205 212v-28l23-6v27m-23-14 23-6"/>
+    <ellipse cx="199" cy="214" rx="6" ry="4"/><ellipse cx="222" cy="207" rx="6" ry="4"/>
+    <path d="M270 183q24 5 34-20 4 35-34 20Zm0 0 22-7M284 210q0 10 10 10-10 0-10 10 0-10-10-10 10 0 10-10Z"/>
+    <!-- Camera, cherries, and a folded boat -->
+    <g transform="translate(84 282) rotate(16)">
+      <path d="M-17-10h6l4-5H6l4 5h7q3 0 3 3v18q0 3-3 3h-34q-3 0-3-3V-7q0-3 3-3Z"/>
+      <circle cy="2" r="8"/><path d="M11-5h4M-4 1q1-3 4-3"/>
+    </g>
+    <circle cx="158" cy="285" r="9"/><circle cx="183" cy="278" r="9"/>
+    <path d="M158 279q14-9 12-28 6 6 12 21M170 251q-13-4-22 5 16 8 22-5Z"/>
+    <path d="M229 286h53l-11 12h-31ZM253 286v-30l-19 24h19m5-18 17 18h-17ZM238 305q5-4 11 0t11 0 11 0"/>
+    <path d="M28 268v16m-8-8h16m55-99v10m-5-5h10m111 109v13m-6-6h12M295 23v10m-5-5h10M120 93v10m-5-5h10m49 79v13m-6-6h12"/>
+    <circle cx="74" cy="66" r="3"/><circle cx="195" cy="16" r="3"/><circle cx="305" cy="274" r="3"/>
+    <circle cx="106" cy="242" r="3"/><circle cx="132" cy="150" r="3"/><circle cx="244" cy="232" r="3"/>
+    <path d="M18 94q7-14 14-4t10-4M118 300q5-10 9-5t9-5M208 87l6 7m-15 2 2 5M67 155l-5 5m13 5 2-4M274 133l7 4m-12 6 4 5"/>
+  </g>
+</svg>
