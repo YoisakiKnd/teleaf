@@ -152,7 +152,8 @@ def package(binary, name, version, output, archive=None, *, native=False):
         prefix = 'teleaf-nsh-preview' if native else 'teleaf'
         result = output / f'{prefix}-{version}-{name}.{extension}'
         write_archive(staging, result)
-    result.with_name(result.name + '.sha256').write_text(f'{checksum(result)}  {result.name}\n', encoding='utf-8')
+    # macOS shasum treats the CR in Windows line endings as part of the filename.
+    result.with_name(result.name + '.sha256').write_bytes(f'{checksum(result)}  {result.name}\n'.encode('ascii'))
     print(result)
     return result
 

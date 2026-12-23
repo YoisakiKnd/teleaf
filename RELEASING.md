@@ -229,6 +229,15 @@ Windows CI 在一次性桌面写入合成剪贴板，ConPTY 验证 CF_DIB 截图
 - `teleaf-0.4.1-linux-x86_64.tar.gz` SHA-256：`26132a6582f60b97c748faa24e94d0a5c823bbf1a914b35190b98afe9bca4eb7`
 - `teleaf-0.4.1-windows-x86_64.zip` SHA-256：`9aa14ff8e18b5c73c379ba77d0ad25f3d3ca4fc215565d196bf9d5f632a0a202`
 
+## 0.5.0-beta.2 公测版发布验证
+
+2026-12-23 发布[首个桌面公测版](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0-beta.2)，标签指向 `70327412b1871d49a8f8a5db997192ce12bfd086`。[主分支 CI](https://github.com/YoisakiKnd/teleaf/actions/runs/51335829716) 通过。本机 Apple Silicon 上通过 381 项 Rust 测试、9 项打包测试、格式检查和 Clippy。此前的 `v0.5.0-beta.1` 只保留原标签，没有发布安装包。
+
+- [原发布任务](https://github.com/YoisakiKnd/teleaf/actions/runs/51335833804) 成功构建 Linux x64 / ARM64、Windows x64 和 Intel Mac 的图形版与终端版。两种 Linux 图形包均通过 i3 整屏、分屏、四分之一屏和恢复检查。GitHub 未能分配 macOS ARM64 构建机，重试后仍取消了这两个任务，自动发布步骤跳过。
+- [备用构建](https://github.com/YoisakiKnd/teleaf/actions/runs/51346931529) 固定检出同一提交，在 Intel Mac 上交叉编译两个 ARM64 程序，最低系统版本为 macOS 15。核对构建摘要后在 Apple Silicon 本机打包、临时签名并运行。解压后两个程序均通过签名检查和 `--check`，加载包内 TDLib 1.8.61。图形版通过离线启动检查。[Linux x64 登录检查](https://github.com/YoisakiKnd/teleaf/actions/runs/51346788567/job/158631814928) 与本机 ARM64 终端版均验证了首次启动进入手机号输入及保留已有配置，未提交手机号或验证码。
+- 核对草稿的 23 个附件后手动公开为 Pre-release，并取消标签触发的重复打包。已从公开链接重新下载全部附件，核对 GitHub 摘要、[SHA256SUMS](https://github.com/YoisakiKnd/teleaf/releases/download/v0.5.0-beta.2/SHA256SUMS)、十份独立校验文件、程序架构、运行库和许可证。Windows 两份校验文件统一使用 LF，避免 macOS `shasum` 把回车识别为文件名的一部分。ZIP 内容未更改。
+- 随包 `teleaf.rb` 和 `teleaf.json` 已核对终端版 URL、版本、哈希与 MIT 元数据。GitHub Latest 仍为 `v0.4.1`。发布后复核 [Homebrew](https://github.com/YoisakiKnd/homebrew-tap/blob/main/Formula/teleaf.rb) 与 [Scoop](https://github.com/YoisakiKnd/scoop-bucket/blob/main/bucket/teleaf.json) 仍与该稳定版附件逐字节一致，未向安装源推送公测版。
+
 ## 用户安装
 
 [v0.4.1](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.4.1) 及安装清单已发布：

@@ -184,7 +184,8 @@ with tempfile.TemporaryDirectory() as folder:
                 with patch.multiple(release, **replacements), patch.object(release.subprocess, 'run') as run:
                     archive = release.package(binary, platform, version, folder, native=True)
                 self.assertTrue(archive.name.startswith(f'teleaf-nsh-preview-{version}-{platform}.'))
-                self.assertEqual(archive.with_name(archive.name + '.sha256').read_text().split()[0], checksum(archive))
+                self.assertEqual(archive.with_name(archive.name + '.sha256').read_bytes(),
+                                 f'{checksum(archive)}  {archive.name}\n'.encode('ascii'))
                 unpacked = folder / 'unpacked'
                 shutil.unpack_archive(archive, unpacked)
                 self.assertTrue((unpacked / 'LICENSE').is_file())
