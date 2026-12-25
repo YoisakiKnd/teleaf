@@ -83,7 +83,9 @@ pub(super) fn styled_message_line(
                 EntityKind::Code | EntityKind::Pre(_) => {
                     style.fg(palette().incoming).bg(palette().surface)
                 }
-                EntityKind::BlockQuote => style.fg(palette().muted),
+                EntityKind::BlockQuote | EntityKind::ExpandableBlockQuote => {
+                    style.fg(palette().muted)
+                }
                 EntityKind::Strike => style.add_modifier(Modifier::CROSSED_OUT),
                 EntityKind::Spoiler if reveal_spoiler => style.bg(palette().surface),
                 EntityKind::Spoiler => {
@@ -93,7 +95,10 @@ pub(super) fn styled_message_line(
                 EntityKind::Url | EntityKind::TextUrl(_) => style
                     .fg(palette().incoming)
                     .add_modifier(Modifier::UNDERLINED),
-                EntityKind::Mention => style.fg(palette().accent),
+                EntityKind::CustomEmoji(_) => style,
+                EntityKind::Mention
+                | EntityKind::MentionName(_)
+                | EntityKind::MediaTimestamp(_) => style.fg(palette().accent),
                 EntityKind::BotCommand => style.fg(palette().accent).add_modifier(Modifier::BOLD),
                 EntityKind::Hashtag => style.fg(palette().incoming).add_modifier(Modifier::BOLD),
                 EntityKind::Cashtag => style.fg(palette().accent).add_modifier(Modifier::ITALIC),
@@ -323,15 +328,6 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
                 })
                 .add_modifier(Modifier::BOLD),
         );
-        if show_sidebar_btn {
-            button(
-                frame,
-                app,
-                Rect::new(header.x, header.y, 4, 1),
-                if app.sidebar_hidden { "[▷]" } else { "[◁]" },
-                Action::ToggleSidebar,
-            );
-        }
         let search = app.input_mode == InputMode::Search;
         let inset = 1 + u16::from(search);
         let inner = Rect::new(
@@ -342,6 +338,15 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
         );
         app.hit_targets
             .push((rows[0], Target::Panel(Pane::Timeline)));
+        if show_sidebar_btn {
+            button(
+                frame,
+                app,
+                Rect::new(header.x, header.y, 4, 1),
+                if app.sidebar_hidden { "[▷]" } else { "[◁]" },
+                Action::ToggleSidebar,
+            );
+        }
 
         let controls = Layout::horizontal([
             Constraint::Min(0),
@@ -493,12 +498,12 @@ pub(super) fn message_body_rows<'a>(
         return;
     }
     let body_offset = message.text.len() - body.len();
-    let blocks = message
-        .info
-        .extras()
-        .entities
-        .iter()
-        .filter(|entity| matches!(entity.kind, EntityKind::Pre(_) | EntityKind::BlockQuote));
+    let blocks = message.info.extras().entities.iter().filter(|entity| {
+        matches!(
+            entity.kind,
+            EntityKind::Pre(_) | EntityKind::BlockQuote | EntityKind::ExpandableBlockQuote
+        )
+    });
     let mut start = body_offset;
     for logical_line in body
         .split_inclusive('\n')
@@ -534,13 +539,12 @@ pub(super) fn message_body_rows<'a>(
 pub(super) fn message_body_height(message: &Message, body: &str, width: usize) -> usize {
     if body.is_empty() {
         0
-    } else if !message
-        .info
-        .extras()
-        .entities
-        .iter()
-        .any(|entity| matches!(entity.kind, EntityKind::Pre(_) | EntityKind::BlockQuote))
-    {
+    } else if !message.info.extras().entities.iter().any(|entity| {
+        matches!(
+            entity.kind,
+            EntityKind::Pre(_) | EntityKind::BlockQuote | EntityKind::ExpandableBlockQuote
+        )
+    }) {
         text::row_count(body, width)
     } else {
         let mut height = 0;
@@ -1141,7 +1145,6 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled(status, status_style),
                 ]));
             }
-            let forward_rows = usize::from(message.info.extras().forwarded_from.is_some());
             if let Some(origin) = &message.info.extras().forwarded_from {
                 let name = app.store.forward_label(origin);
                 let label = format!("  ↳ 转发自 {}", name.replace(['\r', '\n'], " "));
@@ -1216,8 +1219,8 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
                         ),
                     ])
                 };
+                let quote_row = lines.next;
                 lines.push(quote_line);
-                let quote_row = before + divider + 1 + forward_rows;
                 if Some(reply.chat_id) == app.store.active_chat
                     && reply.message_id != 0
                     && !app.show_search
@@ -1276,7 +1279,12 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
             let inline = inline_media(message);
             let media_start = lines.next;
             if inline.is_some() {
-                lines.blank(media_height);
+                if app.media_hidden(message) && media_height > 0 {
+                    lines.push(Line::from("  [剧透媒体 · 按 v 揭示]"));
+                    lines.blank(media_height - 1);
+                } else {
+                    lines.blank(media_height);
+                }
             }
             if let (Some(media), Some(meta)) = (&message.media, &message.info.extras().media_meta)
                 && matches!(
@@ -1300,7 +1308,9 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     detail_parts.push(format_bytes(meta.size_bytes));
                 }
                 let (file_id, path) = media.detail_file();
-                let progress = if path.is_some() {
+                let progress = if app.media_hidden(message) {
+                    "剧透媒体 · 按 v 揭示".into()
+                } else if path.is_some() {
                     "已下载 · o 打开".into()
                 } else if app.cancelling_large_file(file_id) {
                     "正在取消下载…".into()
@@ -1597,24 +1607,27 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 message.id,
                 Rect::new(area.x, y, area.width.saturating_sub(1), h),
                 lines.visible,
-                inline.and_then(|media| {
-                    let start = media_start.max(top);
-                    let end = (media_start + media_height).min(top + usize::from(area.height));
-                    (end > start).then(|| {
-                        (
-                            media.clone(),
-                            Rect::new(
-                                area.x + 2,
-                                area.y + (start - top) as u16,
-                                width.min(50),
-                                (end - start) as u16,
-                            ),
-                            (start - media_start) as u16,
-                        )
-                    })
-                }),
+                inline
+                    .filter(|_| !app.media_hidden(message))
+                    .and_then(|media| {
+                        let start = media_start.max(top);
+                        let end = (media_start + media_height).min(top + usize::from(area.height));
+                        (end > start).then(|| {
+                            (
+                                media.clone(),
+                                Rect::new(
+                                    area.x + 2,
+                                    area.y + (start - top) as u16,
+                                    width.min(50),
+                                    (end - start) as u16,
+                                ),
+                                (start - media_start) as u16,
+                            )
+                        })
+                    }),
                 (!continuation
                     && !multi_active
+                    && !message.info.is_service
                     && before + divider >= top
                     && before + divider < top + usize::from(area.height))
                 .then(|| area.y + (before + divider - top) as u16),
@@ -1685,8 +1698,11 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     .iter()
                     .any(|(id, _, _)| *id == detail.file_id)
             {
-                app.visible_animations
-                    .push((detail.file_id, detail.size, detail.is_gif));
+                app.visible_animations.push((
+                    detail.file_id,
+                    detail.size,
+                    detail.builtin_animation,
+                ));
             }
             inline_media_view(frame, app, area, &media, media_height as u16, skip);
             app.hit_targets.push((area, Target::Media(id)));

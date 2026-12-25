@@ -258,7 +258,11 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
             ),
             palette().base(),
         );
-        let hint = if area.width >= 32 {
+        let hint = if app.has_recovery() {
+            "F12 恢复上次输入 · Ctrl+F12 丢弃备份"
+        } else if app.has_failed_draft() {
+            "F12 恢复未发送的草稿"
+        } else if area.width >= 32 {
             "点击写消息（或按 i）"
         } else {
             "点击写消息 · i"
@@ -284,14 +288,25 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
             .rposition(|r| r.start <= text::cursor(value, position))
             .unwrap_or(0)
             + 1;
-        let hint = if rows.len() > 1 {
+        let hint = if app.has_recovery() {
+            " · F12 恢复 · Ctrl+F12 丢弃备份".to_owned()
+        } else if app.has_failed_draft() {
+            " · F12 恢复失败草稿".to_owned()
+        } else if rows.len() > 1 {
             format!(" · 第 {current}/{} 行", rows.len())
         } else {
             String::new()
         };
         let reply = matches!(mode, InputMode::Reply(_));
-        let budget =
-            usize::from(area.width - 3 * u16::from(reply)).saturating_sub(text_width(&hint));
+        let silent_in_header = !editing && tools.width < 36 && app.silent_send;
+        let header_offset = 8 * u16::from(silent_in_header);
+        let title_area = Rect {
+            x: header.x + header_offset,
+            width: header.width.saturating_sub(header_offset),
+            ..header
+        };
+        let budget = usize::from(title_area.width.saturating_sub(3 * u16::from(reply)))
+            .saturating_sub(text_width(&hint));
         let mut title = match mode {
             InputMode::Reply(_) => "回复消息",
             InputMode::Edit(_) => "编辑消息",
@@ -319,7 +334,7 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         draw_line(
             frame,
-            header,
+            title_area,
             &Line::from(vec![
                 Span::styled(
                     text::ellipsize(&title, budget),
@@ -406,12 +421,7 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
         button(
             frame,
             app,
-            Rect::new(
-                tools.x + if tools.width < 36 { 12 } else { 21 },
-                tools.y,
-                7,
-                1,
-            ),
+            Rect::new(tools.x + 21, tools.y, 7, 1),
             if app.silent_send {
                 "[静音]"
             } else {

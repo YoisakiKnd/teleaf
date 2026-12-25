@@ -44,7 +44,13 @@ pub(super) fn bind_keys(b: Bridge, index: Signal<usize>, scroller: ElementRef) {
             if ime.is_some_and(|ime| ime.0.get_untracked()) {
                 return;
             }
-            let count = b.read(D::default(), |s| s.quick_entries().len());
+            let (count, more) = b.read(D::default(), |s| {
+                (s.quick_entries().len(), s.global_has_more())
+            });
+            if step > 0 && index.get_untracked() + 1 >= count && more {
+                b.action(Action::MoreGlobal);
+                return;
+            }
             index.update(|i| *i = i.saturating_add_signed(step).min(count.saturating_sub(1)));
             scroller.scroll_to_offset(
                 px(index.get_untracked().saturating_sub(2) as f32 * 60.),
@@ -64,8 +70,12 @@ pub(super) fn bind_keys(b: Bridge, index: Signal<usize>, scroller: ElementRef) {
 
 pub(super) fn submit_selected(b: Bridge, in_chat: Signal<bool>, index: Signal<usize>) {
     let target = b.read(D::default(), |s| {
-        let i = index.get_untracked();
-        Some((s.quick_entries().get(i)?.0, s.global_hit_key(i)))
+        let entries = s.quick_entries();
+        if entries.is_empty() {
+            return None;
+        }
+        let i = index.get_untracked().min(entries.len() - 1);
+        Some((entries[i].0, s.global_hit_key(i)))
     });
     if let Some((id, hit)) = target {
         open_hit(b, in_chat, id, hit);
@@ -119,7 +129,7 @@ pub(super) fn results_body(
                                 .gap_1()
                                 .child(
                                     text(if is_global {
-                                        "没有匹配的消息"
+                                        s.global_search_status().unwrap_or("没有匹配的消息")
                                     } else {
                                         "没有匹配的会话"
                                     })
@@ -133,6 +143,7 @@ pub(super) fn results_body(
                                     "尝试会话名称、@用户名或按 Tab 搜消息"
                                 }));
                         }
+                        let count = entries.len();
                         let mut body = view().gap_1();
                         for (i, (id, title, preview, remote)) in entries.into_iter().enumerate() {
                             let hit = s.global_hit_key(i);
@@ -166,8 +177,13 @@ pub(super) fn results_body(
                                 );
                             } else if let Some(c) = chat {
                                 if let Some(stamp) = c.last_stamp {
+                                    let today = teleaf_core::calendar::local(
+                                        teleaf_core::store::unix_now(),
+                                    );
                                     top_row = top_row.child(
-                                        text(stamp.time()).text_size(px(11.)).text_color(MUTED),
+                                        text(chat_list::chat_time(stamp, today))
+                                            .text_size(px(11.))
+                                            .text_color(MUTED),
                                     );
                                 }
                                 if c.unread > 0 && !is_global {
@@ -199,7 +215,13 @@ pub(super) fn results_body(
                                     .flex_none()
                                     .px_2()
                                     .gap_3()
-                                    .bg(move || if index.get() == i { ACTIVE } else { PANEL })
+                                    .bg(move || {
+                                        if index.get().min(count - 1) == i {
+                                            ACTIVE
+                                        } else {
+                                            PANEL
+                                        }
+                                    })
                                     .hover(|s| s.bg(SURFACE_HOVER))
                                     .rounded_xl()
                                     .test_id(&key)
@@ -214,6 +236,9 @@ pub(super) fn results_body(
                                             .child(note(preview).text_size(px(12.5)).truncate()),
                                     ),
                             );
+                        }
+                        if let Some(status) = s.global_search_status() {
+                            body = body.child(note(status));
                         }
                         if s.global_has_more() {
                             body = body.child(action(b, "更多结果", Action::MoreGlobal));

@@ -53,6 +53,10 @@ pub enum Icon {
     Location,
     Phone,
     User,
+    Calendar,
+    Clock,
+    Alert,
+    List,
 }
 
 pub fn icon(kind: Icon, color: AdaptiveColor) -> impl IntoElement {
@@ -151,6 +155,12 @@ pub fn icon_sized(kind: Icon, size: f32, color: AdaptiveColor) -> impl IntoEleme
             "M5.2 3.5h2.2l1.1 3.1-1.5 1.2a9.5 9.5 0 0 0 5.2 5.2l1.2-1.5 3.1 1.1v2.2a1.7 1.7 0 0 1-1.7 1.7A11.8 11.8 0 0 1 3.5 5.2 1.7 1.7 0 0 1 5.2 3.5Z"
         }
         User => "M10 10.2a3.3 3.3 0 1 0 0-6.6 3.3 3.3 0 0 0 0 6.6ZM4.2 16.5a5.8 5.8 0 0 1 11.6 0",
+        Calendar => {
+            "M4 5.5h12a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 16 17H4a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 4 5.5ZM6.5 3v2.5M13.5 3v2.5M2.5 9h15"
+        }
+        Clock => "M10 17a7 7 0 1 1 0-14 7 7 0 0 1 0 14ZM10 6.5V10l2.4 1.6",
+        Alert => "M10 17.5a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15ZM10 6.5v4.5M10 13.8h.01",
+        List => "M6.5 6h10M6.5 10h10M6.5 14h10M3.5 6h.01M3.5 10h.01M3.5 14h.01",
     };
     let markup = if filled {
         format!(

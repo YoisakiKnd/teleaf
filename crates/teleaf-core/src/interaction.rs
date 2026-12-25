@@ -88,7 +88,18 @@ pub fn zoomable(app: &CoreState) -> bool {
 }
 
 pub fn open_message_url(app: &mut CoreState, worker: &TdWorker, url: &str) -> bool {
-    if crate::sync::internal_link(url) {
+    if let Some(id) = url
+        .strip_prefix("tg://user?id=")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    {
+        app.start_link(
+            worker,
+            String::new(),
+            serde_json::json!({"@type":"createPrivateChat","user_id":id,"force":true}),
+        );
+        true
+    } else if crate::sync::internal_link(url) {
         let url = if url.starts_with("t.me/") {
             format!("https://{url}")
         } else {
@@ -149,6 +160,9 @@ fn submit_attachments(
     let Some(chat) = app.store.active_chat else {
         return;
     };
+    if !app.check_attachment_submission() {
+        return;
+    }
     let picker = app.attachments.as_mut().unwrap();
     let mut request = match picker.submit(chat, &photos) {
         Ok(request) => request,
@@ -161,14 +175,17 @@ fn submit_attachments(
     request["@extra"] = serde_json::json!(tag);
     if send_request(app, worker, request) {
         let picker = app.attachments.take().unwrap();
+        app.preview_generation = app.preview_generation.wrapping_add(1);
+        app.clipboard.cancel();
         let mut staged = picker
             .clipboard_images
-            .into_iter()
+            .iter()
             .filter(|file| request_uses_source(&picker.selected, &photos, &file.path))
+            .cloned()
             .collect::<Vec<_>>();
         staged.extend(photos.into_iter().filter_map(|photo| photo.staged));
         if !staged.is_empty() {
-            app.clipboard.submitted(tag, staged);
+            app.clipboard.submitted(tag.clone(), staged);
         }
         if picker.consume_path_draft {
             finish_input(app);
@@ -177,7 +194,10 @@ fn submit_attachments(
                 app.composer_focus = true;
             }
         }
+        app.retain_attachment(chat, tag, picker);
         app.notice = Some("附件已提交，上传结果见聊天记录".into());
+    } else if let Some(picker) = &mut app.attachments {
+        picker.error = app.notice.clone();
     }
 }
 
@@ -206,6 +226,27 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
     if !crate::menu::authorize(app, worker, action) {
         return true;
     }
+    if let Action::CopyCode(index) = action {
+        let Some(message) = app.selected_message() else {
+            return false;
+        };
+        let Some(entity) = message.info.extras().entities.get(index) else {
+            return false;
+        };
+        if !matches!(
+            entity.kind,
+            crate::store::EntityKind::Pre(_) | crate::store::EntityKind::Code
+        ) {
+            return false;
+        }
+        let Some(code) = message.text.get(entity.start..entity.end) else {
+            return false;
+        };
+        let result = app.host.write_clipboard_text(code);
+        app.notice_error = result.is_err();
+        app.notice = Some(result.map_or_else(|error| error, |()| "已复制代码".into()));
+        return true;
+    }
     if app.operation(worker, action) {
         return true;
     }
@@ -213,6 +254,12 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
         return false;
     }
     match action {
+        Action::RecoverDraft => {
+            app.recover_failed_draft();
+        }
+        Action::DiscardRecovery => {
+            app.discard_checkpoint();
+        }
         Action::Complete(i) => app.accept_completion(i),
         Action::BotToggle => app.toggle_keyboard(),
         Action::BotSend(i) => app.send_button(worker, i),
@@ -227,12 +274,15 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
         }
         Action::Confirm => {
             if app.attachments.is_some() {
+                if !app.check_attachment_submission() {
+                    return false;
+                }
+                let budget = app.attachment_budget();
                 let picker = app.attachments.as_mut().unwrap();
                 if picker.preparing.is_some() {
                     return false;
                 }
                 if picker.photos {
-                    let budget = app.clipboard.budget(&picker.clipboard_images);
                     match picker.prepare_and_wake(
                         &app.photo_worker_busy,
                         budget,
@@ -454,6 +504,7 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
         Action::ConfirmStorage => app.confirm_storage_cleanup(worker),
         Action::CancelStorage => app.parity.storage_confirmation = false,
         Action::ToggleMultiSelect => {
+            app.cancel_checked_copy();
             if !app.multi_select.is_empty() {
                 app.multi_select.clear();
             } else if let Some(id) = app.selected_message {
@@ -472,33 +523,31 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
             }
         }
         Action::MultiClear => {
+            app.cancel_checked_copy();
             app.multi_select.clear();
         }
         Action::MultiCopy => {
             if !app.multi_select.is_empty() {
                 let mut combined = String::new();
+                let mut ids = Vec::new();
                 for msg in app.active_messages() {
                     if app.multi_select.contains(&msg.id) && !msg.text.is_empty() {
+                        ids.push(msg.id);
                         if !combined.is_empty() {
                             combined.push('\n');
                         }
-                        combined.push_str(&msg.text);
+                        combined.push_str(
+                            msg.info
+                                .caption_start
+                                .and_then(|start| msg.text.get(start..))
+                                .unwrap_or(&msg.text),
+                        );
                     }
                 }
                 if combined.is_empty() {
                     app.notice = Some("所选消息没有可复制的文字".into());
                 } else {
-                    let count = app.multi_select.len();
-                    app.notice = Some(match app.host.write_clipboard_text(&combined) {
-                        Ok(()) => {
-                            app.multi_select.clear();
-                            format!("已复制 {count} 条消息文字")
-                        }
-                        Err(e) => {
-                            app.notice_error = true;
-                            format!("复制失败：{e}；可按 F6 使用终端选字")
-                        }
-                    });
+                    app.start_checked_copy(worker, ids, combined, true);
                 }
             }
         }
@@ -693,21 +742,36 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
             app.preview_view = crate::media::View::default();
             return changed;
         }
-        Action::ToggleSpoiler => {
-            if let Some(id) = app
-                .selected_message()
-                .filter(|m| m.has_spoiler())
-                .map(|m| m.id)
-                && !app.revealed_spoilers.remove(&id)
-            {
-                if app.revealed_spoilers.len() >= 128 {
-                    app.revealed_spoilers.clear();
+        Action::ToggleSpoiler | Action::ToggleMediaSpoiler => {
+            let Some(message) = app.selected_message().filter(|m| m.has_spoiler()) else {
+                return false;
+            };
+            let id = message.id;
+            let revealed = if action == Action::ToggleMediaSpoiler || !message.has_text_spoiler() {
+                if !message.info.extras().media_spoiler {
+                    return false;
                 }
-                app.revealed_spoilers.insert(id);
+                &mut app.revealed_media
+            } else {
+                &mut app.revealed_spoilers
+            };
+            if !revealed.remove(&id) {
+                if revealed.len() >= 128 {
+                    revealed.clear();
+                }
+                revealed.insert(id);
+            }
+            if app.preview_message == app.selected_message
+                && app.selected_message().is_some_and(|m| app.media_hidden(m))
+            {
+                app.close_preview();
             }
         }
         Action::OpenExternal => app.open_selected_external(),
         Action::Preview => {
+            if app.selected_message().is_some_and(|m| app.media_hidden(m)) {
+                return perform(app, worker, Action::ToggleMediaSpoiler);
+            }
             if let Some((id, active)) = app.selected_message().and_then(|msg| {
                 let media = msg.media.as_ref()?;
                 let (file_id, path) = media.detail_file();
@@ -821,11 +885,20 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
                     crate::quick_message::start(app, worker, action);
                 }
                 Action::Copy => {
+                    app.notice_error = false;
                     if let Some(msg) = app.selected_message() {
-                        app.notice = Some(match app.host.write_clipboard_text(&msg.text) {
-                            Ok(()) => "已复制文字".into(),
-                            Err(e) => e,
-                        });
+                        app.notice = Some(
+                            match app.host.write_clipboard_text(
+                                msg.info
+                                    .caption_start
+                                    .and_then(|start| msg.text.get(start..))
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&msg.text),
+                            ) {
+                                Ok(()) => "已复制文字".into(),
+                                Err(e) => e,
+                            },
+                        );
                     }
                 }
                 Action::Search => {
@@ -902,6 +975,16 @@ pub fn inline_button(
             open_message_url(app, worker, &url)
         }
         crate::store::InlineButtonKind::CopyText(s) => {
+            if app.protected_chat()
+                || app
+                    .active_messages()
+                    .iter()
+                    .any(|m| m.id == message_id && m.copy_restricted())
+            {
+                app.notice_error = true;
+                app.notice = Some("该消息禁止复制".into());
+                return true;
+            }
             let result = app.host.write_clipboard_text(&s);
             app.notice_error = result.is_err();
             app.notice =

@@ -432,6 +432,22 @@ fn storage(b: Bridge) -> View {
             })
         }))
         .child(note("清理后，查看照片和文件时可能需要重新下载。"))
+        .child(dynamic(move || {
+            let current = b.read(D::SETTINGS, |s| s.parallel_downloads);
+            let mut options = row().gap_2().px_4().py_2().flex_wrap();
+            for n in [1, 3, 6] {
+                options = options.child(
+                    chip(&format!("{n} 个"), current == n, move || {
+                        b.dispatch(Cmd::SetParallelDownloads(n))
+                    })
+                    .test_id(&format!("parallel-downloads-{n}")),
+                );
+            }
+            group("同时下载的文件和视频", options)
+        }))
+        .child(note(
+            "超出数量的任务会排队，离开会话会清除等待项。单个文件的分片由 TDLib 管理。",
+        ))
         .child(when(
             || !cfg!(any(target_os = "android", target_os = "ios")),
             move || {
@@ -444,7 +460,7 @@ fn storage(b: Bridge) -> View {
                         ))
                         .child(
                             link(Icon::Download, "选择下载目录", move || {
-                                spawn(async move {
+                                b.spawn(async move {
                                     match pick_paths(nsh_core::file_dialog::OpenDialog::folders())
                                         .await
                                     {
@@ -483,6 +499,7 @@ fn account(b: Bridge) -> View {
         ));
     }
     let (api_id, directory) = b.read(D::default(), |s| s.auth.config_summary());
+    let confirm = signal(None::<&'static str>);
     view()
         .child(group(
             "本机账号",
@@ -500,15 +517,59 @@ fn account(b: Bridge) -> View {
         ))
         .child(group(
             "登录管理",
-            view()
-                .child(link(Icon::User, "新登录", move || {
-                    b.dispatch(Cmd::AuthStartNewLogin)
-                }))
-                .child(
-                    btn_danger("退出登录", move || b.action(Action::Logout))
-                        .bg(PANEL)
-                        .min_h(px(48.)),
-                ),
+            dynamic(move || match confirm.get() {
+                Some("logout") => view()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .test_id("confirm-logout")
+                    .child(text(
+                        "确定要退出当前 Telegram 账号吗？本机登录状态将被清除。",
+                    ))
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(button("取消", move || confirm.set(None)))
+                            .child(
+                                btn_danger("确认退出", move || {
+                                    confirm.set(None);
+                                    b.dispatch(Cmd::ConfirmLogout);
+                                })
+                                .test_id("confirm-logout-ok"),
+                            ),
+                    ),
+                Some("new_login") => view()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .test_id("confirm-new-login")
+                    .child(text("创建新登录将切换当前会话，确定继续？"))
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(button("取消", move || confirm.set(None)))
+                            .child(
+                                btn_danger("继续新登录", move || {
+                                    confirm.set(None);
+                                    b.dispatch(Cmd::AuthStartNewLogin);
+                                })
+                                .test_id("confirm-new-login-ok"),
+                            ),
+                    ),
+                _ => view()
+                    .child(
+                        link(Icon::User, "新登录", move || {
+                            confirm.set(Some("new_login"))
+                        })
+                        .test_id("start-new-login"),
+                    )
+                    .child(
+                        btn_danger("退出登录", move || confirm.set(Some("logout")))
+                            .bg(PANEL)
+                            .min_h(px(48.))
+                            .test_id("logout-btn"),
+                    ),
+            }),
         ))
 }
 

@@ -38,6 +38,7 @@ pub(super) fn inline_media_view(
         let label = match media.kind {
             MediaKind::Sticker => "[贴纸]",
             MediaKind::Animation => "[GIF]",
+            MediaKind::Video => "[视频]",
             _ => "[图片]",
         };
         let detail_id = media.detail.as_ref().map_or(0, |detail| detail.file_id);
@@ -77,6 +78,7 @@ pub(super) fn inline_media_view(
         let label = match media.kind {
             MediaKind::Sticker => "[贴纸]",
             MediaKind::Animation => "[GIF]",
+            MediaKind::Video => "[视频]",
             _ => "[图片]",
         };
         frame.render_widget(
@@ -245,7 +247,7 @@ pub(super) fn preview_dialog(frame: &mut Frame, app: &mut App, area: Rect) {
     let media = app
         .active_messages()
         .iter()
-        .find(|message| message.id == id)
+        .find(|message| message.id == id && !app.media_hidden(message))
         .and_then(|message| message.media.clone());
     let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
     let zoomable = media

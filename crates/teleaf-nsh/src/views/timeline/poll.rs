@@ -70,22 +70,32 @@ pub(super) fn poll(b: Bridge, id: i64, p: &PollInfo) -> View {
         panel = panel.child(item);
     }
     if allowed && multi {
-        panel = panel.child(btn_primary("提交选择", move || {
-            let mut options = answers.get_untracked();
-            options.sort_unstable();
-            if !options.is_empty() {
-                b.dispatch(Cmd::VotePoll {
-                    message_id: id,
-                    options,
-                });
-            }
-        }));
+        let voted = p.voted();
+        panel = panel.child(btn_primary(
+            if voted {
+                "更新选择"
+            } else {
+                "提交选择"
+            },
+            move || {
+                let mut options = answers.get_untracked();
+                options.sort_unstable();
+                if !options.is_empty() || voted {
+                    b.dispatch(Cmd::VotePoll {
+                        message_id: id,
+                        options,
+                    });
+                }
+            },
+        ));
     }
     if p.is_quiz && (p.voted() || p.is_closed) {
         if let Some(i) = p.correct_option_id {
             panel = panel.child(note(format!("正确选项：{}", i + 1)).text_color(ACCENT));
         }
-        panel = panel.child(text(p.explanation.clone()));
+        if !p.explanation.is_empty() {
+            panel = panel.child(text(p.explanation.clone()));
+        }
     }
     panel.child(button("投票详情", move || select(b, id, Action::Poll)))
 }

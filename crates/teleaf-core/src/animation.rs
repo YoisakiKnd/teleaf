@@ -1,8 +1,10 @@
 //! One local animation preview at a time. Decoding and process waits stay off the UI thread.
+mod tgs;
+mod webm;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage, codecs::gif::GifDecoder};
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -12,21 +14,24 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-use std::{
-    io::BufRead,
-    process::{Command, Stdio},
-    sync::OnceLock,
-};
+#[cfg(all(
+    feature = "terminal-ffmpeg",
+    not(any(target_os = "ios", target_os = "android"))
+))]
+mod terminal;
+#[cfg(any(test, feature = "test-support"))]
+pub use tgs::tgs_fixture;
 
 const FRAME_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_FRAMES: usize = 60;
 pub const MAX_INLINE_SLOTS: usize = 4;
+/// NSH desktops provide Media Foundation, AVPlayer or GTK media surfaces.
+pub const SYSTEM_VIDEO: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
 const INLINE_SLOT_BUDGET: usize = 2 * 1024 * 1024;
 const INLINE_MAX_FRAMES: usize = 36;
-const MAX_INLINE_DECODES: usize = 2;
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-const FRAMERATE: u64 = 10;
+// Bound cold starts separately: a stream retains its worker after frame 1,
+// so treating it as a pending decode would starve slots three and four.
+const MAX_INLINE_STARTS: usize = 2;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, PartialEq, Eq)]
@@ -39,30 +44,84 @@ struct Target {
 }
 
 struct Frame {
-    rgba: Box<[u8]>,
+    rgba: Arc<Vec<u8>>,
     duration: Duration,
+}
+
+/// NSH can retain a frame while uploading it without copying the whole
+/// bitmap on the UI thread or keeping the rest of a chunk alive.
+#[derive(Clone)]
+pub struct SharedPixels(Arc<Vec<u8>>);
+impl AsRef<[u8]> for SharedPixels {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
 struct Frames {
     size: (u32, u32),
     frames: Vec<Frame>,
+    more: bool,
+}
+
+// Cargo can unify the terminal feature in a workspace build. Still choose the
+// backend per host, before even looking up a program on PATH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoBackend {
+    Native,
+    Terminal,
+}
+
+impl VideoBackend {
+    pub(crate) fn auto_download(self, size: u64, builtin: bool) -> bool {
+        builtin
+            || match self {
+                Self::Native => SYSTEM_VIDEO && size > 0,
+                Self::Terminal => has_ffmpeg(),
+            }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DecodeStop {
+    Failed(&'static str),
+    NativeVideo,
 }
 
 struct Job {
     target: Target,
     cancel: Arc<AtomicBool>,
-    result: Receiver<Result<Frames, &'static str>>,
+    notify: Arc<AtomicBool>,
+    result: Receiver<Result<Frames, DecodeStop>>,
+}
+
+struct RunningGuard {
+    active: Arc<AtomicBool>,
+    wake: Option<Arc<dyn crate::host::WakeHandle>>,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
+    }
 }
 
 pub struct Player {
+    backend: VideoBackend,
     wake: Option<Arc<dyn crate::host::WakeHandle>>,
     budget: usize,
     max_frames: usize,
     target: Option<Target>,
     job: Option<Job>,
+    running: Option<Arc<AtomicBool>>,
     frames: Option<Frames>,
-    error: Option<&'static str>,
+    stopped: Option<DecodeStop>,
     frame: usize,
+    serial: usize,
+    waiting: bool,
     next: Option<Instant>,
 }
 
@@ -73,8 +132,15 @@ impl Default for Player {
 }
 
 impl Player {
-    pub fn with_waker(wake: Arc<dyn crate::host::WakeHandle>) -> Self {
+    pub fn native_with_waker(wake: Arc<dyn crate::host::WakeHandle>) -> Self {
         let mut player = Self::default();
+        player.backend = VideoBackend::Native;
+        player.wake = Some(wake);
+        player
+    }
+    pub fn terminal_with_waker(wake: Arc<dyn crate::host::WakeHandle>) -> Self {
+        let mut player = Self::default();
+        player.backend = VideoBackend::Terminal;
         player.wake = Some(wake);
         player
     }
@@ -82,14 +148,24 @@ impl Player {
         Self {
             budget,
             max_frames,
+            backend: VideoBackend::Terminal,
             wake: None,
             target: None,
             job: None,
+            running: None,
             frames: None,
-            error: None,
+            stopped: None,
             frame: 0,
+            serial: 0,
+            waiting: false,
             next: None,
         }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|active| active.load(Ordering::Acquire))
     }
 
     pub fn request(&mut self, file: i32, path: &str, bounds: (u32, u32)) {
@@ -97,36 +173,52 @@ impl Player {
     }
 
     fn request_with_spawn(&mut self, file: i32, path: &str, bounds: (u32, u32), allow_spawn: bool) {
-        let target = Target {
-            file,
-            path: path.into(),
-            bounds,
-            budget: self.budget,
-            max_frames: self.max_frames,
-        };
-        if self.target.as_ref() == Some(&target) {
-            if allow_spawn && self.frames.is_none() && self.error.is_none() {
+        if bounds.0 == 0 || bounds.1 == 0 {
+            self.stop();
+            self.stopped = Some(DecodeStop::Failed("动图尺寸无效"));
+            return;
+        }
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.file == file && t.bounds == bounds && t.path == Path::new(path))
+        {
+            if allow_spawn && self.frames.is_none() && self.stopped.is_none() {
                 self.start();
             }
             return;
         }
         self.stop();
-        self.target = Some(target);
+        self.target = Some(Target {
+            file,
+            path: path.into(),
+            bounds,
+            budget: self.budget,
+            max_frames: self.max_frames,
+        });
         if allow_spawn {
             self.start();
         }
     }
 
     fn needs_start(&self) -> bool {
-        self.target.is_some() && self.job.is_none() && self.frames.is_none() && self.error.is_none()
+        self.target.is_some()
+            && self.job.is_none()
+            && !self.is_running()
+            && self.frames.is_none()
+            && self.stopped.is_none()
     }
 
-    fn is_decoding(&self) -> bool {
-        self.job.is_some()
+    fn starting(&self) -> bool {
+        self.frames.is_none() && (self.job.is_some() || self.is_running())
+    }
+
+    pub(crate) fn playing(&self) -> bool {
+        self.next.is_some()
     }
 
     fn start(&mut self) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.is_running() {
             return;
         }
         let Some(target) = self.target.clone() else {
@@ -136,33 +228,57 @@ impl Player {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let (send, result) = mpsc::sync_channel(1);
+        let notify = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let guard_running = Arc::clone(&running);
+        self.running = Some(running);
         self.job = Some(Job {
             target,
             cancel,
+            notify: notify.clone(),
             result,
         });
         let wake = self.wake.clone();
+        let guard_wake = wake.clone();
+        let backend = self.backend;
         thread::spawn(move || {
-            let decoded = decode(&worker_target, &worker_cancel);
-            let _ = send.send(decoded);
-            if let Some(wake) = wake {
-                wake.wake();
+            let _guard = RunningGuard {
+                active: guard_running,
+                wake: guard_wake,
+            };
+            let signal = || {
+                if let Some(wake) = &wake
+                    && notify.swap(false, Ordering::AcqRel)
+                {
+                    wake.wake();
+                }
+            };
+            let publish = |frames| {
+                send.send(Ok(frames)).map_err(|_| "动图已关闭")?;
+                signal();
+                Ok(())
+            };
+            let decoded =
+                decode_for_player(backend, &worker_target, &worker_cancel, Some(&publish));
+            if send.send(decoded).is_ok() {
+                signal();
             }
         });
     }
 
     pub fn stop(&mut self) {
-        if let Some(job) = &self.job {
+        if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
-            // Discard a result that already arrived, or cancel the worker's next frame.
-            if !matches!(job.result.try_recv(), Err(TryRecvError::Empty)) {
-                self.job = None;
-            }
+            job.notify.store(true, Ordering::Release);
+            // Dropping the receiver immediately closes the channel so a cold-starting
+            // or streaming worker discards its RGBA chunk and exits instead of blocking.
         }
         self.target = None;
         self.frames = None;
-        self.error = None;
+        self.stopped = None;
         self.frame = 0;
+        self.serial = 0;
+        self.waiting = false;
         self.next = None;
     }
 
@@ -175,47 +291,98 @@ impl Player {
     }
 
     fn poll_with_spawn(&mut self, now: Instant, allow_spawn: bool) -> bool {
-        if let Some(job) = &self.job {
-            let result = match job.result.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => Some(Err("动图解码已中断")),
-                Err(TryRecvError::Empty) => None,
+        let mut changed = false;
+        // Use the preceding deadline, not the eventual UI wake time. Drop
+        // overdue frames rather than accumulating timer jitter indefinitely.
+        for _ in 0..5 {
+            let mut at = now;
+            if let Some(frames) = &self.frames {
+                let Some(next) = self.next.filter(|next| *next <= now) else {
+                    return changed;
+                };
+                at = next;
+                if self.frame + 1 < frames.frames.len() || !frames.more {
+                    self.frame = (self.frame + 1) % frames.frames.len();
+                    self.serial = self.serial.wrapping_add(1);
+                    self.next = Some(at + frames.frames[self.frame].duration);
+                    changed = true;
+                    continue;
+                }
+            }
+            let Some(job) = self.job.as_ref() else {
+                if allow_spawn && self.needs_start() {
+                    self.start();
+                }
+                return changed;
             };
-            if let Some(result) = result {
-                let job = self.job.take().unwrap();
-                if job.cancel.load(Ordering::Relaxed) || self.target.as_ref() != Some(&job.target) {
-                    if allow_spawn {
-                        self.start();
+            // Only arm a wake when the queue has run dry. Recheck after
+            // arming to cover a producer publishing between read and sleep.
+            let mut ready = job.result.try_recv();
+            if matches!(ready, Err(TryRecvError::Empty)) {
+                job.notify.store(true, Ordering::Release);
+                ready = job.result.try_recv();
+            }
+            let result = match ready {
+                Ok(r) => r,
+                Err(TryRecvError::Disconnected) => Err(DecodeStop::Failed("动图解码已中断")),
+                Err(TryRecvError::Empty) => {
+                    self.waiting = self.wake.is_some();
+                    if self.next.is_some() && !self.waiting {
+                        self.next = Some(now + Duration::from_millis(16));
                     }
-                    return false;
+                    return changed;
                 }
-                match result {
-                    Ok(frames) => {
-                        self.next =
-                            (frames.frames.len() > 1).then(|| now + frames.frames[0].duration);
-                        self.frames = Some(frames);
+            };
+            job.notify.store(false, Ordering::Release);
+            if self.waiting {
+                at = now;
+                self.waiting = false;
+            }
+            if job.cancel.load(Ordering::Relaxed) || self.target.as_ref() != Some(&job.target) {
+                self.job = None;
+                if allow_spawn {
+                    self.start();
+                }
+                return changed;
+            }
+            match result {
+                Ok(frames) => {
+                    if !frames.more {
+                        self.job = None;
                     }
-                    Err(error) => self.error = Some(error),
+                    self.next = (frames.more || frames.frames.len() > 1)
+                        .then(|| at + frames.frames[0].duration);
+                    if self.frames.is_some() {
+                        self.serial = self.serial.wrapping_add(1);
+                    }
+                    self.frame = 0;
+                    self.frames = Some(frames);
+                    changed = true;
                 }
-                return true;
+                Err(error) => {
+                    self.job = None;
+                    self.next = None;
+                    self.frames = None;
+                    self.stopped = Some(error);
+                    return true;
+                }
             }
         }
-        if self.next.is_some_and(|next| now >= next)
+        if self.next.is_some_and(|n| n <= now)
             && let Some(frames) = &self.frames
         {
-            self.frame = (self.frame + 1) % frames.frames.len();
             self.next = Some(now + frames.frames[self.frame].duration);
-            return true;
         }
-        false
+        changed
     }
 
     pub fn toggle(&mut self, now: Instant) -> bool {
         if let Some(frames) = self
             .frames
             .as_ref()
-            .filter(|frames| frames.frames.len() > 1)
+            .filter(|frames| frames.more || frames.frames.len() > 1)
         {
+            self.waiting = false;
             self.next = if self.next.is_some() {
                 None
             } else {
@@ -227,16 +394,34 @@ impl Player {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.next
+        self.next.filter(|_| !self.waiting)
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.stopped, Some(DecodeStop::Failed(_)))
+    }
+
+    pub(crate) fn native_video(&self) -> Option<(i32, &str)> {
+        let DecodeStop::NativeVideo = self.stopped? else {
+            return None;
+        };
+        let target = self.target.as_ref()?;
+        target
+            .path
+            .is_absolute()
+            .then_some((target.file, target.path.to_str()?))
     }
 
     pub fn hint(&self) -> &'static str {
-        if let Some(error) = self.error {
-            error
+        if let Some(stop) = self.stopped {
+            match stop {
+                DecodeStop::Failed(error) => error,
+                DecodeStop::NativeVideo => "系统播放器",
+            }
         } else if self
             .frames
             .as_ref()
-            .is_some_and(|frames| frames.frames.len() == 1)
+            .is_some_and(|frames| !frames.more && frames.frames.len() == 1)
         {
             "静态帧 · o 用系统程序打开"
         } else if self.frames.is_some() {
@@ -251,12 +436,19 @@ impl Player {
     }
 
     pub fn frame_index(&self) -> Option<usize> {
-        self.frames.as_ref().map(|_| self.frame)
+        self.frames.as_ref().map(|_| self.serial)
     }
 
     pub fn frame_rgba(&self) -> Option<(&[u8], (u32, u32))> {
         let frames = self.frames.as_ref()?;
         Some((&frames.frames[self.frame].rgba, frames.size))
+    }
+    pub(crate) fn shared_frame(&self) -> Option<(SharedPixels, (u32, u32))> {
+        let frames = self.frames.as_ref()?;
+        Some((
+            SharedPixels(frames.frames[self.frame].rgba.clone()),
+            frames.size,
+        ))
     }
     pub fn image(&self) -> Option<DynamicImage> {
         let frames = self.frames.as_ref()?;
@@ -294,26 +486,54 @@ impl Default for InlinePool {
 }
 
 impl InlinePool {
-    pub fn with_waker(wake: Arc<dyn crate::host::WakeHandle>) -> Self {
+    pub fn native_with_waker(wake: Arc<dyn crate::host::WakeHandle>) -> Self {
         let mut pool = Self::default();
         for slot in &mut pool.slots {
+            slot.backend = VideoBackend::Native;
             slot.wake = Some(wake.clone());
         }
         pool
     }
+    pub fn terminal_with_waker(wake: Arc<dyn crate::host::WakeHandle>) -> Self {
+        let mut pool = Self::default();
+        for slot in &mut pool.slots {
+            slot.backend = VideoBackend::Terminal;
+            slot.wake = Some(wake.clone());
+        }
+        pool
+    }
+    pub fn frame_index(&self, id: i32) -> Option<usize> {
+        self.slots
+            .iter()
+            .find(|s| s.target.as_ref().is_some_and(|t| t.file == id))?
+            .frame_index()
+    }
+
     pub fn frame_rgba(&self, id: i32) -> Option<(&[u8], (u32, u32))> {
         self.slots
             .iter()
             .find(|s| s.target.as_ref().is_some_and(|t| t.file == id))?
             .frame_rgba()
     }
+    pub(crate) fn shared_frame(&self, id: i32) -> Option<(SharedPixels, (u32, u32))> {
+        self.slots
+            .iter()
+            .find(|s| s.target.as_ref().is_some_and(|t| t.file == id))?
+            .shared_frame()
+    }
+    pub(crate) fn native_video(&self, id: i32) -> Option<&str> {
+        self.slots
+            .iter()
+            .filter_map(Player::native_video)
+            .find_map(|(file, path)| (file == id).then_some(path))
+    }
     pub fn begin_frame(&mut self) {
         self.deferred.clear();
         self.seen = [false; MAX_INLINE_SLOTS];
     }
 
-    fn active_decodes(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.is_decoding()).count()
+    fn starting_count(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.starting()).count()
     }
 
     pub fn request(&mut self, file: i32, path: &str, bounds: (u32, u32)) -> Option<(usize, usize)> {
@@ -336,7 +556,7 @@ impl InlinePool {
             return None;
         };
         self.seen[slot_index] = true;
-        let allow_spawn = self.active_decodes() < MAX_INLINE_DECODES;
+        let allow_spawn = self.starting_count() < MAX_INLINE_STARTS;
         self.slots[slot_index].request_with_spawn(file, path, bounds, allow_spawn);
         self.slots[slot_index]
             .frame_index()
@@ -383,17 +603,17 @@ impl InlinePool {
     }
 
     fn kick_pending(&mut self) {
-        let mut active = self.active_decodes();
-        if active >= MAX_INLINE_DECODES {
+        let mut active = self.starting_count();
+        if active >= MAX_INLINE_STARTS {
             return;
         }
         for slot in &mut self.slots {
-            if active >= MAX_INLINE_DECODES {
+            if active >= MAX_INLINE_STARTS {
                 break;
             }
             if slot.needs_start() {
                 slot.start();
-                if slot.is_decoding() {
+                if slot.starting() {
                     active += 1;
                 }
             }
@@ -419,272 +639,252 @@ impl InlinePool {
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(
+    feature = "terminal-ffmpeg",
+    not(any(target_os = "ios", target_os = "android"))
+))]
 pub fn has_ffmpeg() -> bool {
-    FFMPEG.get_or_init(find_ffmpeg).is_some()
+    terminal::program().is_some()
 }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(not(all(
+    feature = "terminal-ffmpeg",
+    not(any(target_os = "ios", target_os = "android"))
+)))]
 pub fn has_ffmpeg() -> bool {
     false
 }
 
-fn decode(target: &Target, cancel: &AtomicBool) -> Result<Frames, &'static str> {
-    let mut file =
-        BufReader::new(File::open(&target.path).map_err(|_| "无法读取动图 · o 用系统程序打开")?);
-    let mut magic = [0; 6];
-    file.read_exact(&mut magic)
-        .map_err(|_| "无法读取动图 · o 用系统程序打开")?;
-    if matches!(&magic, b"GIF87a" | b"GIF89a") {
-        return decode_gif(target, cancel);
+#[cfg(test)]
+fn decode(target: &Target, cancel: &AtomicBool) -> Result<Frames, DecodeStop> {
+    decode_for_player(VideoBackend::Native, target, cancel, None)
+}
+
+type Publish<'a> = dyn Fn(Frames) -> Result<(), &'static str> + 'a;
+fn decode_for_player(
+    backend: VideoBackend,
+    target: &Target,
+    cancel: &AtomicBool,
+    publish: Option<&Publish<'_>>,
+) -> Result<Frames, DecodeStop> {
+    const READ: DecodeStop = DecodeStop::Failed("无法读取动图 · o 用系统程序打开");
+    if target.bounds.0 == 0 || target.bounds.1 == 0 {
+        return Err(DecodeStop::Failed("动图尺寸无效"));
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let mut file = BufReader::new(File::open(&target.path).map_err(|_| READ)?);
+    let mut magic = [0; 12];
+    file.read_exact(&mut magic).map_err(|_| READ)?;
+    file.rewind().map_err(|_| READ)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(READ);
+    }
+    // Inspect the file itself, not the extension of a TDLib cache entry.
+    if magic.starts_with(&[0x1f, 0x8b, 8]) {
+        return tgs::decode(target, cancel, file, publish).map_err(DecodeStop::Failed);
+    }
+    // Only native MP4 goes to a system surface. WebM needs its own alpha plane.
+    let is_webm = magic.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+    if &magic[4..8] != b"ftyp" && !is_webm {
+        return decode_image(
+            target,
+            cancel,
+            file,
+            image::guess_format(&magic).ok(),
+            publish,
+        )
+        .map_err(DecodeStop::Failed);
+    }
+    if is_webm {
+        match webm::decode(target, cancel, file, publish) {
+            Ok(frames) => return Ok(frames),
+            Err(error) if backend == VideoBackend::Native => {
+                // Never route a failed alpha stream to an opaque video surface.
+                return Err(DecodeStop::Failed(error));
+            }
+            Err(_) => {}
+        }
+    }
+    if backend == VideoBackend::Native {
+        if SYSTEM_VIDEO && target.path.is_absolute() {
+            return Err(DecodeStop::NativeVideo);
+        }
+        return Err(DecodeStop::Failed("当前无法播放此视频动图"));
+    }
+    #[cfg(all(
+        feature = "terminal-ffmpeg",
+        not(any(target_os = "ios", target_os = "android"))
+    ))]
     {
-        let program = FFMPEG.get_or_init(find_ffmpeg).as_deref();
-        decode_video(program, target, cancel)
+        terminal::decode_video(terminal::program(), target, cancel, publish)
+            .map_err(DecodeStop::Failed)
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    {
-        Err("此平台仅支持静态预览，请用系统播放器打开")
-    }
+    #[cfg(not(all(
+        feature = "terminal-ffmpeg",
+        not(any(target_os = "ios", target_os = "android"))
+    )))]
+    Err(DecodeStop::Failed("当前终端不支持视频动图"))
 }
 
 fn frame_limit(size: (u32, u32), budget: usize, max_frames: usize) -> usize {
+    let bytes = frame_bytes(size);
+    if bytes == 0 {
+        return 0;
+    }
     // Reserve one more raw frame for preparing the visible image.
-    (budget / frame_bytes(size))
-        .saturating_sub(1)
-        .min(max_frames)
+    (budget / bytes).saturating_sub(1).min(max_frames)
 }
 
 fn frame_bytes((w, h): (u32, u32)) -> usize {
-    w as usize * h as usize * 4
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(0)
 }
 
-fn decode_gif(target: &Target, cancel: &AtomicBool) -> Result<Frames, &'static str> {
-    const ERROR: &str = "无法解码 GIF · o 用系统程序打开";
-    let mut decoder = GifDecoder::new(BufReader::new(File::open(&target.path).map_err(|_| ERROR)?))
-        .map_err(|_| ERROR)?;
-    let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 4_000_000 {
-        return Err("GIF 像素超出预览限制 · o 用系统程序打开");
-    }
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    decoder.set_limits(limits).map_err(|_| ERROR)?;
-    let size = crate::resample::fit(
-        width,
-        height,
-        target.bounds.0.min(width),
-        target.bounds.1.min(height),
-    );
-    let mut frames = Vec::new();
-    let deadline = Instant::now() + DECODE_TIMEOUT;
-    for frame in decoder
-        .into_frames()
-        .take(frame_limit(size, target.budget, target.max_frames))
-    {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            return Err(ERROR);
-        }
-        let frame = frame.map_err(|_| ERROR)?;
-        let (numerator, denominator) = frame.delay().numer_denom_ms();
-        let duration = if numerator == 0 {
-            100
-        } else {
-            u64::from(numerator / denominator).clamp(84, 10_000)
-        };
-        let source = frame.into_buffer();
-        let rgba = if (width, height) == size {
-            source
-        } else {
-            crate::resample::crop_resize(
-                &DynamicImage::ImageRgba8(source),
-                (0, 0, width, height),
-                size.0,
-                size.1,
-            )
-        };
-        frames.push(Frame {
-            rgba: rgba.into_raw().into_boxed_slice(),
-            duration: Duration::from_millis(duration),
-        });
-    }
-    if frames.is_empty() || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-        Err(ERROR)
-    } else {
-        Ok(Frames { size, frames })
-    }
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    meta.is_file()
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn find_ffmpeg() -> Option<PathBuf> {
-    let binary = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    if let Some(path) = std::env::var_os("PATH")
-        && let Some(found) = std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(binary))
-            .find(|candidate| is_executable_file(candidate))
-    {
-        return Some(found);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for fallback in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
-            let candidate = PathBuf::from(fallback);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn decode_video(
-    program: Option<&Path>,
+fn decode_image(
     target: &Target,
     cancel: &AtomicBool,
+    file: BufReader<File>,
+    format: Option<image::ImageFormat>,
+    publish: Option<&Publish<'_>>,
 ) -> Result<Frames, &'static str> {
-    const ERROR: &str = "无法播放动图 · o 用系统程序打开";
-    let program = program.ok_or("安装 ffmpeg 可播放动图 · o 用系统程序打开")?;
-    let path = target.path.canonicalize().map_err(|_| ERROR)?;
-    let size @ (width, height) = target.bounds;
-    let limit = frame_limit(size, target.budget, target.max_frames);
-    let filter = format!(
-        "fps={FRAMERATE},scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba"
-    );
-    let mut child = Command::new(program)
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-format_whitelist",
-            "mov,matroska,webm",
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-map",
-            "0:v:0",
-            "-vf",
-            &filter,
-            "-frames:v",
-            &limit.to_string(),
-            "-threads",
-            "1",
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "pam",
-            "-pix_fmt",
-            "rgba",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ERROR)?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    // PAM frames carry their fitted dimensions, so letterboxing need not occupy
-    // the frame budget. Only accept bounded, fixed-size RGBA frames from ffmpeg.
-    let reader = thread::spawn(move || {
-        let mut frames = Vec::with_capacity(limit);
-        let mut actual = None;
-        let mut stream = BufReader::new(stdout);
-        for _ in 0..limit {
-            if stream.fill_buf().ok()?.is_empty() {
+    use image::{
+        ImageFormat,
+        codecs::{png::PngDecoder, webp::WebPDecoder},
+    };
+    const ERROR: &str = "无法解码动图 · o 用系统程序打开";
+    let mut frames = Vec::new();
+    let mut streaming = false;
+    let mut deadline = Instant::now() + DECODE_TIMEOUT;
+    let mut source = file.into_inner();
+    loop {
+        source.rewind().map_err(|_| ERROR)?;
+        let file = BufReader::new(source.try_clone().map_err(|_| ERROR)?);
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        limits.max_image_width = Some(32768);
+        limits.max_image_height = Some(32768);
+        let dimensions = |(w, h): (u32, u32)| {
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 4_000_000 {
+                return Err("动图像素超出预览限制 · o 用系统程序打开");
+            }
+            Ok((w, h))
+        };
+        let ((width, height), mut frames_iter) = match format {
+            Some(ImageFormat::Gif) => {
+                let mut decoder = GifDecoder::new(file).map_err(|_| ERROR)?;
+                decoder.set_limits(limits).map_err(|_| ERROR)?;
+                (dimensions(decoder.dimensions())?, decoder.into_frames())
+            }
+            Some(ImageFormat::WebP) => {
+                let mut decoder = WebPDecoder::new(file).map_err(|_| ERROR)?;
+                decoder.set_limits(limits).map_err(|_| ERROR)?;
+                (dimensions(decoder.dimensions())?, decoder.into_frames())
+            }
+            Some(ImageFormat::Png) => {
+                let decoder = PngDecoder::with_limits(file, limits).map_err(|_| ERROR)?;
+                (
+                    dimensions(decoder.dimensions())?,
+                    decoder.apng().map_err(|_| ERROR)?.into_frames(),
+                )
+            }
+            _ => return Err(ERROR),
+        };
+        let size = crate::resample::fit(
+            width,
+            height,
+            target.bounds.0.min(width),
+            target.bounds.1.min(height),
+        );
+        // Current, queued and producer chunks share one fixed RGBA budget.
+        // Loop by rewinding the original handle, never by reopening a path.
+        let limit = frame_limit(size, target.budget, target.max_frames);
+        let cold_chunk = (limit / 3).min(10);
+        // Keep small loops cached, but retain less lookahead for a stream.
+        let mut chunk = if streaming {
+            cold_chunk.min(2)
+        } else {
+            cold_chunk
+        };
+        if publish.is_some() && chunk == 0 {
+            return Err(ERROR);
+        }
+        let mut count = 0;
+        // next() itself decodes and composites a full canvas. Check before it,
+        // not just inside a for loop after the allocation has already happened.
+        while publish.is_some() || count < limit {
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return Err(ERROR);
+            }
+            let Some(frame) = frames_iter.next() else {
                 break;
+            };
+            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return Err(ERROR);
             }
-            let mut header = String::new();
-            while !header.ends_with("ENDHDR\n") {
-                if (&mut stream)
-                    .take(256_u64.checked_sub(header.len() as u64)?)
-                    .read_line(&mut header)
-                    .ok()?
-                    == 0
-                {
-                    return None;
-                }
-            }
-            let mut lines = header.lines();
-            if lines.next()? != "P7" {
-                return None;
-            }
-            let w = lines.next()?.strip_prefix("WIDTH ")?.parse::<u32>().ok()?;
-            let h = lines.next()?.strip_prefix("HEIGHT ")?.parse::<u32>().ok()?;
-            if w == 0
-                || h == 0
-                || w > width
-                || h > height
-                || actual.is_some_and(|s| s != (w, h))
-                || lines.next()? != "DEPTH 4"
+            let frame = frame.map_err(|_| ERROR)?;
+            count += 1;
+            // With one-frame chunks, look ahead just once so a still image
+            // doesn't turn into a continuously re-decoded animation.
+            if chunk == 1
+                && !streaming
+                && count == 2
+                && let Some(push) = publish
             {
-                return None;
+                push(Frames {
+                    size,
+                    frames: std::mem::take(&mut frames),
+                    more: true,
+                })?;
+                streaming = true;
+                deadline = Instant::now() + DECODE_TIMEOUT;
             }
-            actual = Some((w, h));
-            let mut rgba = vec![0; frame_bytes((w, h))].into_boxed_slice();
-            stream.read_exact(&mut rgba).ok()?;
+            let (numerator, denominator) = frame.delay().numer_denom_ms();
+            let duration = if numerator == 0 {
+                100
+            } else {
+                u64::from(numerator / denominator).clamp(16, 10_000)
+            };
+            let source = frame.into_buffer();
+            let rgba = if (width, height) == size {
+                source
+            } else {
+                crate::resample::crop_resize(
+                    &DynamicImage::ImageRgba8(source),
+                    (0, 0, width, height),
+                    size.0,
+                    size.1,
+                )
+            };
             frames.push(Frame {
-                rgba,
-                duration: Duration::from_millis(1000 / FRAMERATE),
+                rgba: Arc::new(rgba.into_raw()),
+                duration: Duration::from_millis(duration),
+            });
+            if frames.len() == chunk
+                && (streaming || chunk > 1)
+                && let Some(push) = publish
+            {
+                streaming = true;
+                push(Frames {
+                    size,
+                    frames: std::mem::take(&mut frames),
+                    more: true,
+                })?;
+                // Waiting for the consumer (including pause) isn't decode time.
+                deadline = Instant::now() + DECODE_TIMEOUT;
+                chunk = chunk.min(2);
+            }
+        }
+        if count == 0 || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(ERROR);
+        }
+        if !streaming {
+            return Ok(Frames {
+                size,
+                frames,
+                more: false,
             });
         }
-        Some(Frames {
-            size: actual?,
-            frames,
-        })
-    });
-    let deadline = Instant::now() + DECODE_TIMEOUT;
-    let success = loop {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            break false;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => break false,
-        }
-    };
-    if !success {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    let frames = reader.join().map_err(|_| ERROR)?;
-    if success {
-        frames.ok_or(ERROR)
-    } else {
-        Err(ERROR)
     }
 }
 
@@ -710,6 +910,260 @@ pub fn gif_fixture() -> crate::staging::TemporaryImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_apng_and_webp_use_file_signatures_and_keep_frame_delays() {
+        // Two 1x1 frames. Use the existing lossless encoder for WebP's VP8L
+        // chunks; the image crate only writes single-frame RIFF containers.
+        fn chunk(out: &mut Vec<u8>, code: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(code);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        let mut webp = b"WEBP".to_vec();
+        chunk(&mut webp, b"VP8X", &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        chunk(&mut webp, b"ANIM", &[0; 6]);
+        let mut apng = Vec::new();
+        let mut encoder = png::Encoder::new(&mut apng, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_animated(2, 0).unwrap();
+        encoder.set_frame_delay(150, 1000).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for rgb in [[255, 0, 0], [0, 0, 255]] {
+            writer.write_image_data(&rgb).unwrap();
+            let mut encoded = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+                .encode(&rgb, 1, 1, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            let mut frame = vec![0; 16];
+            frame[12] = 150;
+            frame[15] = 2; // replace, not alpha blend over the previous frame
+            frame.extend_from_slice(&encoded[12..]);
+            chunk(&mut webp, b"ANMF", &frame);
+        }
+        writer.finish().unwrap();
+        let mut riff = Vec::new();
+        chunk(&mut riff, b"RIFF", &webp);
+        for bytes in [apng, riff] {
+            let (file, handle) = crate::staging::temporary_file("dat").unwrap();
+            drop(handle);
+            std::fs::write(&file.path, bytes).unwrap();
+            let mut target = Target {
+                file: 1,
+                path: file.path.clone(),
+                bounds: (80, 80),
+                budget: INLINE_SLOT_BUDGET,
+                max_frames: INLINE_MAX_FRAMES,
+            };
+            let frames = decode(&target, &AtomicBool::new(false)).unwrap();
+            assert_eq!(frames.size, (1, 1));
+            assert_eq!(frames.frames.len(), 2);
+            assert_eq!(frames.frames[0].duration, Duration::from_millis(150));
+            assert_eq!(&*frames.frames[1].rgba, &[0, 0, 255, 255]);
+            target.max_frames = 1;
+            assert_eq!(
+                decode(&target, &AtomicBool::new(false))
+                    .unwrap()
+                    .frames
+                    .len(),
+                1
+            );
+            assert!(decode(&target, &AtomicBool::new(true)).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_images_never_hand_off_to_video() {
+        let file = gif_fixture();
+        let mut data = std::fs::read(&file.path).unwrap();
+        data[6..10].copy_from_slice(&[0x00, 0x10, 0x00, 0x10]); // 4096² canvas
+        let target = Target {
+            file: 17,
+            path: file.path.clone(),
+            bounds: (80, 80),
+            budget: INLINE_SLOT_BUDGET,
+            max_frames: INLINE_MAX_FRAMES,
+        };
+        let mut player = Player::default();
+        player.target = Some(target.clone());
+        for bytes in [
+            data.as_slice(),
+            b"broken image",
+            b"RIFF\0\0\0\0WEBP",
+            b"GIF89a",
+        ] {
+            std::fs::write(&file.path, bytes).unwrap();
+            player.stopped = decode(&target, &AtomicBool::new(false)).err();
+            assert!(matches!(player.stopped, Some(DecodeStop::Failed(_))));
+            assert!(player.native_video().is_none());
+        }
+        player.stopped = Some(DecodeStop::NativeVideo);
+        player.target.as_mut().unwrap().path = "relative.mp4".into();
+        assert!(player.native_video().is_none());
+    }
+
+    #[test]
+    fn native_mp4_handoff_is_not_a_decode_failure_or_a_frame_timer() {
+        let (file, output) = crate::staging::temporary_file("dat").unwrap();
+        drop(output);
+        std::fs::write(&file.path, b"\0\0\0\x10ftypisom\0\0\0\0").unwrap();
+        let path = file.path.to_str().unwrap();
+        let mut player = Player::native_with_waker(Arc::new(crate::host::NoopWaker));
+        player.request(77, path, (192, 192));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !player.poll(Instant::now()) {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(player.native_video(), Some((77, path)));
+        assert!(!player.failed());
+        assert!(player.deadline().is_none());
+        player.request(77, path, (192, 192));
+        assert!(player.job.is_none());
+        player.stop();
+        assert!(player.native_video().is_none());
+    }
+
+    #[test]
+    fn tgs_prefetch_sleeps_while_paused_and_shares_ui_pixels() {
+        struct Wake(mpsc::Sender<()>);
+        impl crate::host::WakeHandle for Wake {
+            fn wake(&self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut player = Player::native_with_waker(Arc::new(Wake(tx)));
+        let fixture = tgs_fixture();
+        player.request(1, fixture.path.to_str().unwrap(), (192, 192));
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let now = Instant::now();
+        assert!(player.poll(now));
+        assert!(player.toggle(now));
+        let (held, _) = player.shared_frame().unwrap();
+        assert_eq!(
+            held.as_ref().as_ptr(),
+            player.frame_rgba().unwrap().0.as_ptr()
+        );
+        assert!(player.deadline().is_none());
+        // Only a consumer waiting on an empty queue needs a wake. A paused
+        // player may prefetch but cannot keep rescheduling the UI thread.
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        player.stop();
+        assert_eq!(held.as_ref().len(), 192 * 192 * 4);
+    }
+
+    #[test]
+    fn daily_four_long_animations_stream_without_starving_new_slots() {
+        use image::{Delay, Frame as GifFrame, Rgba, codecs::gif::GifEncoder};
+        let (file, out) = crate::staging::temporary_file("gif").unwrap();
+        let mut encoder = GifEncoder::new(out);
+        for i in 0..17 {
+            encoder
+                .encode_frame(GifFrame::from_parts(
+                    RgbaImage::from_pixel(8, 8, Rgba([i, 0, 0, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(40, 1),
+                ))
+                .unwrap();
+        }
+        drop(encoder);
+        let mut pool = InlinePool::default();
+        pool.begin_frame();
+        for id in 1..=4 {
+            pool.slots[id - 1] = Player::with_limits(4 * 8 * 8 * 4, 36);
+            pool.request(id as i32, file.path.to_str().unwrap(), (8, 8));
+        }
+        pool.finish_frame();
+        assert_eq!(pool.starting_count(), 2);
+        let mut now = Instant::now();
+        let timeout = now + Duration::from_secs(5);
+        while pool
+            .slots
+            .iter()
+            .any(|s| s.frame_index().unwrap_or_default() < 35)
+        {
+            assert!(Instant::now() < timeout);
+            pool.poll(now);
+            for slot in &pool.slots {
+                if let Some(index) = slot.frame_index() {
+                    assert_eq!(slot.frame_rgba().unwrap().0[0], (index % 17) as u8);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+            now = pool.deadline().unwrap_or(now);
+        }
+        pool.stop_all();
+        assert!(pool.deadline().is_none());
+    }
+
+    #[test]
+    fn daily_long_gif_keeps_40ms_pacing_streams_tail_and_stops() {
+        use image::{Delay, Frame as GifFrame, Rgba, codecs::gif::GifEncoder};
+        let (temp, out) = crate::staging::temporary_file("gif").unwrap();
+        let mut enc = GifEncoder::new(out);
+        for color in 0..47 {
+            enc.encode_frame(GifFrame::from_parts(
+                RgbaImage::from_pixel(4, 4, Rgba([color, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(40, 1),
+            ))
+            .unwrap();
+        }
+        drop(enc);
+        let mut player = Player::with_limits(1024, 12);
+        player.request(1, temp.path.to_str().unwrap(), (4, 4));
+        let mut now = Instant::now();
+        let timeout = now + Duration::from_secs(5);
+        for index in 0..100 {
+            while !player.poll(now) {
+                assert!(Instant::now() < timeout, "{}", player.hint());
+                thread::sleep(Duration::from_millis(1));
+                now = player.deadline().unwrap_or(now);
+            }
+            assert_eq!(player.frame_rgba().unwrap().0[0], index % 47);
+            assert_eq!(player.frame_index(), Some(index as usize));
+            let next = player.deadline().unwrap();
+            assert!(next > now && next - now <= Duration::from_millis(40));
+            assert!(player.frames.as_ref().unwrap().frames.len() <= 4);
+            now = next;
+        }
+        assert!(player.toggle(now));
+        assert!(!player.poll(now + Duration::from_secs(2)));
+        let cancelled = player.job.as_ref().unwrap().cancel.clone();
+        player.stop();
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(player.job.is_none() && player.deadline().is_none());
+    }
+
+    #[test]
+    fn daily_animation_late_wakes_follow_original_frame_clock() {
+        let mut p = Player::default();
+        let start = Instant::now();
+        let step = Duration::from_millis(40);
+        p.frames = Some(Frames {
+            size: (1, 1),
+            more: false,
+            frames: (0..4)
+                .map(|i| Frame {
+                    rgba: Arc::new(vec![i, 0, 0, 255]),
+                    duration: step,
+                })
+                .collect(),
+        });
+        p.next = Some(start + step);
+        assert!(p.poll(start + Duration::from_millis(93)));
+        assert_eq!(p.frame, 2);
+        assert_eq!(p.deadline(), Some(start + step * 3));
+        assert!(p.poll(start + Duration::from_secs(600)));
+        assert!(p.deadline().unwrap() > start + Duration::from_secs(600));
+    }
+
     #[test]
     fn gif_decodes_multiple_frames_and_frame_capacity_is_bounded() {
         let file = gif_fixture();
@@ -720,7 +1174,7 @@ mod tests {
             budget: FRAME_BUDGET,
             max_frames: MAX_FRAMES,
         };
-        let frames = decode_gif(&target, &AtomicBool::new(false)).unwrap();
+        let frames = decode(&target, &AtomicBool::new(false)).unwrap();
         assert_eq!(frames.size, (12, 6));
         assert_eq!(frames.frames.len(), 2);
         assert_ne!(frames.frames[0].rgba, frames.frames[1].rgba);
@@ -782,55 +1236,26 @@ mod tests {
             [1, 2, 3, 0]
         );
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+
     #[test]
-    fn ffmpeg_keeps_fitted_frame_dimensions() {
-        let Some(program) = find_ffmpeg() else { return };
-        let (file, stream) = crate::staging::temporary_file("mp4").unwrap();
-        drop(stream);
-        if !Command::new(&program)
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=blue:s=64x32:d=0.3",
-                "-c:v",
-                "mpeg4",
-                "-y",
-            ])
-            .arg(&file.path)
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return;
-        }
-        let target = Target {
-            file: 1,
-            path: file.path.clone(),
-            bounds: (32, 32),
-            budget: FRAME_BUDGET,
-            max_frames: MAX_FRAMES,
-        };
-        let result = decode_video(Some(&program), &target, &AtomicBool::default()).unwrap();
-        assert_eq!(result.size, (32, 16));
-        assert!(!result.frames.is_empty());
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    #[test]
-    fn missing_ffmpeg_provides_static_fallback_hint() {
-        let target = Target {
-            file: 1,
-            path: "/video.mp4".into(),
-            bounds: (120, 80),
-            budget: FRAME_BUDGET,
-            max_frames: MAX_FRAMES,
-        };
-        let error = decode_video(None, &target, &AtomicBool::new(false))
-            .err()
-            .unwrap();
-        assert!(error.contains("安装 ffmpeg") && error.contains("用系统程序打开"));
+    fn zero_bounds_never_panic_and_cold_stop_drops_channel_immediately() {
+        assert_eq!(frame_limit((0, 100), FRAME_BUDGET, MAX_FRAMES), 0);
+        assert_eq!(frame_limit((100, 0), FRAME_BUDGET, MAX_FRAMES), 0);
+        assert_eq!(
+            frame_limit((u32::MAX, u32::MAX), FRAME_BUDGET, MAX_FRAMES),
+            0
+        );
+
+        let mut player = Player::default();
+        player.request(1, "unused", (0, 10));
+        assert!(player.failed());
+        assert!(player.job.is_none());
+
+        let file = gif_fixture();
+        let mut player = Player::default();
+        player.request(2, file.path.to_str().unwrap(), (12, 12));
+        player.stop();
+        assert!(player.job.is_none());
+        assert!(player.frames.is_none());
     }
 }

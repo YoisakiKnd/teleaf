@@ -149,6 +149,12 @@ mod platform {
                 )
                 .map(ClipboardPayload::Image));
             }
+            #[cfg(windows)]
+            match teleaf_core::staging::read_windows_bitmap() {
+                Ok(Some(image)) => return Ok(Ok(ClipboardPayload::Image(image))),
+                Ok(None) => (),
+                Err(error) => return Ok(Err(error)),
+            }
             c.get_text().map(|s| Ok(ClipboardPayload::Text(s)))
         })?
     }
@@ -167,6 +173,9 @@ pub(crate) mod platform;
 pub(crate) fn stage(bytes: &[u8]) -> Result<teleaf_core::staging::TemporaryImage, String> {
     use std::io::Write;
     use teleaf_core::staging;
+    if bytes.starts_with(b"BM") {
+        return staging::stage_bmp(bytes);
+    }
     if bytes.len() > 32 << 20 {
         return Err("图片超过 32 MiB，请以文件发送".into());
     }

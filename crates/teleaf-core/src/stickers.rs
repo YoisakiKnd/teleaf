@@ -45,6 +45,21 @@ impl CoreState {
             Tab::Search => &self.store.sticker_results,
         }
     }
+    pub fn visible_sticker_animation(&self) -> Option<&crate::store::MediaFile> {
+        let panel = &self.sticker_panel;
+        let row = self.sticker_cursor / panel.columns.max(1);
+        if !self.window_focused
+            || !self.sticker_picker
+            || !panel.preview_visible
+            || panel.search_focus
+            || self.preview_message.is_some()
+            || !(panel.top..panel.top.saturating_add(panel.rows)).contains(&row)
+        {
+            return None;
+        }
+        let preview = &self.sticker_items().get(self.sticker_cursor)?.preview;
+        (preview.kind == crate::store::MediaKind::Animation).then_some(preview.detail.as_ref()?)
+    }
     pub fn sticker_tabs(&self) -> Vec<(Tab, String)> {
         let mut tabs = vec![
             (Tab::Recent, "最近".into()),
@@ -241,15 +256,13 @@ pub fn download_visible(app: &mut CoreState, worker: &TdWorker) {
         .map(|s| s.preview.file_id)
         .collect();
     // Only download the full animation for the single currently selected tile.
-    if app.window_focused
-        && !app.sticker_panel.search_focus
-        && let Some(selected) = app.sticker_items().get(app.sticker_cursor)
-        && selected.preview.kind == crate::store::MediaKind::Animation
-        && let Some(detail) = &selected.preview.detail
+    if let Some(detail) = app.visible_sticker_animation()
         && detail.path.is_none()
         && detail.file_id > 0
         && detail.size <= crate::AUTO_ANIMATION_MAX_BYTES
-        && (detail.is_gif || crate::animation::has_ffmpeg())
+        && app
+            .video_backend
+            .auto_download(detail.size, detail.builtin_animation)
         && !ids.contains(&detail.file_id)
     {
         ids.insert(0, detail.file_id);

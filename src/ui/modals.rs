@@ -697,6 +697,10 @@ pub(super) fn attachment_dialog(frame: &mut Frame, app: &mut App, area: Rect) {
                     .cloned()
             })
             .flatten();
+        let preview_id = preview_path
+            .as_ref()
+            .and_then(|p| picker.file_info.get(p))
+            .map(|f| f.preview_id);
         let photo_detail = preview_path
             .as_ref()
             .filter(|_| photos)
@@ -785,7 +789,7 @@ pub(super) fn attachment_dialog(frame: &mut Frame, app: &mut App, area: Rect) {
                         .saturating_sub(1 + queue_rows as u16 + u16::from(has_info)),
                 );
                 let size = Size::new(preview.width, preview.height);
-                let id = crate::attachments::preview_id(&path);
+                let id = preview_id.unwrap_or_else(|| crate::attachments::preview_id(&path));
                 app.media.request(id, &path.to_string_lossy(), size);
                 if let Some(image) = app.media.get(id, size) {
                     let image_area = centered(preview, image.size().width, image.size().height);

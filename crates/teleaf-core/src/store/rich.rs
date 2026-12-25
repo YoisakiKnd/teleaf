@@ -117,7 +117,7 @@ impl PollInfo {
         format!("{mark} {text}{stats}")
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Detail {
     Location {
         lat: f64,
@@ -337,4 +337,132 @@ fn rich_service_and_contact_labels_and_location_links() {
 }
 pub(super) fn poll_question(c: &Value) -> String {
     format!("[投票] {}", formatted(&c["poll"]["question"], 512))
+}
+
+// Use the complete entity even when nested styling splits a link into runs.
+impl super::TextEntity {
+    pub fn link(&self, text: &str) -> Option<super::LinkItem> {
+        use super::{EntityKind as Kind, LinkItem};
+        let raw = text.get(self.start..self.end)?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let url = match &self.kind {
+            Kind::Url if !raw.contains("://") => format!("https://{raw}"),
+            Kind::Url => raw.to_owned(),
+            Kind::TextUrl(url) => url.clone(),
+            Kind::MentionName(id) if *id > 0 => format!("tg://user?id={id}"),
+            Kind::Mention if raw.starts_with('@') && raw.len() > 1 => {
+                return Some(LinkItem::Mention(raw.chars().take(64).collect()));
+            }
+            Kind::Hashtag | Kind::Cashtag if raw.starts_with(['#', '$']) && raw.len() > 1 => {
+                return Some(LinkItem::Tag(raw.chars().take(256).collect()));
+            }
+            Kind::EmailAddress if raw.contains('@') && !raw.contains(['?', '#', '%', '&']) => {
+                format!("mailto:{raw}")
+            }
+            Kind::PhoneNumber => {
+                let number: String = raw
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '(' | ')'))
+                    .collect();
+                let digits = number.strip_prefix('+').unwrap_or(&number);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                format!("tel:{number}")
+            }
+            _ => return None,
+        };
+        let valid = crate::text::web_url(&url)
+            || (url.len() <= crate::text::MAX_WEB_URL_BYTES
+                && ["tg://", "mailto:", "tel:"]
+                    .iter()
+                    .any(|prefix| url.starts_with(prefix))
+                && !url.contains(|ch: char| ch.is_whitespace() || ch.is_control()));
+        valid.then_some(LinkItem::Url(url))
+    }
+}
+
+#[test]
+fn rich_entity_targets_keep_offsets_and_safe_schemes() {
+    let make = |kind: EntityKind, s: &str| {
+        TextEntity {
+            start: 0,
+            end: s.len(),
+            kind,
+        }
+        .link(s)
+    };
+    for (kind, label, url) in [
+        (EntityKind::Url, "example.org/q", "https://example.org/q"),
+        (EntityKind::MentionName(99), "阿叶", "tg://user?id=99"),
+        (
+            EntityKind::EmailAddress,
+            "a+b@work.com",
+            "mailto:a+b@work.com",
+        ),
+        (
+            EntityKind::PhoneNumber,
+            "+1 (222) 333-4444",
+            "tel:+12223334444",
+        ),
+    ] {
+        assert_eq!(make(kind, label), Some(LinkItem::Url(url.to_owned())));
+    }
+    assert_eq!(
+        make(EntityKind::TextUrl("file:///tmp/x".into()), "点我"),
+        None
+    );
+    assert_eq!(make(EntityKind::PhoneNumber, "+1;23"), None);
+    assert_eq!(make(EntityKind::EmailAddress, "a@b.com?bcc=x"), None);
+    let content = serde_json::json!({"@type":"messageText","text":{"text":"😀阿叶 0:42","entities":[
+        {"offset":0,"length":2,"type":{"@type":"textEntityTypeCustomEmoji","custom_emoji_id":"960"}},
+        {"offset":2,"length":2,"type":{"@type":"textEntityTypeMentionName","user_id":"99"}},
+        {"offset":5,"length":4,"type":{"@type":"textEntityTypeMediaTimestamp","media_timestamp":42}}]}});
+    let entities = parse_entities(Some(&content), "😀阿叶 0:42");
+    assert_eq!(entities[0].kind, EntityKind::CustomEmoji(960));
+    assert_eq!(entities[1].kind, EntityKind::MentionName(99));
+    assert_eq!(entities[2].kind, EntityKind::MediaTimestamp(42));
+}
+
+#[test]
+fn rich_inline_emoji_fetches_metadata_once_and_only_caches_small_stills() {
+    let mut store = Store::default();
+    store.messages.push(crate::markdown::preview(
+        "[🌿](tg://emoji?id=91) [😀](tg://emoji?id=92) [🐱](tg://emoji?id=93)",
+    ));
+    let (_, request) = store.custom_emoji_request(&[91]).unwrap();
+    assert_eq!(
+        request["custom_emoji_ids"],
+        serde_json::json!(["91", "92", "93"])
+    );
+    assert!(store.custom_emoji_request(&[]).is_none());
+    store.apply(&serde_json::json!({"@type":"stickers", "@extra":"custom-emoji-stickers", "stickers":[
+        {"emoji":"🌿", "full_type":{"custom_emoji_id":"91"}, "thumbnail":{"file":{"id":101}}},
+        {"emoji":"😀", "full_type":{"custom_emoji_id":"92"}, "thumbnail":{"file":{"id":102,"size":524289}}},
+        {"emoji":"🐱", "full_type":{"custom_emoji_id":"93"}, "thumbnail":{"format":{"@type":"thumbnailFormatWebm"},"file":{"id":103}}}
+    ]}));
+    assert_eq!(store.emoji_thumbnail(91), Some(101));
+    assert_eq!(store.emoji_thumbnail(92), None);
+    assert_eq!(store.emoji_thumbnail(93), None);
+    assert_eq!(store.custom_emoji(93), Some("🐱"));
+    assert!(store.custom_emoji_request(&[]).is_none());
+    for id in 1000..1512 {
+        store.save_custom_emoji(id, "🌿".into());
+    }
+    assert!(store.emoji_thumbnail(91).is_none());
+    assert!(store.avatar_file(101).is_none());
+}
+
+#[test]
+fn rich_spoiler_survives_search_and_quote_projections() {
+    let text = crate::markdown::formatted_text("😀开始||隐藏**内容**||结束");
+    let value = serde_json::json!({"id":1,"content":{"@type":"messageText","text":text},
+        "reply_to":{"@type":"messageReplyToMessage","message_id":12,"quote":{"text":text}}});
+    let m = parse_message(&value).unwrap();
+    let expected = "😀开始██结束";
+    assert_eq!(m.snippet(0, 100), expected);
+    assert_eq!(search_message_preview(&value), expected);
+    assert_eq!(m.info.extras().reply.as_ref().unwrap().excerpt, expected);
 }

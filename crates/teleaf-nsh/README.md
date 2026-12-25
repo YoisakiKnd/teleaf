@@ -19,6 +19,14 @@ Manual preview builds and local builds without credentials require your own
 API ID and hash for a new login. To keep a test login separate from
 the TUI, set `TG_DATA_DIR` to a fresh, absolute directory before launching.
 
+### Attachments and downloads (development builds)
+
+Paste a Windows screenshot in the composer or use the clipboard button in the
+attachment sheet. Bitmap screenshots are staged as lossless PNGs; choose the
+original-file option to avoid JPEG conversion. The storage settings offer 1,
+3 (default), or 6 simultaneous manual downloads. Up to 16 more can wait in
+the current chat or topic. TDLib handles all per-file chunk scheduling.
+
 ## Building from source
 
 Rust-only NSH frontend. From the workspace root:
@@ -96,6 +104,57 @@ Emoji insert at the current text selection. Use the paperclip
 for files, photos or the staging queue. Paste a screenshot or file in the
 composer, or drop files over a chat, to review them and add a caption.
 
+In development builds, select text and open **Aa** to apply formatting and
+preview it before sending. With no selection, type between the inserted
+markers. Prefix each quoted line with `> ` or use `>> ` for a collapsible
+quote. Click masked text to reveal a spoiler, then click the plain text or
+the hide button to cover it again. Click inline code or the copy button on
+a code block to copy just the code where Telegram permits copying.
+
+Click a message to check its copy permission before selecting its text. A
+media spoiler and any spoilers in its caption are revealed independently.
+The gallery skips covered items. If TDLib rejects a submission, Teleaf
+restores the draft or offers recovery in the original chat and topic without
+overwriting newer input. Attachment selection and captions are memory-only;
+review or recover them before quitting.
+
+Chats, forum topics and comment threads keep separate drafts, reply targets
+and cursor positions. On reconnect or return to the foreground, Teleaf
+retries unchanged draft writes that failed temporarily, not message sends.
+If a different cloud version arrives while a write is pending or failed,
+automatic retries stop. Check the other device before editing again: the
+next edit submits the local version.
+
+After a reconnect or a five-minute gap in focus or event processing, the
+focused, online client drains pending updates before repairing the current
+history window. It resumes interrupted reads or fills gaps from the last
+known sent message (at most three 50-message pages per recovery). Scroll
+forward or jump to the latest message for larger gaps. No polling timer,
+network-type override or chat-message retransmission is involved.
+
+After account identification, Teleaf checkpoints unsynced text drafts and
+unconfirmed text submissions in the login directory (up to 16 entries and
+512 KiB of text and quotes). The backup uses an account- and session-specific
+key derived from the local database key. Protect the whole directory, including
+the settings file. Logging out clears backups. A crash before a write finishes
+can lose recent changes. Open the original conversation and check its history
+before choosing restore or discard in the composer: a submission may already
+have reached Telegram. Recovery alone never sends or syncs the text.
+
+Desktop playback does not search for or launch FFmpeg. GIF, animated WebP,
+APNG, TGS and WebM/VP9 stickers use built-in decoders. The WebM sticker
+path decodes colour and alpha separately. Unsupported or damaged files
+keep their poster when available. Telegram may send an MP4 as a GIF:
+the timeline, picker and viewer use the system video player (muted and
+looping; Space toggles playback in the viewer). Codec support varies by OS.
+
+For a downloaded voice note, click Play, then click the progress bar to
+seek. Click the same button to pause or resume. Only one note plays at a
+time. Leaving the viewport or chat, opening the viewer or losing focus
+stops playback. Ogg/Opus support depends on the system decoder. If it fails,
+external playback is offered only when Telegram permits exporting the file.
+View-once and timed media are not supported and stay out of the player.
+
 Use Command on Apple platforms and Control elsewhere:
 
 | Shortcut | Action |
@@ -104,6 +163,8 @@ Use Command on Apple platforms and Control elsewhere:
 | Cmd/Ctrl+F | Search this chat or filter shared media |
 | Cmd/Ctrl+, | Settings, proxies and storage |
 | Cmd/Ctrl+B | Show or hide the chat list, including in a floating window |
+| Cmd/Ctrl+Shift+B, Cmd/Ctrl+I, Cmd/Ctrl+U | Bold, italic, underline in the composer |
+| Cmd/Ctrl+Shift+X, Cmd/Ctrl+Shift+P | Strikethrough, spoiler in the composer |
 | Escape | Back out of the current dialog, form or selection |
 
 Hover over a message to reveal quick actions. Click **+1** to send a
@@ -138,8 +199,9 @@ Non-covering overlays do not clear the media viewport.
   NSH 0.10.1 uses `key_at` for identity across prepends, `on_load_more_at_start`
   for history paging, and `follow_end` for sticking near the bottom. Receipt
   timing and media budgets remain in core.
-- Core projects TDLib small chat/user photos. Only visible chat, header and
-  sender IDs are reported (128 per report); at most four priority-16 avatar
+- Core projects TDLib small chat/user photos and static custom emoji. Only
+  visible IDs are reported (128 per report, up to 24 inline emoji thumbnails
+  from the timeline); at most four priority-16 avatar
   downloads are in flight, separate from media and manual transfers. The
   independent LRU holds 64 × 96 × 96 × 4 bytes = 2.25 MiB of RGBA pixels.
   Background and low memory discard frames and pending decode results.
@@ -155,6 +217,8 @@ Non-covering overlays do not clear the media viewport.
   same 1.5 Mpx preview pipeline, rather than keeping a second centered crop.
   Until it arrives the viewer reuses the last available frame of that file
   or its cached thumbnail. The core frame pool remains capped at 8 MiB.
+  Large non-interlaced 8-bit RGB/RGBA PNGs without animation or EXIF are
+  cropped and filtered from scanlines without retaining the source canvas.
   Desktop Save As creates a new file; mobile delegates to the system.
 - `CoreBridge` observes NSH lifecycle changes. Background flushes drafts,
   stops animation and releases frames. No deadlines are armed while hidden.

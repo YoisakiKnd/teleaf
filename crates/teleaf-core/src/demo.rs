@@ -40,6 +40,7 @@ fn messages(chat_id: i64, path: &str, detail_path: &str) -> Vec<Value> {
         return vec![
             json!({
                 "id": 1, "chat_id": chat_id, "date": 1700000000,
+                "is_pinned": true,
                 "sender_id": {"@type": "messageSenderUser", "user_id": 101},
                 "forward_info":{"origin":{"@type":"messageOriginHiddenUser","sender_name":"项目公告"}},
                 "content": {
@@ -82,6 +83,7 @@ fn messages(chat_id: i64, path: &str, detail_path: &str) -> Vec<Value> {
             }),
             json!({
                 "id": 2, "chat_id": chat_id, "date": 1700000060, "is_outgoing": true,
+                "is_pinned": true,
                 "sender_id": {"@type": "messageSenderUser", "user_id": 999},
                 "content": {
                     "@type": "messageDocument",

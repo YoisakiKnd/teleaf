@@ -10,6 +10,42 @@ fn click(app: &mut Headless, id: &str) -> Result<(), String> {
 }
 
 #[test]
+fn sent_photo_with_missing_original_redownloads_and_reopens() -> Result<(), String> {
+    let temp = tempfile::tempdir().unwrap();
+    let thumb = temp.path().join("thumb.png");
+    ::image::RgbaImage::from_pixel(16, 8, ::image::Rgba([103, 152, 207, 255]))
+        .save(&thumb)
+        .unwrap();
+    let deleted = temp.path().join("deleted-original.jpg");
+    demo(980., |app| {
+        app.press("chat-1")?;
+        app.wait_for("message-5")?;
+        let file = |id, path: &std::path::Path| json!({"id":id,"local":{"is_downloading_completed":true,"path":path}});
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"updateNewMessage","message":{"id":424,"is_outgoing":true,"chat_id":1,
+            "content":{"@type":"messagePhoto","photo":{"sizes":[
+                {"width":16,"height":8,"photo":file(975,&thumb)},
+                {"width":1600,"height":800,"photo":file(976,&deleted)}]}}}}),
+        )?;
+        app.wait_for("thumbnail-424")?;
+        for _ in 0..2 {
+            app.press("preview-424")?;
+            app.wait_for_within("preview-pixels", Duration::from_secs(10))?;
+            assert!(
+                !app.screen()
+                    .texts()
+                    .iter()
+                    .any(|line| line.contains("os error"))
+            );
+            app.press("close-preview")?;
+            gone(app, "preview-pixels")?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn ime_owns_shortcuts_until_unmarked() -> Result<(), String> {
     demo(900., |a| {
         a.press("chat-1")?;
@@ -95,6 +131,132 @@ fn switcher_filters_and_global_hit_opens_context() -> Result<(), String> {
     })
 }
 #[test]
+fn daily_drag_copies_only_the_selected_text() -> Result<(), String> {
+    use nsh_core::platform::Os;
+    let _guard = DEMO.lock().unwrap_or_else(|e| e.into_inner());
+    for (os, copy) in [(Os::MacOs, "mod+c"), (Os::Windows, "ctrl+c")] {
+        let mut cfg = EngineConfig::new(windowed_root::<DemoRoot>());
+        cfg.viewport = Size::new(px(1150.), px(1200.));
+        cfg.environment.os = os;
+        cfg.content_culling = true;
+        let mut a = Headless::start(cfg).unwrap();
+        a.wait_for("chat-1")?;
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        let body = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        a.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":84,"chat_id":1,"content":{"@type":"messageText","text":{"text":body}}}}))?;
+        a.wait_for("body-84")?;
+        a.drag("body-84", Point::new(px(85.), px(0.)), Default::default())?;
+        a.press_key(copy)?;
+        let screen = a.screen();
+        let copied = screen.clipboard().unwrap_or_default();
+        assert!(
+            !copied.is_empty() && body.contains(copied) && copied.len() < body.len(),
+            "expected partial copy, got {copied:?}"
+        );
+        let copied = copied.to_owned();
+        // Revoke after a different selection has already been drawn.
+        a.drag("body-84", Point::new(px(-58.), px(0.)), Default::default())?;
+        a.send_host_event("fixture",json!({"@type":"updateChatHasProtectedContent","chat_id":1,"has_protected_content":true}))?;
+        a.press_key(copy)?;
+        assert_eq!(a.screen().clipboard(), Some(copied.as_str()));
+        a.drag("body-84", Point::new(px(-58.), px(0.)), Default::default())?;
+        a.press_key(copy)?;
+        assert_eq!(a.screen().clipboard(), Some(copied.as_str()));
+    }
+    Ok(())
+}
+
+#[test]
+fn daily_search_live_step_pins_and_draft() -> Result<(), String> {
+    demo_at(1100., 1200., |a| {
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        a.type_text("composer", "keep draft")?;
+        a.press("find")?;
+        a.type_text("keyword", "图片")?;
+        a.wait_for("result-5")?;
+        a.wait_for("result-2")?;
+        a.press("search-next")?;
+        a.wait_for("1 / 2")?;
+        assert!(snapshot(a)?.contains("search=2 selected=Some(5)"));
+        a.press("search-next")?;
+        a.wait_for("2 / 2")?;
+        assert!(snapshot(a)?.contains("search=2 selected=Some(2)"));
+        a.press("search-prev")?;
+        a.wait_for("1 / 2")?;
+        a.press("dismiss")?;
+        assert_eq!(a.screen().input_text("composer")?, Some("keep draft"));
+        a.press("chat-2")?;
+        click(a, "all-pins")?;
+        a.wait_for("result-1")?;
+        click(a, "result-2")?;
+        gone(a, "search")?;
+        assert!(snapshot(a)?.contains("selected=Some(2)"));
+        a.press("收起")?;
+        gone(a, "all-pins")?;
+        a.press("find")?;
+        click(a, "filter-Pinned")?;
+        a.wait_for("result-1")?;
+        a.wait_for("result-2")?;
+        a.press("multi")?;
+        gone(a, "search")?;
+        click(a, "bubble-2")?;
+        a.wait_for("已选 1")?;
+        a.press_key("escape")?;
+        gone(a, "batch")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn daily_multiselect_uses_whole_bubbles_and_forward_destination() -> Result<(), String> {
+    demo_at(1150., 1150., |a| {
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        a.press("multi")?;
+        click(a, "bubble-3")?;
+        a.wait_for("已选 1")?;
+        a.press("preview-4")?;
+        a.wait_for("已选 2")?;
+        assert!(!a.shows("viewer"));
+        a.press("batch-forward")?;
+        a.wait_for("全部可转发 · 确认转发")?;
+        click(a, "target-2")?;
+        click(a, "forward-open")?;
+        gone(a, "batch")?;
+        a.wait_for("all-pins")
+    })
+}
+
+#[test]
+fn daily_forward_origin_opens_channel_post_without_guessing_hidden_authors() -> Result<(), String> {
+    demo_at(1150., 1250., |a| {
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        for (id, origin) in [
+            (
+                70,
+                json!({"@type":"messageOriginHiddenUser","sender_name":"private"}),
+            ),
+            (
+                71,
+                json!({"@type":"messageOriginChannel","chat_id":2,"message_id":1}),
+            ),
+        ] {
+            a.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"chat_id":1,"id":id,"forward_info":{"origin":origin},"content":{"@type":"messageText","text":{"text":"forward"}}}}))?;
+        }
+        a.wait_for("forward-origin-71")?;
+        assert!(!a.shows("forward-origin-70"));
+        a.press("forward-origin-71")?;
+        a.wait_for("all-pins")?;
+        a.wait_for("message-1")?;
+        assert!(snapshot(a)?.contains("selected=Some(1)"));
+        Ok(())
+    })
+}
+
+#[test]
 fn search_filters_jump_and_restore_draft() -> Result<(), String> {
     demo(1000., |a| {
         a.press("chat-1")?;
@@ -172,7 +334,7 @@ fn chat_actions_dock_drawer_and_choice() -> Result<(), String> {
         a.wait_for("details")?;
         a.set_viewport(Size::new(px(820.), px(900.)))?;
         a.wait_for("room")?;
-        a.press("共享媒体")?;
+        a.press("搜索消息")?;
         click(a, "filter-Photo")?;
         a.wait_for("result-2")?;
         a.press_key("escape")?;
@@ -181,6 +343,38 @@ fn chat_actions_dock_drawer_and_choice() -> Result<(), String> {
         a.wait_for("room")
     })
 }
+#[test]
+fn topic_and_discussion_drafts_survive_navigation_without_leaking_into_parent() -> Result<(), String>
+{
+    demo(1100., |a| {
+        a.press("chat-3")?;
+        a.wait_for("composer")?;
+        a.type_text("composer", "主会话草稿")?;
+        click(a, "话题")?;
+        click(a, "topic-11")?;
+        a.wait_for("# 设计评审")?;
+        a.type_text("composer", "评审回复")?;
+        a.press("退出话题")?;
+        a.wait_for("message-5")?;
+        assert_eq!(a.screen().input_text("composer")?, Some("主会话草稿"));
+        click(a, "话题")?;
+        click(a, "topic-11")?;
+        a.wait_for("# 设计评审")?;
+        assert_eq!(a.screen().input_text("composer")?, Some("评审回复"));
+        a.press("chat-2")?;
+        click(a, "comments-1")?;
+        a.wait_for("这是关联讨论群中的评论")?;
+        a.type_text("composer", "评论草稿")?;
+        a.press("返回原帖")?;
+        a.wait_for("comments-1")?;
+        assert_ne!(a.screen().input_text("composer")?, Some("评论草稿"));
+        click(a, "comments-1")?;
+        a.wait_for("这是关联讨论群中的评论")?;
+        assert_eq!(a.screen().input_text("composer")?, Some("评论草稿"));
+        Ok(())
+    })
+}
+
 #[test]
 fn forum_and_bot_and_comments_round_trip() -> Result<(), String> {
     demo(1100., |a| {
@@ -204,7 +398,8 @@ fn forum_and_bot_and_comments_round_trip() -> Result<(), String> {
         a.wait_for("bubble-1")?;
         a.right_click("bubble-1")?;
         click(a, "menu-OpenMessageLink")?;
-        a.wait_for("会话 · @teleaf_product")?;
+        a.wait_for("@teleaf_product")?;
+        a.wait_for("打开会话")?;
         a.press_key("escape")?;
         gone(a, "links")
     })
@@ -217,6 +412,10 @@ fn settings_storage_and_proxy_lifecycle() -> Result<(), String> {
         a.wait_for("✓ 深色")?;
         a.press("storage")?;
         a.wait_for("缓存 · 0 B")?;
+        a.press("parallel-downloads-6")?;
+        a.wait_for("✓ 6 个")?;
+        a.press("parallel-downloads-1")?;
+        a.wait_for("✓ 1 个")?;
         let downloads = tempfile::tempdir().unwrap();
         a.on_pick_paths(vec![downloads.path().to_owned()])?;
         a.press("pick-downloads")?;
@@ -257,6 +456,106 @@ fn settings_storage_and_proxy_lifecycle() -> Result<(), String> {
     })
 }
 #[test]
+fn tgs_inline_picker_preview_and_focus_release() -> Result<(), String> {
+    let tgs = teleaf_core::animation::tgs_fixture();
+    sticker_surfaces("stickerFormatTgs", &tgs.path)
+}
+
+#[test]
+fn webm_inline_picker_preview_and_focus_release() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cached.dat");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../teleaf-core/src/animation/alpha.webm"),
+    )
+    .unwrap();
+    sticker_surfaces("stickerFormatWebm", &path)
+}
+
+fn sticker_surfaces(format: &str, path: &std::path::Path) -> Result<(), String> {
+    demo_at(1100., 1250., |a| {
+        let sticker = json!({"format":{"@type":format},"set_id":"1700","width":512,"height":512,"emoji":"🔴","sticker":{"id":704,"size":512,"local":{"path":path,"is_downloading_completed":true}}});
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        a.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":700,"chat_id":1,"content":{"@type":"messageSticker","sticker":sticker}}}))?;
+        a.wait_for("thumbnail-700")?;
+        assert!(!a.shows("inline-native-700"));
+        let before = a.screen().id("thumbnail-700")?;
+        let state = snapshot(a)?;
+        a.wait(Duration::from_millis(350))?;
+        assert_ne!(state, snapshot(a)?);
+        assert_eq!(before, a.screen().id("thumbnail-700")?);
+        a.press("preview-700")?;
+        a.wait_for("preview-pixels")?;
+        a.press("toggle-anim")?;
+        a.wait_for("Space 继续")?;
+        a.press("close-preview")?;
+        a.wait_for("thumbnail-700")?;
+        a.press("emoji")?;
+        a.press("id:picker >> 贴纸")?;
+        a.wait_for("tile-100")?;
+        a.send_host_event(
+            "fixture",
+            json!({"@type":"stickers","@extra":"recent-stickers","stickers":[sticker]}),
+        )?;
+        a.wait_for("tile-animation-704")?;
+        a.set_environment("inactive", |e| e.lifecycle = Lifecycle::Inactive)?;
+        gone(a, "tile-animation-704")?;
+        gone(a, "thumbnail-700")?;
+        a.set_environment("active", |e| e.lifecycle = Lifecycle::Active)?;
+        a.wait_for("tile-animation-704")?;
+        a.press("close-picker")?;
+        gone(a, "tile-animation-704")?;
+        a.wait_for("thumbnail-700")?;
+        a.send_host_event("fixture",json!({"@type":"updateDeleteMessages","chat_id":1,"message_ids":[700],"from_cache":false}))?;
+        gone(a, "thumbnail-700")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn daily_picker_hover_animates_only_visible_tile_without_remounting_poster() -> Result<(), String> {
+    demo_at(1150., 1000., |a| {
+        let gif = teleaf_core::animation::gif_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let thumb = dir.path().join("thumb.png");
+        ::image::RgbImage::new(16, 16).save(&thumb).unwrap();
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        a.press("emoji")?;
+        a.press("id:picker >> 贴纸")?;
+        a.wait_for("tile-100")?;
+        let first = a.screen().id("tile-100")?;
+        a.send_host_event("fixture",json!({"@type":"updateFile","file":{"id":888,"local":{"is_downloading_active":true,"downloaded_size":1000}}}))?;
+        a.wait(Duration::from_millis(100))?;
+        assert_eq!(first, a.screen().id("tile-100")?);
+        a.press("GIF")?;
+        let items:Vec<_>=(1..=2).map(|i| json!({"width":24,"height":12,"duration":2,"mime_type":"image/gif","thumbnail":{"format":{"@type":"thumbnailFormatJpeg"},"file":{"id":500+i,"local":{"is_downloading_completed":true,"path":thumb}}},"animation":{"id":600+i,"size":1000,"local":{"is_downloading_completed":false}}})).collect();
+        a.send_host_event(
+            "fixture",
+            json!({"@type":"animations","@extra":"saved-animations","animations":items}),
+        )?;
+        a.wait_for("tile-502")?;
+        let poster = a.screen().id("tile-502")?;
+        for id in [601, 602] {
+            a.send_host_event("fixture",json!({"@type":"updateFile","file":{"id":id,"local":{"is_downloading_completed":true,"path":gif.path}}}))?;
+        }
+        a.wait_for("tile-animation-601")?;
+        a.hover("sticker-1")?;
+        a.wait_for("tile-animation-602")?;
+        gone(a, "tile-animation-601")?;
+        assert_eq!(poster, a.screen().id("tile-502")?);
+        let before = snapshot(a)?;
+        a.wait(Duration::from_millis(450))?;
+        assert_ne!(snapshot(a)?, before);
+        a.press("id:picker >> 贴纸")?;
+        gone(a, "tile-animation-602")?;
+        a.wait_for("tile-100")
+    })
+}
+
+#[test]
 fn sticker_pack_search_queue_and_expanded_reactions() -> Result<(), String> {
     demo(960., |a| {
         a.press("chat-1")?;
@@ -268,16 +567,25 @@ fn sticker_pack_search_queue_and_expanded_reactions() -> Result<(), String> {
         a.press("emoji")?;
         a.press("id:picker >> 贴纸")?;
         a.wait_for("tile-100")?;
+        let first = a.screen().id("tile-100")?;
+        a.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"chat_id":1,"id":750,"content":{"@type":"messageText","text":{"text":"unrelated update"}}}}))?;
+        a.wait_for("message-750")?;
+        assert_eq!(
+            a.screen().id("tile-100")?,
+            first,
+            "unrelated update remounted sticker"
+        );
         click(a, "收藏")?;
         a.press("GIF")?;
         a.type_text("sticker-query", "hello")?;
-        a.press("查找")?;
+        a.press("sticker-search")?;
         a.wait_for("sticker-0")?;
         a.press("演示贴纸包")?;
         click(a, "查看贴纸包")?;
         click(a, "[卸载贴纸包] · 已安装")?;
         click(a, "attach")?;
         click(a, "queue")?;
+        click(a, "enter-path")?;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("nsh.json");
         a.type_text("path", path.to_str().unwrap())?;
         a.press("加入")?;
@@ -306,7 +614,7 @@ fn clipboard_worker_stages_files_pixels_and_caption() -> Result<(), String> {
             ("caption text", "已粘贴剪贴板文字"),
         ] {
             a.send_host_event("paste", json!(kind))?;
-            a.press("从剪贴板粘贴")?;
+            a.press("paste-attachment")?;
             a.wait_for(expected)?;
         }
         assert_eq!(a.screen().input_text("caption")?, Some("caption text"));
@@ -382,7 +690,14 @@ fn grouped_authors_and_album_cells_survive_selection() -> Result<(), String> {
         a.press("multi")?;
         a.wait_for("thumbnail-115")?;
         a.press("select-115")?;
-        a.wait_for("已选 1")
+        a.wait_for("已选 1")?;
+        a.press("select-tile-114")?;
+        a.wait_for("已选 2")?;
+        assert!(!a.shows("viewer"));
+        a.press("select-tile-115")?;
+        a.wait_for("已选 1")?;
+        a.send_host_event("fixture",json!({"@type":"updateDeleteMessages","chat_id":1,"message_ids":[114],"from_cache":false}))?;
+        gone(a, "batch")
     })
 }
 
@@ -683,5 +998,524 @@ fn menu_shortcut_repeats_the_context_message() -> Result<(), String> {
         gone(a, "message-menu")?;
         a.wait_for("bubble-101")?;
         a.wait_for("已复读到当前会话")
+    })
+}
+
+#[test]
+fn voice_playback_failure_only_offers_external_open_with_permission() -> Result<(), String> {
+    use nsh_core::audio::{AudioBackend, AudioCommand, AudioError, AudioEvent, AudioSink};
+    struct Unsupported;
+    impl AudioBackend for Unsupported {
+        fn command(&self, command: AudioCommand, events: &AudioSink) {
+            if matches!(command, AudioCommand::Resume { .. }) {
+                events.send(AudioEvent::Failed {
+                    error: AudioError::NotSupported,
+                    message: "missing codec".into(),
+                });
+            }
+        }
+    }
+    let _guard = DEMO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = EngineConfig::new(windowed_root::<DemoRoot>());
+    cfg.audio = Some(std::sync::Arc::new(Unsupported));
+    cfg.viewport = Size::new(px(1100.), px(1550.));
+    let mut app = Headless::start(cfg).unwrap();
+    click(&mut app, "chat-1")?;
+    app.wait_for("message-5")?;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unsupported.ogg");
+    std::fs::write(&path, []).unwrap();
+    for (id, allowed) in [(413, false), (414, true)] {
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"updateNewMessage","message":{
+            "id":id,"chat_id":1,"can_be_saved":allowed,
+            "content":{"@type":"messageVoiceNote","voice_note":{"duration":38,
+            "voice":{"id":id+100,"local":{"path":path,"is_downloading_completed":true}}}}}}),
+        )?;
+        click(&mut app, &format!("voice-toggle-{id}"))?;
+        app.wait_for("系统无法播放此语音")?;
+        app.settle();
+        assert_eq!(app.shows("系统打开"), allowed);
+    }
+    Ok(())
+}
+
+#[test]
+fn voice_playback_is_explicit_exclusive_and_scoped_to_the_chat() -> Result<(), String> {
+    demo_at(1100., 1550., |app| {
+        let dir = tempfile::tempdir().unwrap();
+        app.press("chat-1")?;
+        app.wait_for("message-5")?;
+        for id in [411, 412] {
+            // NSH's fake speaker records commands and models a 60 second stream.
+            let path = dir.path().join(format!("{id}.ogg"));
+            std::fs::write(&path, []).unwrap();
+            app.send_host_event(
+                "fixture",
+                json!({"@type":"updateNewMessage","message":{
+                "id":id,"chat_id":1,"can_be_saved":false,
+                "content":{"@type":"messageVoiceNote","voice_note":{"duration":58,
+                "voice":{"id":id+100,"local":{"path":path,"is_downloading_completed":true}}}}}}),
+            )?;
+            app.wait_for(&format!("voice-toggle-{id}"))?;
+        }
+        assert!(app.audio_calls().is_empty());
+        click(app, "voice-toggle-411")?;
+        app.wait_for("0:00 / 1:00")?;
+        let before = app.screen().id("voice-seek-411")?;
+        app.press("voice-toggle-411")?;
+        app.settle();
+        assert_eq!(app.audio_calls().last().unwrap().command, "pause");
+        app.press("voice-seek-411")?;
+        app.settle();
+        let seek = app.audio_calls().pop().unwrap();
+        assert_eq!(seek.command, "seek");
+        assert!((29..=31).contains(&seek.position.unwrap().as_secs()));
+        assert_eq!(before, app.screen().id("voice-seek-411")?);
+        app.press("voice-toggle-411")?;
+        app.settle();
+        app.press("voice-toggle-412")?;
+        app.settle();
+        let calls = app.audio_calls();
+        assert_eq!(
+            calls.iter().map(|c| c.command).collect::<Vec<_>>(),
+            [
+                "open", "resume", "pause", "seek", "resume", "close", "open", "resume"
+            ]
+        );
+        app.end_audio()?;
+        app.settle();
+        assert_eq!(app.audio_calls().last().unwrap().command, "close");
+        app.press("voice-toggle-412")?;
+        app.wait_for("0:00 / 1:00")?;
+        app.set_environment("inactive", |e| e.lifecycle = Lifecycle::Inactive)?;
+        app.settle();
+        assert_eq!(app.audio_calls().last().unwrap().command, "close");
+        app.set_environment("active", |e| e.lifecycle = Lifecycle::Active)?;
+        app.settle();
+        assert_eq!(app.audio_calls().last().unwrap().command, "close");
+        app.press("voice-toggle-411")?;
+        app.wait_for("0:00 / 1:00")?;
+        app.press("chat-2")?;
+        app.wait_for("转发自 项目公告")?;
+        assert_eq!(app.audio_calls().last().unwrap().command, "close");
+        Ok(())
+    })
+}
+
+#[test]
+fn animation_native_mp4_pauses_and_unmounts_on_page_change() -> Result<(), String> {
+    demo_at(1100., 1500., |app| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.mp4");
+        // Native MP4 always goes straight to the system surface. Headless
+        // checks mounting, not OS codecs.
+        std::fs::write(
+            &path,
+            [
+                0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0,
+            ],
+        )
+        .unwrap();
+        app.press("chat-1")?;
+        app.wait_for("message-5")?;
+        app.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":311,"chat_id":1,
+            "content":{"@type":"messageAnimation","has_spoiler":true,"animation":{"mime_type":"video/mp4","animation":{"id":943,"local":{"is_downloading_completed":true,"path":path}}}}}}))?;
+        app.wait_for("media-spoiler-311")?;
+        assert!(!app.shows("native-animation"));
+        assert!(!app.shows("inline-native-311"));
+        app.press("media-spoiler-311")?;
+        app.wait_for("preview-311")?;
+        app.wait_for("inline-native-311")?;
+        app.press("preview-311")?;
+        gone(app, "inline-native-311")?;
+        app.wait_for("native-animation")?;
+        let before = app.screen().id("native-animation")?;
+        app.press("toggle-anim")?;
+        app.wait_for("Space 继续")?;
+        app.press_key("space")?;
+        app.wait_for("Space 暂停")?;
+        assert_eq!(before, app.screen().id("native-animation")?);
+        app.set_environment("inactive", |e| e.lifecycle = Lifecycle::Inactive)?;
+        gone(app, "native-animation")?;
+        app.set_environment("active", |e| e.lifecycle = Lifecycle::Active)?;
+        app.wait_for("native-animation")?;
+        app.press("preview-prev")?;
+        gone(app, "native-animation")?;
+        app.press("preview-next")?;
+        app.wait_for("native-animation")?;
+        app.press("close-preview")?;
+        gone(app, "native-animation")?;
+        gone(app, "viewer")?;
+        app.press("preview-311")?;
+        app.wait_for("native-animation")?;
+        app.send_host_event("fixture", json!({"@type":"updateMessageContent","chat_id":1,"message_id":311,
+            "new_content":{"@type":"messageAnimation","has_spoiler":true,"animation":{"mime_type":"video/mp4",
+            "animation":{"id":943,"local":{"is_downloading_completed":true,"path":path}}}}}))?;
+        app.wait_for("media-spoiler-311")?;
+        gone(app, "native-animation")?;
+        gone(app, "viewer")
+    })
+}
+
+#[test]
+fn media_frames_and_video_progress_keep_visible_nodes_mounted() -> Result<(), String> {
+    demo_at(1100., 1900., |app| {
+        let dir = tempfile::tempdir().unwrap();
+        let poster = dir.path().join("cover.png");
+        ::image::RgbImage::new(160, 90).save(&poster).unwrap();
+        let gif = teleaf_core::animation::gif_fixture();
+        app.press("chat-1")?;
+        app.wait_for("message-5")?;
+        let local = |id| json!({"id":id,"local":{"is_downloading_completed":true,"path":poster}});
+        for id in 100..=104 {
+            let content = match id {
+                103 => {
+                    json!({"@type":"messageAnimation","animation":{"width":24,"height":12,"mime_type":"image/gif",
+                    "animation":{"id":843,"local":{"path":gif.path,"is_downloading_completed":true}}}})
+                }
+                104 => {
+                    json!({"@type":"messageVideo","video":{"duration":68,"width":160,"height":90,
+                    "thumbnail":{"file":local(907)},"video":{"id":908,"size":3000}}})
+                }
+                _ => {
+                    json!({"@type":"messagePhoto","photo":{"sizes":[{"width":160,"height":90,"photo":local(id+500)}]}})
+                }
+            };
+            app.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":id,"chat_id":1,"content":content}}))?;
+        }
+        let ids = [
+            "thumbnail-100",
+            "thumbnail-101",
+            "thumbnail-102",
+            "thumbnail-103",
+            "thumbnail-104",
+        ];
+        for name in ids {
+            app.wait_for(name)?;
+        }
+        app.wait(Duration::from_millis(400))?;
+        let before = ids.map(|name| app.screen().id(name).unwrap());
+        let before_ticks = snapshot(app)?;
+        app.wait(Duration::from_millis(550))?;
+        assert_ne!(before_ticks, snapshot(app)?, "GIF should advance");
+        assert_eq!(before, ids.map(|name| app.screen().id(name).unwrap()));
+        app.send_host_event("fixture",json!({"@type":"updateFile","file":{"id":908,"size":3000,"local":{"is_downloading_active":true,"downloaded_size":1500}}}))?;
+        app.wait_for("download-progress")?;
+        assert_eq!(before, ids.map(|name| app.screen().id(name).unwrap()));
+        let path = dir.path().join("test.mp4");
+        app.send_host_event("fixture",json!({"@type":"updateFile","file":{"id":908,"size":3000,"local":{"is_downloading_completed":true,"path":path,"downloaded_size":3000}}}))?;
+        gone(app, "download-progress")?;
+        app.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":105,"chat_id":1,"content":{"@type":"messageText","text":{"text":"next"}}}}))?;
+        app.wait_for("message-105")?;
+        assert_eq!(before, ids.map(|name| app.screen().id(name).unwrap()));
+        app.press("video-control-104")?;
+        app.wait_for("video-player")?;
+        app.press("close-video")?;
+        gone(app, "video-player")?;
+        app.press("video-control-104")?;
+        app.wait_for("video-player")?;
+        // An edit can change the file without changing the message ID or
+        // even the local cache path. Never keep playing the old attachment.
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"updateMessageContent","chat_id":1,"message_id":104,
+            "new_content":{"@type":"messageVideo","video":{"duration":12,"video":{"id":909,
+            "local":{"is_downloading_completed":true,"path":path}}}}}),
+        )?;
+        gone(app, "video-player")
+    })
+}
+
+#[test]
+fn rich_blocks_spoilers_and_composer_preview() -> Result<(), String> {
+    demo_at(1080., 1300., |app| {
+        app.press("chat-1")?;
+        app.wait_for("bubble-5")?;
+        let draft = "开头😀 **粗体**\n>> 第一行\n>> 第二行\n>> 第三行\n>> 第四行\n```rust\nlet n = 1;\n```\n||不可见原文||";
+        let formatted = teleaf_core::markdown::formatted_text(draft);
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"updateNewMessage","message":{"id":106,"chat_id":1,
+            "content":{"@type":"messageText","text":formatted}}}),
+        )?;
+        app.wait_for("quote-106-1")?;
+        app.wait_for("code-106-2")?;
+        app.wait_for("copy-code-106-2")?;
+        app.wait_for("rust")?;
+        app.wait_for("let n = 1;")?;
+        assert!(!app.shows("不可见原文"));
+        click(app, "expand-quote-106-1")?;
+        app.wait_for("收起引用")?;
+        click(app, "expand-quote-106-1")?;
+        app.wait_for("展开引用")?;
+        app.type_text("composer", "__草稿😀__")?;
+        click(app, "format-toggle")?;
+        app.wait_for("format-preview")?;
+        app.wait_for("fmt-fold")?;
+        app.press("fmt-bold")?;
+        let text = app.screen().input_text("composer")?.unwrap_or("");
+        assert!(text.contains("****") && text.contains("草稿😀"), "{text}");
+        app.press("format-toggle")?;
+        gone(app, "format-preview")
+    })
+}
+
+#[test]
+fn rich_text_send_edit_and_caption() -> Result<(), String> {
+    demo(1060., |app| {
+        app.press("chat-1")?;
+        app.wait_for("bubble-5")?;
+        let draft = ">> **日常** __下划线__";
+        app.type_text("composer", draft)?;
+        app.press("send")?;
+        app.wait_for("展开引用")?;
+        app.type_text("composer", "x")?;
+        app.clear("composer")?;
+        app.press_key("up")?;
+        app.wait_for("context")?;
+        assert_eq!(app.screen().input_text("composer")?, Some(draft));
+        app.press_key("escape")?;
+        let formatted = teleaf_core::markdown::formatted_text("前缀😀\n```sh\necho ok\n```");
+        app.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":2020,"chat_id":1,
+            "content":{"@type":"messagePhoto","photo":{"sizes":[{"photo":{"id":3001},"width":100,"height":100}]},"caption":formatted}}}))?;
+        app.wait_for("copy-code-2020-0")?;
+        app.wait_for("echo ok")
+    })
+}
+
+#[test]
+fn media_spoilers_hide_only_the_covered_album_member_and_video() -> Result<(), String> {
+    demo_at(1100., 1600., |app| {
+        app.press("chat-1")?;
+        app.wait_for("message-5")?;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.png");
+        ::image::RgbImage::new(80, 80).save(&path).unwrap();
+        let file = json!({"id":981,"local":{"is_downloading_completed":true,"path":path}});
+        for id in 300..=301 {
+            app.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":id,"chat_id":1,"media_album_id":"42",
+              "content":{"@type":"messagePhoto","has_spoiler":id==301,"photo":{"sizes":[{"width":80,"height":80,"photo":file}]}}}}))?;
+        }
+        app.wait_for("album-300")?;
+        app.wait_for("thumbnail-300")?;
+        app.wait_for("media-spoiler-301")?;
+        assert!(!app.shows("thumbnail-301"));
+        app.press("media-spoiler-301")?;
+        app.wait_for("thumbnail-301")?;
+        app.press("隐藏剧透")?;
+        app.wait_for("media-spoiler-301")?;
+        gone(app, "thumbnail-301")?;
+        app.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":302,"chat_id":1,
+            "content":{"@type":"messageVideo","has_spoiler":true,"video":{"thumbnail":{"file":file},"video":{"id":994}}}}}))?;
+        app.wait_for("media-spoiler-302")?;
+        assert!(!app.shows("video-control-302"));
+        app.press("media-spoiler-302")?;
+        app.wait_for("video-control-302")?;
+        let caption = teleaf_core::markdown::formatted_text("公开 ||未揭示的说明||");
+        app.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"id":303,"chat_id":1,
+            "content":{"@type":"messagePhoto","has_spoiler":true,"caption":caption,"photo":{"sizes":[{"width":80,"height":80,"photo":file}]}}}}))?;
+        app.wait_for("media-spoiler-303")?;
+        app.press("media-spoiler-303")?;
+        app.wait_for("thumbnail-303")?;
+        app.press("preview-303")?;
+        app.wait_for("viewer-caption")?;
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("未揭示的说明"))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn rich_custom_emoji_uses_a_visible_static_thumbnail() -> Result<(), String> {
+    demo(1000., |app| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("emoji.png");
+        ::image::RgbaImage::new(48, 48).save(&path).unwrap();
+        app.press("chat-1")?;
+        app.wait_for("bubble-5")?;
+        let formatted = teleaf_core::markdown::formatted_text("前[🌱](tg://emoji?id=913)后");
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"updateNewMessage","message":{"id":307,"chat_id":1,
+            "content":{"@type":"messageText","text":formatted}}}),
+        )?;
+        app.wait_for("body-307")?;
+        app.send_host_event("fixture",json!({"@type":"stickers","@extra":"custom-emoji-stickers",
+            "stickers":[{"emoji":"🌱","full_type":{"custom_emoji_id":"913"},
+            "thumbnail":{"file":{"id":945,"local":{"is_downloading_completed":true,"path":path}}}}]}))?;
+        app.wait_for("custom-emoji-913")
+    })
+}
+
+#[test]
+fn viewer_shortcuts_work_while_composer_focused_and_escape_does_not_double_dismiss()
+-> Result<(), String> {
+    demo(1120., |app| {
+        app.press("chat-1")?;
+        app.wait_for("preview-2")?;
+        // Focus composer and open chat info underneath before opening media viewer.
+        app.type_text("composer", "keep")?;
+        app.press("details-open")?;
+        app.wait_for("details")?;
+        app.press("preview-2")?;
+        app.wait_for_within("preview-pixels", Duration::from_secs(10))?;
+        // Viewer keys must work even if composer kept focus underneath.
+        app.press_key("plus")?;
+        app.wait_for("150%")?;
+        app.press_key("-")?;
+        app.wait_for("100%")?;
+        app.press_key("right")?;
+        app.wait_for("2 / 2")?;
+        app.press_key("left")?;
+        app.wait_for("1 / 2")?;
+        // Single Escape closes ONLY the viewer, leaving chat info & draft intact.
+        app.press_key("escape")?;
+        gone(app, "viewer")?;
+        app.wait_for("会话详情")?;
+        assert!(app.screen().layout("details")?.is_some());
+        assert_eq!(app.screen().input_text("composer")?, Some("keep"));
+        Ok(())
+    })
+}
+
+#[test]
+fn chat_info_confirms_destructive_actions_and_copies_username() -> Result<(), String> {
+    demo(1120., |app| {
+        app.press("chat-1")?;
+        app.wait_for("message-5")?;
+        app.press("details-open")?;
+        app.wait_for("details")?;
+        click(app, "copy-username")?;
+        app.wait_for("已复制 @teleaf_product")?;
+        assert_eq!(app.screen().clipboard(), Some("@teleaf_product"));
+        // Switch to a private chat (chat-2) and confirm Block asks for inline confirmation.
+        app.press("chat-2")?;
+        app.wait_for("block-user")?;
+        click(app, "block-user")?;
+        app.wait_for("confirm-block")?;
+        assert!(app.screen().layout("confirm-block-ok")?.is_some());
+        app.press("取消")?;
+        gone(app, "confirm-block")?;
+        // Switch to chat-3, attach a supergroup peer, and confirm Leave asks for inline confirmation.
+        app.press("chat-3")?;
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"updateNewChat","chat":{"id":3,"title":"设计讨论","type":{"@type":"chatTypeSupergroup","supergroup_id":301,"is_channel":false},"positions":[{"list":{"@type":"chatListMain"},"order":"10"}]}}),
+        )?;
+        app.wait_for("leave-chat")?;
+        click(app, "leave-chat")?;
+        app.wait_for("confirm-leave")?;
+        assert!(app.screen().layout("confirm-leave-ok")?.is_some());
+        app.press("取消")?;
+        gone(app, "confirm-leave")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn forward_modal_keyboard_nav_and_empty_state_and_startup_error_retry() -> Result<(), String> {
+    demo(1120., |app| {
+        app.press("chat-1")?;
+        app.wait_for("bubble-5")?;
+        app.press("multi")?;
+        app.wait_for("已选 0")?;
+        click(app, "bubble-5")?;
+        app.wait_for("已选 1")?;
+        app.press("batch-forward")?;
+        app.wait_for("forward-query")?;
+        app.press_key("down")?;
+        app.wait_for("forward-confirm")?;
+        app.type_text("forward-query", "不存在的会话名称xyz")?;
+        app.wait_for("没有匹配的会话")?;
+        app.press_key("escape")?;
+        gone(app, "forward")?;
+        Ok(())
+    })?;
+
+    #[component]
+    fn StartupErrorRoot() -> impl IntoElement {
+        let retries = signal(0u32);
+        dynamic(move || {
+            let n = retries.get();
+            if n == 0 {
+                views::startup_error("会话锁已被占用".into(), move || {
+                    retries.update(|v| *v += 1)
+                })
+            } else {
+                view()
+                    .test_id("recovered")
+                    .child(text("已恢复"))
+                    .into_element()
+            }
+        })
+    }
+
+    let _guard = DEMO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = EngineConfig::new(windowed_root::<StartupErrorRoot>());
+    cfg.viewport = Size::new(px(600.), px(520.));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("startup-error")?;
+    app.wait_for("会话锁已被占用")?;
+    app.press("startup-retry")?;
+    app.wait_for("recovered")
+}
+
+#[test]
+fn gui_polish_voice_bar_date_picker_inline_mute_and_info_media_tabs() -> Result<(), String> {
+    demo_at(1150., 1150., |app| {
+        // 1. Chat context menu timed mute uses inline submenu, not a modal dialog.
+        app.right_click("chat-1")?;
+        app.wait_for("chat-menu-timed-mute")?;
+        click(app, "chat-menu-timed-mute")?;
+        app.wait_for("chat-mute-submenu")?;
+        app.press("静音 1 小时")?;
+        gone(app, "chat-mute-submenu")?;
+        assert!(!app.shows("choice"));
+
+        // 2. Chat info embeds shared media tabs without opening top search bar, and inline timed mute works.
+        app.press("chat-1")?;
+        app.wait_for("message-5")?;
+        app.press("details-open")?;
+        app.wait_for("info-shared-media")?;
+        click(app, "info-media-Photo")?;
+        app.wait_for("info-media-grid")?;
+        assert!(!app.shows("search"));
+        click(app, "info-timed-mute")?;
+        app.wait_for("info-mute-choices")?;
+        app.press("8 小时")?;
+        gone(app, "info-mute-choices")?;
+
+        // 3. Search bar offers visual calendar date-picker popover.
+        app.press("find")?;
+        app.wait_for("search-date")?;
+        click(app, "search-date")?;
+        app.wait_for("date-picker")?;
+        click(app, "date-jump-confirm")?;
+        gone(app, "date-picker")?;
+        app.press("dismiss")?;
+
+        // 4. Playing voice mounts sticky top voice mini-bar with toggle & stop controls.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mini.ogg");
+        std::fs::write(&path, []).unwrap();
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"updateNewMessage","message":{
+                "id":455,"chat_id":1,
+                "content":{"@type":"messageVoiceNote","voice_note":{"duration":42,
+                "voice":{"id":555,"local":{"path":path,"is_downloading_completed":true}}}}}}),
+        )?;
+        click(app, "voice-toggle-455")?;
+        app.wait_for("voice-bar")?;
+        click(app, "voice-bar-toggle")?;
+        click(app, "voice-bar-close")?;
+        gone(app, "voice-bar")?;
+        Ok(())
     })
 }

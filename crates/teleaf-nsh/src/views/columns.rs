@@ -12,8 +12,7 @@ pub(super) const THREE_COLUMNS: f32 = TWO_COLUMNS + MIN_RIGHT;
 pub(super) const DEFAULT_SHARE: u16 = 357;
 
 pub(super) fn available() -> f32 {
-    let edges = safe_area();
-    (window().width - edges.left - edges.right).0.max(0.)
+    available_width()
 }
 
 #[derive(Clone, Copy, PartialEq)]

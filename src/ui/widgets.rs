@@ -294,6 +294,19 @@ pub(super) fn draw_line(frame: &mut Frame, area: Rect, line: &Line<'_>, base: St
     for span in &line.spans {
         let span_style = style.patch(span.style);
         for grapheme in span.content.graphemes(true) {
+            if grapheme == "\t" {
+                let spaces = 4u16.min(area.right().saturating_sub(x));
+                if spaces == 0 {
+                    return;
+                }
+                for col in x..x + spaces {
+                    let cell = &mut buffer[(col, area.y)];
+                    cell.reset();
+                    cell.set_symbol(" ").set_style(span_style);
+                }
+                x += spaces;
+                continue;
+            }
             let width = grapheme_width(grapheme) as u16;
             if width == 0 {
                 continue;
@@ -302,8 +315,7 @@ pub(super) fn draw_line(frame: &mut Frame, area: Rect, line: &Line<'_>, base: St
                 return;
             }
             let cell = &mut buffer[(x, area.y)];
-            cell.set_symbol(if grapheme == "\t" { " " } else { grapheme })
-                .set_style(span_style);
+            cell.set_symbol(grapheme).set_style(span_style);
             // Skip continuation cells even when replacing old text. A write
             // into the second cell can erase a wide emoji or VS16 sequence.
             use ratatui::buffer::CellWidth;
@@ -521,5 +533,31 @@ pub(super) fn scrolling_text(
             usize::from(scroll),
             usize::from(max_scroll),
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+
+    #[test]
+    fn draw_line_expands_tab_to_four_ordinary_space_cells() {
+        let backend = TestBackend::new(10, 1);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let style = Style::default().bg(Color::Blue);
+        terminal
+            .draw(|frame| {
+                draw_line(frame, frame.area(), &Line::raw("a\tb"), style);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        for col in 1..=4 {
+            assert_eq!(buf[(col, 0)].symbol(), " ");
+            assert_eq!(buf[(col, 0)].bg, Color::Blue);
+            assert_eq!(buf[(col, 0)].diff_option, CellDiffOption::None);
+        }
+        assert_eq!(buf[(5, 0)].symbol(), "b");
     }
 }

@@ -44,12 +44,14 @@ pub fn panel(b: Bridge) -> View {
 }
 
 pub fn banner(b: Bridge, id: i64) -> AnyElement {
+    let desktop = use_context::<DesktopWindow>().is_some();
+    let bar_h = move || px(if touch_compact(desktop) { 48. } else { 38. });
     dynamic(move || {
         b.read(D::ACTIVE_CHAT | D::CHAT_INFO | D::TIMELINE, |s| {
             if let Some(thread) = &s.active_thread {
                 return Some(
                     row()
-                        .h(px(38.))
+                        .h(bar_h)
                         .px_3()
                         .bg(PANEL)
                         .border_b_1()
@@ -106,7 +108,7 @@ pub fn banner(b: Bridge, id: i64) -> AnyElement {
             Some(
                 scroll()
                     .horizontal()
-                    .h(px(38.))
+                    .h(bar_h)
                     .flex_none()
                     .bg(PANEL)
                     .border_b_1()

@@ -9,7 +9,12 @@ enum Width {
 
 pub fn shell(b: Bridge) -> AnyElement {
     let options = settings::Options::load(b);
+    let marked = signal(false);
+    provide_context(Ime(marked));
     on_key("f9", move |_| {
+        if marked.get_untracked() {
+            return;
+        }
         if b.read(D::OVERLAY, |s| s.proxy.open) {
             overlays::dismiss(b, Layer::Proxy);
         } else {
@@ -70,7 +75,34 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
     let overlay_list =
         computed(move || desktop.is_some() && (width.get() == Width::Compact || !docked.get()));
     let in_chat = signal(false);
+    if !b.read(D::default(), |s| s.demo) {
+        let last_badge = stored(None::<u32>);
+        effect(move || {
+            let unread = b.read(D::CHAT_LIST, |s| s.store.badge_unread());
+            if last_badge.get() != Some(unread) {
+                last_badge.replace(Some(unread));
+                set_badge(unread);
+            }
+        });
+        cleanup(|| set_badge(0));
+    }
+    spawn(async move {
+        loop {
+            let id = next_notification_press().await;
+            if let Some(chat_id) = id
+                .rsplit_once(':')
+                .and_then(|(_, chat)| chat.parse::<i64>().ok())
+            {
+                batch(|| {
+                    b.dispatch(Cmd::CloseOverlays);
+                    b.dispatch(Cmd::SelectChat(chat_id));
+                    in_chat.set(true);
+                });
+            }
+        }
+    });
     let searching = signal(None::<i64>);
+    let info_media_tab = signal(None::<teleaf_core::parity::MediaFilter>);
     let emoji = signal(false);
     let picker_mode = signal(picker::Mode::Sidebar);
     let menu_point = message_menu::MenuPoint(signal(None));
@@ -88,9 +120,18 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
         })
     });
     let results = computed(move || b.read(D::TIMELINE, |s| s.show_search));
-    let search_open = computed(move || searching.get().is_some() || results.get());
+    let search_open = computed(move || {
+        searching.get().is_some()
+            || (results.get() && !(info.get() && info_media_tab.get().is_some()))
+    });
     let multi = computed(move || b.read(D::TIMELINE | D::OVERLAY, |s| !s.multi_select.is_empty()));
     let selection = computed(move || selecting.get() || multi.get());
+    effect(move || {
+        if search_open.get() && selection.get_untracked() {
+            selecting.set(false);
+            b.action(Action::MultiClear);
+        }
+    });
     let close_picker = move || {
         emoji.set(false);
         overlays::dismiss(b, Layer::Stickers);
@@ -98,6 +139,9 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
     effect(move || {
         if selection.get() {
             close_picker();
+            if search_open.get_untracked() {
+                search::close(b, searching);
+            }
         }
     });
     effect(move || {
@@ -105,8 +149,17 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
         emoji.set(false);
         picker_mode.set(picker::Mode::Sidebar);
         selecting.set(false);
+        info_media_tab.set(None);
         if searching.get_untracked() != chat {
             searching.set(None);
+        }
+    });
+    effect(move || {
+        if !info.get() && info_media_tab.get_untracked().is_some() {
+            info_media_tab.set(None);
+            if searching.get_untracked().is_none() {
+                b.dispatch(Cmd::ClearSearch);
+            }
         }
     });
     effect(move || {
@@ -189,10 +242,33 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
             b.dispatch(Cmd::ReportVisibleMessages(Vec::new()));
         }
     });
-    let marked = signal(false);
-    provide_context(Ime(marked));
+    let marked = use_context::<Ime>().map_or_else(
+        || {
+            let m = signal(false);
+            provide_context(Ime(m));
+            m
+        },
+        |ime| ime.0,
+    );
+    let video_player = timeline::VideoPlayer(signal(None));
+    provide_context(video_player);
+    let highlight = timeline::MessageHighlight(signal(timeline::HighlightMode::Off));
+    provide_context(highlight);
+    let video_open = computed(move || video_player.0.with(Option::is_some));
+    let modal_dialog_open = computed(move || {
+        video_open.get()
+            || reacting.get()
+            || match layer.get() {
+                None | Some(Layer::Stickers) => false,
+                Some(Layer::QuickSwitcher) => !sidebar_visible.get() && !chats_open.get(),
+                Some(Layer::ActionMenu) => desktop.is_none() && width.get() == Width::Compact,
+                Some(_) => true,
+            }
+    });
     let back = move || {
-        if layer.get_untracked() == Some(Layer::Settings) {
+        if video_open.get_untracked() {
+            video_player.0.set(None);
+        } else if layer.get_untracked() == Some(Layer::Settings) {
             settings.back(b);
         } else if let Some(open) = layer.get_untracked() {
             overlays::dismiss(b, open);
@@ -238,6 +314,7 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
         };
         let allowed = move || {
             !marked.get_untracked()
+                && !video_open.get_untracked()
                 && layer.get_untracked().is_none()
                 && !reacting.get_untracked()
                 && !search_open.get_untracked()
@@ -338,6 +415,9 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
             when: nsh_core::keymap::When::Always,
             ..Default::default()
         };
+        if video_open.get() {
+            return;
+        }
         if layer.get() == Some(Layer::QuickSwitcher) {
             on_key("mod+k", move |_| overlays::dismiss(b, Layer::QuickSwitcher));
         } else if layer.get().is_none() && !reacting.get() && !search_open.get() {
@@ -387,7 +467,7 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
                 b.dispatch(Cmd::StepFolder(-1))
             });
 
-            if chats_open.get() {
+            if chats_open.get() || emoji.get() {
                 on_key_with("escape", always(), move |_| {
                     back();
                 });
@@ -397,10 +477,22 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
             // TUI power-user single-key bindings (default `When` automatically yields to focused Inputs!).
             on_key("[", move |_| b.dispatch(Cmd::StepFolder(-1)));
             on_key("]", move |_| b.dispatch(Cmd::StepFolder(1)));
-            on_key("up", move |_| b.dispatch(Cmd::StepMessage(-1)));
-            on_key("k", move |_| b.dispatch(Cmd::StepMessage(-1)));
-            on_key("down", move |_| b.dispatch(Cmd::StepMessage(1)));
-            on_key("j", move |_| b.dispatch(Cmd::StepMessage(1)));
+            on_key("up", move |_| {
+                highlight.0.set(timeline::HighlightMode::Keyboard);
+                b.dispatch(Cmd::StepMessage(-1));
+            });
+            on_key("k", move |_| {
+                highlight.0.set(timeline::HighlightMode::Keyboard);
+                b.dispatch(Cmd::StepMessage(-1));
+            });
+            on_key("down", move |_| {
+                highlight.0.set(timeline::HighlightMode::Keyboard);
+                b.dispatch(Cmd::StepMessage(1));
+            });
+            on_key("j", move |_| {
+                highlight.0.set(timeline::HighlightMode::Keyboard);
+                b.dispatch(Cmd::StepMessage(1));
+            });
             on_key("/", move |_| {
                 if active.get_untracked().is_some() && !list_only.get_untracked() {
                     searching.set(active.get_untracked());
@@ -434,9 +526,11 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
             on_key("shift+g", move |_| b.dispatch(Cmd::ScrollToBottom));
             on_key("space", move |_| b.action(Action::ToggleSpoiler));
         }
-        on_key_with("escape", always(), move |_| {
-            back();
-        });
+        if !modal_dialog_open.get() {
+            on_key_with("escape", always(), move |_| {
+                back();
+            });
+        }
     });
     // Only rebuild navigation when switching to or from a single-pane
     // mobile layout. Resizing a desktop chat must keep its editors mounted.
@@ -647,7 +741,7 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
                         .flex_none()
                         .border_l_1()
                         .border_l_color(DIVIDER)
-                        .child(chat_info::details(b, searching))
+                        .child(chat_info::details(b, searching, info_media_tab))
                 },
             ))
             .child(when(
@@ -701,7 +795,7 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
                             .bg(PANEL)
                             .border_l_1()
                             .border_l_color(DIVIDER)
-                            .child(chat_info::details(b, searching)),
+                            .child(chat_info::details(b, searching, info_media_tab)),
                     )
             },
         ))

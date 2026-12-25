@@ -1,7 +1,7 @@
 //! Single-owner, wake-driven session. All projections and pixels are borrowed.
 use crate::{
     Command, CoreDelta as D, CoreState, LifecycleEvent, PlatformHost, TdWorker,
-    animation::{InlinePool, Player},
+    animation::{InlinePool, Player, SharedPixels},
     auth::AuthFlow,
     lock::SessionLock,
     media::{self, DecodeJob, DecodeOutcome, ImageDecoderPool, ImageKey, View},
@@ -32,13 +32,14 @@ impl CoreEngine {
     pub fn new(demo: bool, host: Arc<dyn PlatformHost>) -> Result<Self, String> {
         let (mut state, session_lock, worker) = CoreState::start_session(demo, host.clone())?;
         state.inline_search = true;
+        state.video_backend = crate::animation::VideoBackend::Native;
         Ok(Self {
             state,
             worker,
             session_lock,
             decoder: ImageDecoderPool::new(Some(host.waker())),
-            inline: InlinePool::with_waker(host.waker()),
-            animation: Player::with_waker(host.waker()),
+            inline: InlinePool::native_with_waker(host.waker()),
+            animation: Player::native_with_waker(host.waker()),
             host,
             frames: VecDeque::new(),
             pending: Vec::new(),
@@ -69,8 +70,26 @@ impl CoreEngine {
     pub fn avatar_count(&self) -> usize {
         self.state.avatars.len()
     }
+    pub fn native_inline_video(&self, id: i32) -> Option<&str> {
+        if self.background || !self.state.window_focused || self.state.preview_message.is_some() {
+            return None;
+        }
+        self.inline.native_video(id)
+    }
+    pub fn inline_frame_index(&self, id: i32) -> Option<usize> {
+        self.inline.frame_index(id)
+    }
+    pub fn animation_frame_index(&self) -> Option<usize> {
+        self.animation.frame_index()
+    }
     pub fn inline_frame(&self, id: i32) -> Option<(&[u8], (u32, u32))> {
         self.inline.frame_rgba(id)
+    }
+    pub fn shared_animation_frame(&self, file: Option<i32>) -> Option<(SharedPixels, (u32, u32))> {
+        match file {
+            Some(id) => self.inline.shared_frame(id),
+            None => self.animation.shared_frame(),
+        }
     }
     fn pump_avatars(&mut self) -> D {
         if !self.background
@@ -92,8 +111,14 @@ impl CoreEngine {
     pub fn animation_hint(&self) -> &'static str {
         self.animation.hint()
     }
+    pub fn animation_failed(&self) -> bool {
+        self.animation.failed()
+    }
+    pub fn native_animation_video(&self) -> Option<(i32, &str)> {
+        self.animation.native_video()
+    }
     pub fn animation_playing(&self) -> bool {
-        self.animation.deadline().is_some()
+        self.animation.playing()
     }
     /// Request a fitted image at host pixel dimensions. Acknowledged by a media wake.
     pub fn request_image(&mut self, key: ImageKey, path: &str) -> Result<(), media::SubmitError> {
@@ -132,6 +157,25 @@ impl CoreEngine {
         }
         delta | self.pump_avatars()
     }
+    // A frame deadline alone shouldn't rescan the message window for
+    // download candidates, draft changes, emoji, avatars and presence.
+    // Worker notifications always enter tick, including simultaneous wakes.
+    pub fn on_timer(&mut self, now: Instant) -> D {
+        if !self.background
+            && self
+                .state
+                .next_sync_deadline(true)
+                .is_none_or(|at| at > now)
+            && self.state.presence_deadline.is_none_or(|at| at > now)
+        {
+            return if self.animation.poll(now) | self.inline.poll(now) {
+                D::MEDIA_READY
+            } else {
+                D::default()
+            };
+        }
+        self.tick(now)
+    }
     pub fn tick(&mut self, now: Instant) -> D {
         let mut delta = self.state.service(&self.worker, now, !self.background);
         if self.state.restart_if_needed(&mut self.worker, now) {
@@ -160,13 +204,25 @@ impl CoreEngine {
                     if image.len() > media::DECODED_BUDGET {
                         continue;
                     }
-                    while self.frames.len() >= 2
+                    while self.frames.len() >= 16
                         || self.frames.iter().map(|(_, i)| i.len()).sum::<usize>() + image.len()
                             > media::DECODED_BUDGET
                     {
                         self.frames.pop_front();
                     }
                     self.frames.push_back((key, image));
+                    delta |= D::MEDIA_READY;
+                }
+                DecodeOutcome::Missing(path)
+                    if self.state.recover_missing_image(&self.worker, key.0, &path) =>
+                {
+                    delta |= D::FILES | D::MEDIA_READY | D::NOTICE;
+                }
+                DecodeOutcome::Missing(_) => {
+                    if self.failed.len() >= 128 {
+                        self.failed.pop_front();
+                    }
+                    self.failed.push_back(key);
                     delta |= D::MEDIA_READY;
                 }
                 DecodeOutcome::Ready(Err(error)) => {
@@ -219,6 +275,7 @@ impl CoreEngine {
                 if let Some(req) = self.state.flush_draft(now, true) {
                     send_request(&mut self.state, &self.worker, req);
                 }
+                self.state.checkpoint_drafts(now, true);
                 self.clear_media();
                 self.state.shrink_transient();
                 D::COMPOSER | D::MEDIA_READY | D::AVATARS | D::NOTICE
@@ -234,6 +291,10 @@ impl CoreEngine {
             Foreground | FocusGained | FocusLost => {
                 if event == Foreground {
                     self.background = false;
+                    if self.state.resume_drafts() {
+                        // Drain pending cloud updates before considering any retry.
+                        self.host.waker().wake();
+                    }
                 }
                 let focused = event != FocusLost && !self.background;
                 self.state.set_window_focus(focused, now);
@@ -287,40 +348,54 @@ impl CoreEngine {
         if self.background {
             return;
         }
-        // Native hosts can request other sizes explicitly. Keep just the active preview
-        // or the first two visible thumbnails hot; never walk an off-screen history to decode it.
+        // Twelve 384² posters fit inside the shared 8 MiB budget. Keeping
+        // fewer entries than we request creates a perpetual eviction loop.
         let state = &self.state;
         let media = state
             .preview_message
-            .and_then(|id| state.active_messages().iter().find(|m| m.id == id))
+            .and_then(|id| {
+                state
+                    .active_messages()
+                    .iter()
+                    .find(|m| m.id == id && !state.media_hidden(m))
+            })
             .and_then(|m| m.media.as_ref());
         self.inline.begin_frame();
         if state.window_focused
             && state.preview_message.is_none()
             && !state.visible_media.is_empty()
         {
-            for m in state
+            for (file, path) in state
                 .store
                 .messages
                 .iter()
+                .filter(|m| !state.media_hidden(m))
                 .filter_map(|m| m.media.as_ref())
                 .filter(|m| {
-                    m.kind == MediaKind::Animation && state.visible_media.contains(&m.file_id)
+                    m.kind == MediaKind::Animation
+                        && m.timeline_id()
+                            .is_some_and(|id| state.visible_media.contains(&id))
+                })
+                .filter_map(|m| {
+                    let (file, path) = m.detail_file();
+                    path.map(|path| (file, path))
                 })
                 .take(crate::animation::MAX_INLINE_SLOTS)
             {
-                if let (file, Some(path)) = m.detail_file() {
-                    self.inline.request(file, path, (256, 192));
-                }
+                self.inline.request(file, path, (256, 192));
             }
         }
         self.inline.finish_frame();
         if let Some(media) = media {
             let (file, path) = media.detail_file();
-            let Some(path) = path else { return };
+            let Some(path) = path else {
+                self.animation.stop();
+                return;
+            };
             if media.kind == MediaKind::Animation && state.window_focused {
                 self.animation.request(file, path, (384, 288));
             } else if matches!(media.kind, MediaKind::Photo | MediaKind::Sticker) {
+                self.animation.stop();
                 let key = (file, 1440, 1440, state.preview_view.preview_frame());
                 if !self.failed.contains(&key)
                     && !self.pending.contains(&key)
@@ -329,10 +404,20 @@ impl CoreEngine {
                     let path = path.to_owned();
                     let _ = self.request_image(key, &path);
                 }
+            } else {
+                self.animation.stop();
             }
         } else {
-            self.animation.stop();
-            for i in 0..self.state.visible_media.len().min(2) {
+            // The picker and the viewer are mutually exclusive. Reuse the
+            // preview worker for one visible tile instead of spawning per cell.
+            if let Some(detail) = state.visible_sticker_animation()
+                && let Some(path) = detail.path.as_deref()
+            {
+                self.animation.request(detail.file_id, path, (136, 136));
+            } else {
+                self.animation.stop();
+            }
+            for i in 0..self.state.visible_media.len().min(12) {
                 let id = self.state.visible_media[i];
                 let key = (
                     id,
@@ -353,8 +438,9 @@ impl CoreEngine {
                     .state
                     .active_messages()
                     .iter()
+                    .filter(|m| !self.state.media_hidden(m))
                     .filter_map(|m| m.media.as_ref())
-                    .find(|m| m.file_id == id)
+                    .find(|m| m.file_id == id && m.timeline_id() == Some(id))
                     .and_then(|m| m.path.clone())
                 {
                     let _ = self.request_image(key, &path);

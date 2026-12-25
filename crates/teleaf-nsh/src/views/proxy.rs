@@ -97,7 +97,14 @@ pub fn panel(b: Bridge) -> View {
                             }))
                         })
                     }))
-                    .child(action(b, "返回设置", Action::Cancel).test_id("back-proxy")),
+                    .child(dynamic(move || {
+                        let back_label = if b.read(D::OVERLAY, |s| s.show_settings) {
+                            "返回设置"
+                        } else {
+                            "关闭"
+                        };
+                        action(b, back_label, Action::Cancel).test_id("back-proxy")
+                    })),
             }
         })))
 }
@@ -151,6 +158,7 @@ fn form(b: Bridge, kind: ProxyKind) -> View {
                 .test_id(&format!("proxy-field-{i}"))
                 .masked(i == 3 || (i == 2 && secret))
                 .auto_correct(false)
+                .auto_focus(i == 0)
                 .max_length(if i == 1 { 5 } else { 128 })
                 .value(move || {
                     b.read(D::OVERLAY, |s| {
@@ -171,7 +179,8 @@ fn form(b: Bridge, kind: ProxyKind) -> View {
                         index: i + 1,
                         value: v.into(),
                     })
-                }),
+                })
+                .on_submit(move |_: &str| b.action(Action::ProxySubmit)),
         );
     }
     form.child(dynamic(move || {

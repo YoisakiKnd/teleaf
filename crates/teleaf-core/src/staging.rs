@@ -2,6 +2,30 @@
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
 
+mod dib;
+#[cfg(windows)]
+mod windows;
+
+fn stage_bitmap(image: image::DynamicImage) -> Result<TemporaryImage, String> {
+    stage_pixels(
+        image.width() as usize,
+        image.height() as usize,
+        image.as_bytes(),
+        image.color(),
+    )
+}
+
+/// Native Windows paste wraps CF_DIB in a BMP file header. Normalize it
+/// losslessly before selecting the attachment, not during photo submission.
+pub fn stage_bmp(bytes: &[u8]) -> Result<TemporaryImage, String> {
+    stage_bitmap(dib::bmp(bytes)?)
+}
+
+#[cfg(windows)]
+pub fn read_windows_bitmap() -> Result<Option<TemporaryImage>, String> {
+    windows::read_dib()?.map(stage_bitmap).transpose()
+}
+
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 1024;
 
@@ -23,6 +47,30 @@ pub fn set_mobile_cache(path: PathBuf) -> Result<(), String> {
 pub struct TemporaryImage {
     pub path: PathBuf,
     pub bytes: u64,
+    // A Windows TEMP directory may use an 8.3 alias while the picker
+    // returns a long name with a verbatim prefix. Resolve our file once
+    // on the staging worker, never probe a TDLib path on the UI thread.
+    canonical: Option<PathBuf>,
+}
+impl TemporaryImage {
+    pub fn matches_path(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        if self.path.file_name() != path.file_name() {
+            return false;
+        }
+        let matches = |candidate: &std::path::Path| {
+            #[cfg(windows)]
+            if let (Some(a), Some(b)) = (candidate.to_str(), path.to_str()) {
+                let prefix = r"\\?\";
+                return a
+                    .strip_prefix(prefix)
+                    .unwrap_or(a)
+                    .eq_ignore_ascii_case(b.strip_prefix(prefix).unwrap_or(b));
+            }
+            candidate == path
+        };
+        matches(&self.path) || self.canonical.as_deref().is_some_and(matches)
+    }
 }
 impl Drop for TemporaryImage {
     fn drop(&mut self) {
@@ -98,7 +146,15 @@ pub fn temporary_file(extension: &str) -> Result<(TemporaryImage, fs::File), Str
     let file = options
         .open(&path)
         .map_err(|e| format!("无法暂存图片：{e}"))?;
-    Ok((TemporaryImage { path, bytes: 0 }, file))
+    let canonical = path.canonicalize().ok().filter(|full| *full != path);
+    Ok((
+        TemporaryImage {
+            path,
+            canonical,
+            bytes: 0,
+        },
+        file,
+    ))
 }
 
 #[cfg(test)]

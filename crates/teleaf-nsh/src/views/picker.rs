@@ -187,6 +187,11 @@ impl Picker {
             })
             .on_mouse_enter(move |_: &MouseEvent| self.over_panel.set(true))
             .on_mouse_leave(move |_: &MouseEvent| self.over_panel.set(false))
+            .on_press(move || {
+                if self.mode.get_untracked() == Mode::Preview {
+                    self.mode.set(Mode::Floating);
+                }
+            })
             .child(self.tabs())
             .child(when(
                 move || self.stickers.get(),
@@ -197,8 +202,14 @@ impl Picker {
 
     fn tabs(self) -> AnyElement {
         let b = self.b;
+        let promote = move || {
+            if self.mode.get_untracked() == Mode::Preview {
+                self.mode.set(Mode::Floating);
+            }
+        };
         let switch = move |tab| {
             batch(|| {
+                promote();
                 self.emoji.set(false);
                 if !self.stickers.get_untracked() {
                     b.dispatch(Cmd::OpenStickers);
@@ -206,8 +217,9 @@ impl Picker {
                 b.dispatch(Cmd::SelectStickerTab(tab));
             })
         };
+        let gif = computed(move || b.read(D::OVERLAY, |s| s.sticker_panel.tab == Tab::Gifs));
         dynamic(move || {
-            let gif = b.read(D::OVERLAY, |s| s.sticker_panel.tab == Tab::Gifs);
+            let gif = gif.get();
             let sidebar = self.mode.get() == Mode::Sidebar;
             row()
                 .gap(px(2.))
@@ -216,6 +228,7 @@ impl Picker {
                 .border_b_color(DIVIDER)
                 .child(underline_tab("Emoji", self.emoji.get(), move || {
                     batch(|| {
+                        promote();
                         self.close();
                         self.emoji.set(true);
                     })

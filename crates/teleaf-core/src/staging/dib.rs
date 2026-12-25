@@ -2,12 +2,26 @@
 use image::{DynamicImage, ImageDecoder};
 use std::io::Cursor;
 
+#[cfg(any(windows, test))]
 pub(super) fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     if bytes.len() > 64 * 1024 * 1024 {
         return Err("剪贴板位图超过 64 MiB；请以原文件发送".into());
     }
     let decoder = image::codecs::bmp::BmpDecoder::new_without_file_header(Cursor::new(bytes))
         .map_err(|e| format!("剪贴板 CF_DIB 位图无法读取：{e}；请保存为文件后发送"))?;
+    bounded_decode(decoder)
+}
+
+pub(super) fn bmp(bytes: &[u8]) -> Result<DynamicImage, String> {
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("剪贴板位图超过 64 MiB；请以原文件发送".into());
+    }
+    let decoder = image::codecs::bmp::BmpDecoder::new(Cursor::new(bytes))
+        .map_err(|e| format!("无法读取剪贴板 BMP：{e}"))?;
+    bounded_decode(decoder)
+}
+
+fn bounded_decode(decoder: impl ImageDecoder) -> Result<DynamicImage, String> {
     let (width, height) = decoder.dimensions();
     // Check before allocating pixels, including pathological top-down heights.
     if width == 0

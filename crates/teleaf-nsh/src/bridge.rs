@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use teleaf_core::{Action, Command, CoreDelta as D, CoreEngine, CoreState, LifecycleEvent};
 
-const PANELS: [D; 12] = [
+const PANELS: [D; 13] = [
     D::AUTH,
     D::CONNECTION,
     D::CHAT_LIST,
@@ -18,13 +18,16 @@ const PANELS: [D; 12] = [
     D::NOTICE,
     D::SETTINGS,
     D::AVATARS,
+    D::FILES,
 ];
 
 #[derive(Clone, Copy)]
 pub struct CoreBridge {
+    owner: Owner,
     engine: Stored<CoreEngine>,
     rearm: Stored<async_channel::Sender<()>>,
     revisions: [Signal<u64>; PANELS.len()],
+    background: Stored<bool>,
     pub(crate) error: Signal<Option<String>>,
     pub(crate) tiles_paused: Signal<bool>,
     #[cfg(test)]
@@ -47,9 +50,11 @@ impl CoreBridge {
         }
         let engine = CoreEngine::new(demo, Arc::new(host))?;
         let bridge = Self {
+            owner: Owner::current(),
             engine: stored(engine),
             rearm: stored(rearm),
             revisions: PANELS.map(|_| signal(0)),
+            background: stored(false),
             error: signal(None),
             tiles_paused: signal(false),
             #[cfg(test)]
@@ -67,18 +72,24 @@ impl CoreBridge {
                         Some(at) => timer_until(at).await,
                         None => std::future::pending().await,
                     }
-                    Ok(true)
+                    Ok(Some(true))
                 };
-                let worker = async { rx.recv().await.map(|_| true) };
-                let reschedule = async { changed.recv().await.map(|_| false) };
-                match or(or(worker, due), reschedule).await {
-                    Ok(true) => (),
-                    Ok(false) => continue,
+                let worker = async { rx.recv().await.map(|_| Some(false)) };
+                let reschedule = async { changed.recv().await.map(|_| None) };
+                let timer = match or(or(worker, due), reschedule).await {
+                    Ok(Some(timer)) => timer,
+                    Ok(None) => continue,
                     Err(_) => break,
-                }
+                };
                 #[cfg(test)]
                 bridge.ticks.with(|n| *n += 1);
-                let delta = bridge.engine.with(|e| e.tick(Instant::now()));
+                let delta = bridge.engine.with(|e| {
+                    if timer {
+                        e.on_timer(Instant::now())
+                    } else {
+                        e.tick(Instant::now())
+                    }
+                });
                 bridge.publish(delta);
             }
         });
@@ -104,8 +115,29 @@ impl CoreBridge {
         }
         self.publish(delta);
     }
+    /// Run an async task (e.g. OS file/save dialog) under the session's root
+    /// owner so closing the triggering menu or rebuilding a dynamic branch
+    /// does not cancel it prematurely.
+    pub fn spawn<T: 'static>(self, future: impl std::future::Future<Output = T> + 'static) {
+        self.owner.run(|| {
+            drop(spawn(future));
+        });
+    }
+
     pub fn dispatch(self, cmd: Command) {
-        if matches!(cmd, Command::OpenStickers | Command::SelectStickerTab(_)) {
+        if !self.background.get()
+            && matches!(
+                cmd,
+                Command::OpenStickers
+                    | Command::SelectStickerTab(_)
+                    | Command::SelectChat(_)
+                    | Command::OpenMediaPreview(_)
+                    | Command::LoadOlderHistory
+                    | Command::LoadNewerHistory
+                    | Command::JumpToMessage(_)
+                    | Command::ScrollToBottom
+            )
+        {
             self.tiles_paused.set(false);
         }
         self.change(|e, now| e.dispatch(cmd, now));
@@ -161,11 +193,21 @@ impl CoreBridge {
     pub fn lifecycle(self, event: LifecycleEvent) {
         batch(|| {
             match event {
-                LifecycleEvent::Background | LifecycleEvent::LowMemory => {
-                    self.tiles_paused.set(true)
+                LifecycleEvent::Background => {
+                    self.background.replace(true);
+                    self.tiles_paused.set(true);
                 }
-                LifecycleEvent::Foreground | LifecycleEvent::FocusGained => {
-                    self.tiles_paused.set(false)
+                LifecycleEvent::LowMemory => {
+                    self.tiles_paused.set(true);
+                }
+                LifecycleEvent::Foreground => {
+                    self.background.replace(false);
+                    self.tiles_paused.set(false);
+                }
+                LifecycleEvent::FocusGained => {
+                    if !self.background.get() {
+                        self.tiles_paused.set(false);
+                    }
                 }
                 LifecycleEvent::FocusLost => (),
             }
@@ -212,6 +254,16 @@ impl CoreBridge {
         let submitted = stored(false);
         let source = signal(None);
         effect(move || {
+            // The core discards pending work on background/pressure. A paste
+            // can finish while the OS picker or screenshot UI covers us.
+            // Never count a suppressed request as a completed submission.
+            if self.tiles_paused.get() {
+                submitted.replace(false);
+                if source.get_untracked().is_some() {
+                    source.set(None);
+                }
+                return;
+            }
             if source.get().is_some() {
                 return;
             }

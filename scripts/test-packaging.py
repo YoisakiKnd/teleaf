@@ -164,6 +164,44 @@ with tempfile.TemporaryDirectory() as folder:
                 self.assertIn('tdlib/libtdjson.dylib', names)
                 self.assertFalse(any('.app/' in name for name in names))
 
+    def test_windows_desktop_crt_follows_imports_and_keeps_exe_dependencies_at_root(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            vc = root / 'Microsoft Visual Studio/2022/Enterprise/VC'
+            crt = vc / 'Redist/MSVC/14.42/x64/Microsoft.VC143.CRT'
+            crt.mkdir(parents=True)
+            dumpbin = vc / 'Tools/MSVC/14.42/bin/Hostx64/x64/dumpbin.exe'
+            dumpbin.parent.mkdir(parents=True)
+            dumpbin.touch()
+            staging = root / 'staging'
+            runtime = staging / 'tdlib'
+            runtime.mkdir(parents=True)
+            exe = staging / 'teleaf-nsh.exe'
+            exe.touch()
+            (runtime / 'tdjson.dll').touch()
+            for name in ('vcruntime140.dll', 'msvcp140.dll', 'vcruntime140_1.dll', 'unused.dll'):
+                (crt / name).write_bytes(name.encode())
+            imports = {
+                exe.name: ['KERNEL32.dll', 'VCRUNTIME140.dll'],
+                'tdjson.dll': ['MSVCP140.dll'],
+                'msvcp140.dll': ['VCRUNTIME140_1.dll', 'VCRUNTIME140.dll'],
+                'vcruntime140_1.dll': ['VCRUNTIME140.dll'],
+                'vcruntime140.dll': ['KERNEL32.dll'],
+            }
+
+            def dependents(args):
+                self.assertEqual(args[:-1], [dumpbin, '/nologo', '/dependents'])
+                path = args[-1]
+                lines = [f'Dump of file {path}', *(f'    {dll}' for dll in imports[path.name])]
+                return '\r\n'.join(lines).encode()
+
+            with patch.dict(os.environ, ProgramFiles=str(root)), \
+                    patch.object(release.subprocess, 'check_output', side_effect=dependents):
+                release.windows_crt(staging, exe)
+            self.assertEqual({p.name for p in staging.iterdir()}, {exe.name, 'vcruntime140.dll', 'tdlib'})
+            self.assertEqual({p.name for p in runtime.iterdir()},
+                             {'tdjson.dll', 'msvcp140.dll', 'vcruntime140_1.dll'})
+
     def test_native_preview_is_separate_and_relocatable(self):
         metadata = json.loads((ROOT / 'crates/teleaf-nsh/nsh.json').read_text(encoding='utf-8'))
         version = metadata['version']
@@ -180,7 +218,7 @@ with tempfile.TemporaryDirectory() as folder:
 
                 replacements = dict(current_platform=lambda: platform, install=install_fixture,
                                     macos_dependencies=lambda _: None, linux_dependencies=lambda _: None,
-                                    windows_crt=lambda _: None)
+                                    windows_crt=lambda *_: None)
                 with patch.multiple(release, **replacements), patch.object(release.subprocess, 'run') as run:
                     archive = release.package(binary, platform, version, folder, native=True)
                 self.assertTrue(archive.name.startswith(f'teleaf-nsh-preview-{version}-{platform}.'))
@@ -188,8 +226,15 @@ with tempfile.TemporaryDirectory() as folder:
                                  f'{checksum(archive)}  {archive.name}\n'.encode('ascii'))
                 unpacked = folder / 'unpacked'
                 shutil.unpack_archive(archive, unpacked)
-                self.assertTrue((unpacked / 'LICENSE').is_file())
-                self.assertTrue((unpacked / 'LICENSES/TDLib-LICENSE.txt').is_file())
+                if platform.startswith('windows-'):
+                    self.assertEqual({p.name for p in unpacked.iterdir()}, {'teleaf-nsh.exe', 'tdlib'})
+                    licenses = unpacked / 'tdlib/LICENSES'
+                    self.assertEqual((licenses / 'Teleaf-LICENSE.txt').read_bytes(), (ROOT / 'LICENSE').read_bytes())
+                    for source in (ROOT / 'packaging/licenses').glob('*.txt'):
+                        self.assertEqual((licenses / source.name).read_bytes(), source.read_bytes())
+                else:
+                    self.assertTrue((unpacked / 'LICENSE').is_file())
+                    self.assertTrue((unpacked / 'LICENSES/TDLib-LICENSE.txt').is_file())
                 bindir = unpacked
                 if platform.startswith('macos-'):
                     contents = unpacked / 'Teleaf.app/Contents'

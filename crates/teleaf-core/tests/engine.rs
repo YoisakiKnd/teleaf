@@ -227,7 +227,8 @@ fn delta_combines_independent_projections() {
             | D::OVERLAY
             | D::NOTICE
             | D::SETTINGS
-            | D::AVATARS,
+            | D::AVATARS
+            | D::FILES,
         D::ALL
     );
 }

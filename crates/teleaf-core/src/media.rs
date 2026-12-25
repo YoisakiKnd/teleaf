@@ -3,6 +3,7 @@ use crate::host::WakeHandle;
 use image::{ImageDecoder, RgbaImage};
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{BufRead, Seek};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{
     Arc,
@@ -164,6 +165,14 @@ impl DecodedCache {
     }
 
     pub fn decode<C>(&mut self, job: &DecodeJob<C>) -> Result<&DecodedImage, String> {
+        self.decode_while(job, || true)
+    }
+
+    fn decode_while<C>(
+        &mut self,
+        job: &DecodeJob<C>,
+        current: impl Fn() -> bool,
+    ) -> Result<&DecodedImage, String> {
         let decoded = &mut self.entries;
         if let Some(index) = decoded.iter().position(|cached| {
             cached.file_id == job.key.0
@@ -186,15 +195,21 @@ impl DecodedCache {
                 .map_err(|error| error.to_string())?
                 .with_guessed_format()
                 .map_err(|error| error.to_string())?;
+            if reader.format() == Some(image::ImageFormat::Png) {
+                let mut input = reader.into_inner();
+                if let Some(source) =
+                    stream_large_png(&mut input, self.profile, job, decoded, current)?
+                {
+                    decoded.push_back(source);
+                    return Ok(decoded.back().expect("streamed PNG"));
+                }
+                input.rewind().map_err(|e| e.to_string())?;
+                reader = image::ImageReader::with_format(input, image::ImageFormat::Png);
+            }
             reader.limits(limits.clone());
             let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
             let (width, height) = decoder.dimensions();
-            if width > SOURCE_EDGE
-                || height > SOURCE_EDGE
-                || u64::from(width) * u64::from(height) > 16_000_000
-            {
-                return Err("图片像素过大，请用外部程序打开".into());
-            }
+            check_dimensions(width, height)?;
             // Reclaim old decoded sources before allocating a new large original.
             // Evicting only after decode lets both source working sets overlap.
             reserve_decoded(
@@ -275,6 +290,94 @@ impl DecodedCache {
         }
         Ok(decoded.back().expect("decoded"))
     }
+}
+
+fn check_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width > SOURCE_EDGE
+        || height > SOURCE_EDGE
+        || u64::from(width) * u64::from(height) > 16_000_000
+    {
+        return Err("图片像素过大，请用外部程序打开".into());
+    }
+    Ok(())
+}
+
+// For a large PNG the full source can be 64 MiB even though the final
+// preview fits in 6 MiB. Decode only a sliding window of scanlines. Keep
+// the existing image decoder for orientation, high bit depths and Adam7.
+fn stream_large_png<C>(
+    input: impl BufRead + Seek,
+    profile: DecodeProfile,
+    job: &DecodeJob<C>,
+    decoded: &mut VecDeque<DecodedImage>,
+    current: impl Fn() -> bool,
+) -> Result<Option<DecodedImage>, String> {
+    let mut decoder = png::Decoder::new_with_limits(
+        input,
+        png::Limits {
+            bytes: 8 * 1024 * 1024,
+        },
+    );
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let info = decoder.read_header_info().map_err(|e| e.to_string())?;
+    let (w, h) = (info.width, info.height);
+    check_dimensions(w, h)?;
+    if w as usize * h as usize * 4 <= DECODED_BUDGET
+        || info.interlaced
+        || info.bit_depth != png::BitDepth::Eight
+    {
+        return Ok(None);
+    }
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    if reader.info().exif_metadata.is_some() || reader.info().animation_control.is_some() {
+        return Ok(None);
+    }
+    let channels = match reader.output_color_type() {
+        (png::ColorType::Rgb, png::BitDepth::Eight) => 3,
+        (png::ColorType::Rgba, png::BitDepth::Eight) => 4,
+        _ => return Ok(None),
+    };
+    let view = job.key.3;
+    let ((x, y, width, height), edge, pixels, cropped_view) = match profile {
+        DecodeProfile::Native => (crop_region(w, h, view), 2048, NATIVE_PIXELS, Some(view)),
+        DecodeProfile::Compact => ((0, 0, w, h), 768, 768 * 768, None),
+    };
+    let size = bounded_pixels(width, height, edge, pixels);
+    reserve_decoded(decoded, size.0 as usize * size.1 as usize * 4);
+    let mut line = vec![0; w as usize * channels];
+    let mut read = |dst: &mut [u8]| -> Result<(), String> {
+        if !current() {
+            return Err("预览已取消".into());
+        }
+        if reader
+            .read_row(&mut line)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err("PNG 像素数据不完整".into());
+        }
+        let start = x as usize * channels;
+        dst.copy_from_slice(&line[start..start + dst.len()]);
+        Ok(())
+    };
+    for _ in 0..y {
+        read(&mut [])?;
+    }
+    let image = crate::resample::scanlines((width, height), size, channels, &mut read)?;
+    // A cropped preview must not accept a truncated tail or bad checksum.
+    for _ in y + height..h {
+        read(&mut [])?;
+    }
+    reader.finish().map_err(|e| e.to_string())?;
+    Ok(Some(DecodedImage {
+        file_id: job.key.0,
+        path: job.path.clone(),
+        image: image.into(),
+        cropped_view,
+        preview: view.preview,
+    }))
 }
 
 fn reserve_decoded(decoded: &mut VecDeque<DecodedImage>, incoming: usize) {
@@ -363,6 +466,7 @@ enum Work<C> {
 
 pub enum DecodeOutcome<T> {
     Ready(Result<T, String>),
+    Missing(String),
     Superseded,
     Cancelled,
 }
@@ -418,13 +522,22 @@ impl<T: Send + 'static, C: Send + 'static> ImageDecoderPool<T, C> {
             let mut decoded = DecodedCache::new(profile);
             let mut previous = (0, 0);
             loop {
-                let first = match job_receiver.recv_timeout(DECODE_IDLE) {
-                    Ok(work) => work,
-                    Err(RecvTimeoutError::Timeout) => {
-                        decoded.entries.clear();
-                        continue;
+                // Once the cache is empty there is no more idle work. A job
+                // or channel disconnect wakes the worker without polling.
+                let first = if decoded.entries.is_empty() {
+                    let Ok(work) = job_receiver.recv() else {
+                        return;
+                    };
+                    work
+                } else {
+                    match job_receiver.recv_timeout(DECODE_IDLE) {
+                        Ok(work) => work,
+                        Err(RecvTimeoutError::Timeout) => {
+                            decoded.entries.clear();
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
                 };
                 worker_epochs.refresh_decoded(&mut previous, &mut decoded);
                 // Drain at most the queue capacity. Superseded jobs still
@@ -453,9 +566,19 @@ impl<T: Send + 'static, C: Send + 'static> ImageDecoderPool<T, C> {
                 for (job, epoch) in batch {
                     worker_epochs.refresh_decoded(&mut previous, &mut decoded);
                     let result = if worker_epochs.for_view(job.key.3) == epoch {
-                        DecodeOutcome::Ready(
-                            decoded.decode(&job).and_then(|source| encode(&job, source)),
-                        )
+                        let result = decoded
+                            .decode_while(&job, || worker_epochs.for_view(job.key.3) == epoch)
+                            .and_then(|source| encode(&job, source));
+                        // Check on this worker, only on failure. Never classify
+                        // corrupt data, size limits or permissions as eviction.
+                        if result.is_err()
+                            && job.key.0 > 0
+                            && matches!(std::path::Path::new(&job.path).try_exists(), Ok(false))
+                        {
+                            DecodeOutcome::Missing(job.path)
+                        } else {
+                            DecodeOutcome::Ready(result)
+                        }
                     } else {
                         DecodeOutcome::Cancelled
                     };
@@ -554,6 +677,57 @@ mod tests {
     }
 
     #[test]
+    fn large_png_stream_preserves_zoom_and_cancels_without_caching_partial_pixels() {
+        let original = image::RgbaImage::from_fn(2049, 1024, |x, y| {
+            image::Rgba([x as u8, y as u8, (x * y) as u8, (x + y) as u8])
+        });
+        let file = crate::staging::stage_image(2049, 1024, original.as_raw()).unwrap();
+        let view = View {
+            preview: true,
+            zoom: 300,
+            x: 1000,
+            y: 0,
+            ..View::default()
+        };
+        let job = DecodeJob {
+            key: (29, 1440, 1440, view),
+            path: file.path.to_string_lossy().into_owned(),
+            context: (),
+        };
+        let mut cache = DecodedCache::new(DecodeProfile::Native);
+        let lines = std::cell::Cell::new(0);
+        assert!(
+            cache
+                .decode_while(&job, || {
+                    lines.set(lines.get() + 1);
+                    lines.get() < 5
+                })
+                .is_err()
+        );
+        assert_eq!(lines.get(), 5);
+        assert!(cache.entries().is_empty());
+        let source = cache.decode(&job).unwrap();
+        let (x, y, w, h) = crop_region(2049, 1024, view);
+        assert_eq!(source.cropped_view, Some(view));
+        assert_eq!(
+            source.image.as_bytes(),
+            image::imageops::crop_imm(&original, x, y, w, h)
+                .to_image()
+                .as_raw()
+        );
+        let tail = fs::metadata(&file.path).unwrap().len() - 24;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file.path)
+            .unwrap()
+            .set_len(tail)
+            .unwrap();
+        let mut cache = DecodedCache::new(DecodeProfile::Native);
+        assert!(cache.decode(&job).is_err());
+        assert!(cache.entries().is_empty());
+    }
+
+    #[test]
     fn native_decoder_wakes_after_publish_and_rejects_queued_stale_frames() {
         struct Signal(mpsc::Sender<()>);
         impl WakeHandle for Signal {
@@ -595,7 +769,7 @@ mod tests {
         submit(false);
         assert!(matches!(
             pool.try_recv(),
-            Ok((_, DecodeOutcome::Ready(Err(_))))
+            Ok((_, DecodeOutcome::Missing(missing))) if missing == path
         ));
     }
 }

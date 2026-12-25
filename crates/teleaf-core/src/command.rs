@@ -34,12 +34,15 @@ pub enum Command {
     ToggleChatInfo,
     SetChatInfoModal(bool),
     SelectMessage(Option<i64>),
+    PrepareTextSelection(i64),
     StepMessage(isize),
     EditLastOutgoing,
     AcknowledgeReveal(i64),
     ExecuteMenu(Action),
     ToggleSelection(i64),
     ConfirmForwardTo(i64),
+    ForwardAndOpen(i64),
+    OpenForwardOrigin(i64),
     ToggleDeleteRevoke,
     ToggleMessageReaction {
         message_id: i64,
@@ -50,11 +53,17 @@ pub enum Command {
     LoadOlderHistory,
     LoadNewerHistory,
     JumpToMessage(i64),
+    StepSearch(i64),
     JumpToPinned,
     JumpToQuote,
     ReturnFromQuote,
     ScrollToBottom,
     ReportVisibleMessages(Vec<i64>),
+    VoiceStarted {
+        chat_id: i64,
+        message_id: i64,
+        file_id: i32,
+    },
     ReportVisibleMedia(Vec<i32>),
     ReportVisibleAvatars(Vec<i32>),
     SetInputMode(InputMode),
@@ -98,10 +107,21 @@ pub enum Command {
     },
     ClearSearch,
     ToggleMute(i64),
+    MuteChatFor {
+        chat_id: i64,
+        seconds: i32,
+    },
     ToggleUnread(i64),
     TogglePin(i64),
     ArchiveChat(i64, bool),
     MarkUnread(i64, bool),
+    JoinChat(i64),
+    LeaveChat(i64),
+    BlockUser {
+        user_id: i64,
+        block: bool,
+    },
+    ConfirmLogout,
     OpenTopics,
     SelectTopic(i64),
     ExitTopic,
@@ -131,6 +151,10 @@ pub enum Command {
     SelectStickerTab(stickers::Tab),
     SearchStickers(String),
     ToggleStickerFavorite(usize),
+    PreviewSticker {
+        index: usize,
+        file: i32,
+    },
     InspectStickerSet,
     ReportStickerViewport {
         top: usize,
@@ -151,9 +175,11 @@ pub enum Command {
     },
     OpenStorageStats,
     SetDownloadDirectory(PathBuf),
+    SetParallelDownloads(u8),
     HideNotificationBody(bool),
     OptimizeStorage,
     OpenUrl(String),
+    OpenMention(String),
     OpenInstantView(String),
     TriggerInlineButton {
         message_id: i64,
@@ -208,9 +234,22 @@ impl CoreState {
             #[cfg(feature = "test-support")]
             DemoFixture(value) => {
                 if self.demo {
+                    if value["@type"] == "updateFile" {
+                        self.apply(crate::tdlib::TdEvent::Update(value));
+                        return D::FILES | D::MEDIA_READY | D::OVERLAY;
+                    }
                     if matches!(
                         value["@type"].as_str(),
-                        Some("updateNewMessage" | "updateNewChat" | "updateChatFolders")
+                        Some(
+                            "updateNewMessage"
+                                | "updateMessageContent"
+                                | "updateDeleteMessages"
+                                | "updateChatHasProtectedContent"
+                                | "animations"
+                                | "updateNewChat"
+                                | "updateChatFolders"
+                                | "stickers"
+                        )
                     ) {
                         self.apply(crate::tdlib::TdEvent::Update(value));
                     } else if let Some(reader) = &mut self.instant_view
@@ -316,13 +355,26 @@ impl CoreState {
                 self.chat_info_modal = modal;
                 D::CHAT_INFO | overlay
             }
+            PrepareTextSelection(id) => {
+                crate::menu::prepare_text(self, worker, id);
+                D::default()
+            }
             SelectMessage(id) => {
                 self.cancel_message_preparation();
                 self.reveal_message = false;
                 self.selected_message = id;
                 self.focus_messages = true;
                 self.composer_focus = false;
-                D::TIMELINE | D::COMPOSER
+                // Native text selection can write directly to the OS clipboard.
+                // Check only the clicked message, never the entire viewport.
+                if !self.demo
+                    && !self.protected_chat()
+                    && crate::menu::permissions(self).is_none()
+                    && self.selected_message().is_some_and(|m| !m.text.is_empty())
+                {
+                    crate::menu::query(self, worker, None);
+                }
+                D::TIMELINE | D::COMPOSER | D::NOTICE
             }
             StepMessage(delta) => {
                 let ids: Vec<i64> = self
@@ -378,12 +430,23 @@ impl CoreState {
                 }
                 timeline | overlay
             }
-            ConfirmForwardTo(id) => {
+            OpenForwardOrigin(id) => {
+                self.open_forward_origin(worker, id);
+                navigation
+            }
+            ConfirmForwardTo(id) | ForwardAndOpen(id) => {
                 if self.active_overlay() == Some(crate::CoreOverlay::Forward)
                     && self.store.chat(id).is_some()
                 {
                     self.selected_chat = Some(id);
+                    let many = self.forward_many;
                     interaction::perform(self, worker, Action::Confirm);
+                    if matches!(cmd, ForwardAndOpen(_))
+                        && self.forward_message.is_none()
+                        && (!many || self.batch_submitted())
+                    {
+                        self.select_chat(worker, id);
+                    }
                 }
                 navigation
             }
@@ -438,10 +501,32 @@ impl CoreState {
                 self.jump_to(worker, id);
                 timeline | D::COMPOSER
             }
+            StepSearch(id) => {
+                self.step_search(worker, id);
+                timeline
+            }
             JumpToPinned => self.perform(worker, Action::JumpToPinned, timeline),
             JumpToQuote => self.perform(worker, Action::JumpToQuote, timeline),
             ReturnFromQuote => self.perform(worker, Action::QuoteBack, timeline),
             ScrollToBottom => self.perform(worker, Action::Bottom, timeline),
+            VoiceStarted {
+                chat_id,
+                message_id,
+                file_id,
+            } => {
+                if !self.demo
+                    && self
+                        .playback_path(chat_id, message_id, file_id, crate::store::MediaKind::Voice)
+                        .is_some()
+                {
+                    send_request(
+                        self,
+                        worker,
+                        actions::open_message_content(chat_id, message_id),
+                    );
+                }
+                D::default()
+            }
             ReportVisibleMessages(mut ids) => {
                 ids.truncate(500);
                 let at_bottom = self
@@ -459,21 +544,38 @@ impl CoreState {
             }
             ReportVisibleMedia(mut ids) => {
                 ids.truncate(500);
+                ids.retain(|id| {
+                    self.store.messages.iter().any(|m| {
+                        !self.media_hidden(m)
+                            && m.media.as_ref().and_then(|media| media.timeline_id()) == Some(*id)
+                    })
+                });
                 self.visible_animations.clear();
-                for media in self
+                for file in self
                     .store
                     .messages
                     .iter()
+                    .filter(|m| {
+                        !m.info.extras().media_spoiler || self.revealed_media.contains(&m.id)
+                    })
                     .filter_map(|m| m.media.as_ref())
                     .filter(|m| {
-                        m.kind == crate::store::MediaKind::Animation && ids.contains(&m.file_id)
+                        m.kind == crate::store::MediaKind::Animation
+                            && m.timeline_id().is_some_and(|id| ids.contains(&id))
+                    })
+                    .filter_map(|m| m.detail.as_ref())
+                    .filter(|file| {
+                        file.file_id > 0
+                            && file.path.is_none()
+                            && file.size <= crate::AUTO_ANIMATION_MAX_BYTES
+                            && self
+                                .video_backend
+                                .auto_download(file.size, file.builtin_animation)
                     })
                     .take(crate::animation::MAX_INLINE_SLOTS)
                 {
-                    if let Some(file) = media.detail.as_ref() {
-                        self.visible_animations
-                            .push((file.file_id, file.size, file.is_gif));
-                    }
+                    self.visible_animations
+                        .push((file.file_id, file.size, file.builtin_animation));
                 }
                 self.visible_media = ids;
                 D::default()
@@ -610,19 +712,23 @@ impl CoreState {
                 overlay | D::CHAT_INFO | D::COMPOSER | D::MEDIA_READY
             }
             SearchChat { query, filter } => {
-                interaction::begin_input(self, InputMode::Search);
-                self.parity.filter = filter;
-                self.draft = query.chars().take(256).collect();
-                submit_composer(self, worker);
-                timeline | D::COMPOSER
+                self.search_chat(worker, query, filter);
+                timeline
             }
-            ClearSearch => self.perform(worker, Action::ClearSearch, timeline),
+            ClearSearch => {
+                self.clear_message_search();
+                timeline
+            }
             ToggleUnread(id) => {
                 self.toggle_unread(worker, id);
                 D::CHAT_LIST | D::NOTICE
             }
             ToggleMute(id) | TogglePin(id) => {
                 self.change_setting(worker, id, matches!(cmd, TogglePin(_)), None);
+                D::CHAT_LIST | D::CHAT_INFO | D::NOTICE
+            }
+            MuteChatFor { chat_id, seconds } => {
+                self.change_setting(worker, chat_id, false, Some(seconds));
                 D::CHAT_LIST | D::CHAT_INFO | D::NOTICE
             }
             ArchiveChat(id, on) => {
@@ -632,6 +738,24 @@ impl CoreState {
             MarkUnread(id, on) => {
                 send_request(self, worker, actions::mark_unread(id, on));
                 D::CHAT_LIST | D::NOTICE
+            }
+            JoinChat(id) => {
+                send_request(self, worker, actions::join_chat(id));
+                D::CHAT_LIST | D::CHAT_INFO | D::NOTICE
+            }
+            LeaveChat(id) => {
+                send_request(self, worker, actions::leave_chat(id));
+                D::CHAT_LIST | D::CHAT_INFO | D::NOTICE
+            }
+            BlockUser { user_id, block } => {
+                send_request(self, worker, actions::block_user(user_id, block));
+                D::CHAT_LIST | D::CHAT_INFO | D::NOTICE
+            }
+            ConfirmLogout => {
+                if self.auth.state == "authorizationStateReady" {
+                    send_request(self, worker, serde_json::json!({"@type": "logOut"}));
+                }
+                D::AUTH | D::OVERLAY | D::NOTICE
             }
             OpenTopics => self.perform(worker, Action::Topics, overlay),
             SelectTopic(id) => {
@@ -649,8 +773,11 @@ impl CoreState {
             ExitTopic => self.perform(worker, Action::ExitTopic, navigation),
             ExitThread => self.perform(worker, Action::ExitThread, navigation),
             RequestFileDownload(id) | CancelFileDownload(id) => {
-                self.control_large_file(worker, id, matches!(cmd, CancelFileDownload(_)));
-                timeline | D::MEDIA_READY
+                let cancel = matches!(cmd, CancelFileDownload(_));
+                if cancel || self.download_source(id).is_some() {
+                    self.control_large_file(worker, id, cancel);
+                }
+                D::FILES | D::NOTICE | D::MEDIA_READY
             }
             CloseMediaPreview => {
                 self.close_preview();
@@ -711,8 +838,12 @@ impl CoreState {
                 overlay
             }
             RemoveAttachment(index) => {
-                if let Some(p) = &mut self.attachments {
+                if let Some(p) = &mut self.attachments
+                    && p.preparing.is_none()
+                    && index < p.selected.len()
+                {
                     p.remove_selected(index);
+                    self.preview_generation = self.preview_generation.wrapping_add(1);
                 }
                 overlay
             }
@@ -752,13 +883,24 @@ impl CoreState {
                 stickers::search(self, worker);
                 overlay
             }
+            PreviewSticker { index, file } => {
+                if self.sticker_picker
+                    && self
+                        .sticker_items()
+                        .get(index)
+                        .is_some_and(|v| v.file_id == file)
+                {
+                    self.sticker_cursor = index;
+                }
+                D::MEDIA_READY
+            }
             ReportStickerViewport { top, columns, rows } => {
                 let panel = &mut self.sticker_panel;
                 panel.top = top.min(256);
                 panel.columns = columns.clamp(1, 256);
                 panel.rows = rows.min(256);
                 panel.preview_visible = rows > 0;
-                D::default()
+                D::MEDIA_READY
             }
             ToggleStickerFavorite(index) => {
                 if self.sticker_picker && index < self.sticker_items().len() {
@@ -845,6 +987,25 @@ impl CoreState {
                 }
                 D::SETTINGS | D::NOTICE
             }
+            SetParallelDownloads(limit) => {
+                if matches!(limit, 1 | 3 | 6) {
+                    let changes = crate::config::Preferences {
+                        parallel_downloads: Some(limit),
+                        ..Default::default()
+                    };
+                    if !self.demo
+                        && let Some(base) = &self.preference_dir
+                        && let Err(err) = changes.save(base)
+                    {
+                        self.notice = Some(err);
+                        self.notice_error = true;
+                    } else {
+                        self.parallel_downloads = limit;
+                        self.pump_manual_downloads(worker);
+                    }
+                }
+                D::SETTINGS | D::FILES | D::NOTICE
+            }
             SetDownloadDirectory(path) => {
                 if let Some(dir) = path
                     .to_str()
@@ -887,6 +1048,10 @@ impl CoreState {
             OpenInstantView(url) => {
                 self.open_instant_view(worker, url);
                 overlay
+            }
+            OpenMention(handle) => {
+                self.search_mention(worker, &handle);
+                navigation
             }
             OpenUrl(url) => {
                 interaction::open_message_url(self, worker, &url);
@@ -948,7 +1113,8 @@ impl CoreState {
                     | Action::JumpToPinned
                     | Action::JumpToQuote
                     | Action::QuoteBack
-                    | Action::ToggleSpoiler => timeline,
+                    | Action::ToggleSpoiler
+                    | Action::ToggleMediaSpoiler => timeline,
                     Action::Copy | Action::SaveFileAs | Action::OpenExternal => D::NOTICE,
                     _ => navigation | D::AUTH | D::SETTINGS,
                 };

@@ -5,7 +5,7 @@ use teleaf_core::{
     store::unix_now,
 };
 
-fn chat_time(stamp: Stamp, today: Option<Stamp>) -> String {
+pub(super) fn chat_time(stamp: Stamp, today: Option<Stamp>) -> String {
     match today {
         Some(d) if d.same_date(stamp) => stamp.time(),
         Some(d) if d.year == stamp.year => format!("{}月{}日", stamp.month, stamp.day),
@@ -251,6 +251,23 @@ pub fn sidebar(
                     .estimated_item_size(px(72.))
                     .key_at(move |i| ids.with(|v| v.get(i).copied()))
                     .test_id("chats")
+                    .empty(
+                        view().py_8().items_center().gap_1().child(
+                            text(move || {
+                                b.read(D::CHAT_LIST, |s| {
+                                    if s.store.exhausted_lists.contains(&s.store.selected_list)
+                                        || s.demo
+                                    {
+                                        "暂无会话"
+                                    } else {
+                                        "正在加载会话…"
+                                    }
+                                })
+                            })
+                            .text_size(px(13.5))
+                            .text_color(MUTED),
+                        ),
+                    )
                     .on_viewable_items_change(move |v: &ViewableItems| range.set(v.viewable))
                     .load_more_threshold(0.3)
                     .on_load_more(move || {
@@ -421,10 +438,7 @@ fn preview(b: Bridge, id: i64, active: bool, secondary: AdaptiveColor) -> impl I
             if !c.typing.is_empty() {
                 return Some(Preview::Typing(c.typing.clone()));
             }
-            if let Some(draft) = s
-                .local_draft_preview(id)
-                .or_else(|| (!c.draft_preview.is_empty()).then_some(&c.draft_preview))
-            {
+            if let Some(draft) = s.draft_snippet(id) {
                 return Some(Preview::Draft(draft.chars().take(100).collect()));
             }
             let sender = if c.last_outgoing
@@ -550,15 +564,20 @@ fn chat(b: Bridge, c: &ChatRow, in_chat: Signal<bool>, searching: Signal<Option<
     let private = c.private;
     let muted = c.muted;
     let unread = c.is_marked_as_unread || c.unread > 0;
+    let mute_sub = signal(false);
     let menu = when(
         move || open.get(),
         move || {
+            cleanup(move || mute_sub.set(false));
             nsh_base::popover()
                 .anchor(anchor)
                 .open(move || Some(open.get()))
                 .on_open_change(move |e: &nsh_base::PopoverEvent| {
                     if let nsh_base::PopoverEvent::OpenChange(v, _) = e {
-                        open.set(*v)
+                        open.set(*v);
+                        if !*v {
+                            mute_sub.set(false);
+                        }
                     }
                 })
                 .child(
@@ -570,64 +589,106 @@ fn chat(b: Bridge, c: &ChatRow, in_chat: Signal<bool>, searching: Signal<Option<
                         .p_1()
                         .gap(px(1.))
                         .rounded_xl()
-                        .w(px(194.))
+                        .w(px(204.))
                         .test_id(&format!("chat-menu-{id}"))
-                        .child(
-                            menu_item(
-                                if private { Icon::User } else { Icon::Details },
-                                "会话详情",
-                                "",
-                                false,
-                                move || visit(Action::ChatInfo),
-                            )
-                            .test_id("chat-menu-info"),
-                        )
-                        .child(
-                            menu_item(Icon::Search, "搜索消息", "", false, move || {
-                                visit(Action::Search)
-                            })
-                            .test_id("chat-menu-search"),
-                        )
-                        .child(view().mx_2().my_1().h(px(1.)).bg(DIVIDER))
-                        .child(menu_item(
-                            Icon::Pushpin,
-                            if pinned { "取消置顶" } else { "置顶" },
-                            "",
-                            false,
-                            move || run(Cmd::TogglePin(id)),
-                        ))
-                        .child(menu_item(
-                            if muted { Icon::Bell } else { Icon::Mute },
-                            if muted { "取消静音" } else { "静音" },
-                            "",
-                            false,
-                            move || run(Cmd::ToggleMute(id)),
-                        ))
-                        .child(menu_item(
-                            Icon::Bell,
-                            "定时静音",
-                            "",
-                            false,
-                            move || visit(Action::MuteDuration),
-                        ))
-                        .child(menu_item(
-                            Icon::Check,
-                            if unread {
-                                "标为已读"
-                            } else {
-                                "标为未读"
-                            },
-                            "",
-                            false,
-                            move || run(Cmd::ToggleUnread(id)),
-                        ))
-                        .child(menu_item(
-                            Icon::Folder,
-                            if archived { "移出归档" } else { "归档" },
-                            "",
-                            false,
-                            move || run(Cmd::ArchiveChat(id, !archived)),
-                        )),
+                        .child(dynamic(move || {
+                            if mute_sub.get() {
+                                return view()
+                                    .gap(px(1.))
+                                    .test_id("chat-mute-submenu")
+                                    .child(menu_item(Icon::Back, "返回", "", false, move || {
+                                        mute_sub.set(false)
+                                    }))
+                                    .child(view().mx_2().my_1().h(px(1.)).bg(DIVIDER))
+                                    .children(
+                                        [
+                                            ("静音 1 小时", 3600),
+                                            ("静音 8 小时", 28800),
+                                            ("静音 2 天", 172_800),
+                                            ("永久静音", i32::MAX),
+                                            ("恢复通知", 0),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(label, secs)| {
+                                                menu_item(
+                                                    if secs == 0 { Icon::Bell } else { Icon::Mute },
+                                                    label,
+                                                    "",
+                                                    false,
+                                                    move || {
+                                                        run(Cmd::MuteChatFor {
+                                                            chat_id: id,
+                                                            seconds: secs,
+                                                        })
+                                                    },
+                                                )
+                                            },
+                                        ),
+                                    );
+                            }
+                            view()
+                                .gap(px(1.))
+                                .child(
+                                    menu_item(
+                                        if private { Icon::User } else { Icon::Details },
+                                        "会话详情",
+                                        "",
+                                        false,
+                                        move || visit(Action::ChatInfo),
+                                    )
+                                    .test_id("chat-menu-info"),
+                                )
+                                .child(
+                                    menu_item(Icon::Search, "搜索消息", "", false, move || {
+                                        visit(Action::Search)
+                                    })
+                                    .test_id("chat-menu-search"),
+                                )
+                                .child(view().mx_2().my_1().h(px(1.)).bg(DIVIDER))
+                                .child(menu_item(
+                                    Icon::Pushpin,
+                                    if pinned { "取消置顶" } else { "置顶" },
+                                    "",
+                                    false,
+                                    move || run(Cmd::TogglePin(id)),
+                                ))
+                                .child(menu_item(
+                                    if muted { Icon::Bell } else { Icon::Mute },
+                                    if muted { "取消静音" } else { "静音" },
+                                    "",
+                                    false,
+                                    move || run(Cmd::ToggleMute(id)),
+                                ))
+                                .child(
+                                    menu_item(
+                                        Icon::Clock,
+                                        "定时静音…",
+                                        "",
+                                        false,
+                                        move || mute_sub.set(true),
+                                    )
+                                    .test_id("chat-menu-timed-mute"),
+                                )
+                                .child(menu_item(
+                                    Icon::Check,
+                                    if unread {
+                                        "标为已读"
+                                    } else {
+                                        "标为未读"
+                                    },
+                                    "",
+                                    false,
+                                    move || run(Cmd::ToggleUnread(id)),
+                                ))
+                                .child(menu_item(
+                                    Icon::Folder,
+                                    if archived { "移出归档" } else { "归档" },
+                                    "",
+                                    false,
+                                    move || run(Cmd::ArchiveChat(id, !archived)),
+                                ))
+                        })),
                 )
         },
     );

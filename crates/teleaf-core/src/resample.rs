@@ -189,28 +189,92 @@ where
         }
         return output;
     }
-    // Precompute horizontal weights once. Only one source-width float row lives
-    // alongside the final RGBA8 canvas; no source-width x target-height scratch.
-    let horizontal: Vec<_> = (0..width)
-        .map(|x| sample(source.width(), width, x))
-        .collect();
-    let mut row = vec![[0.0f32; 4]; source.width() as usize];
+    filter_rows(
+        source.dimensions(),
+        (width, height),
+        &mut output,
+        |y, weight, row| {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                accumulate(pixel, source.get_pixel(x as u32, y).to_rgba().0, weight);
+            }
+            Ok::<_, std::convert::Infallible>(())
+        },
+    )
+    .unwrap();
+    output
+}
+
+#[inline]
+fn accumulate(pixel: &mut [f32; 4], input: [u8; 4], weight: f32) {
+    let alpha = f32::from(input[3]) / 255.0;
+    pixel[3] += alpha * weight;
+    for channel in 0..3 {
+        pixel[channel] += f32::from(input[channel]) * alpha * weight;
+    }
+}
+
+// A forward-only decoder can reuse the same filter as an in-memory crop.
+// Keep just the overlapping source rows within one vertical triangle.
+pub(crate) fn scanlines(
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    channels: usize,
+    mut read: impl FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<RgbaImage, String> {
+    debug_assert!(matches!(channels, 3 | 4) && width <= w && height <= h);
+    let mut output = RgbaImage::new(width, height);
+    let stride = w as usize * channels;
+    if (w, h) == (width, height) {
+        // Identity crops must also preserve RGB behind a fully transparent pixel.
+        let mut source = vec![0; stride];
+        for row in output.rows_mut() {
+            read(&mut source)?;
+            for (dst, src) in row.zip(source.chunks_exact(channels)) {
+                *dst = Rgba([src[0], src[1], src[2], src.get(3).copied().unwrap_or(255)]);
+            }
+        }
+        return Ok(output);
+    }
+    let count = (2 * h.div_ceil(height) + 2).min(h);
+    let mut rows = vec![0; stride * count as usize];
+    let mut next = 0;
+    filter_rows((w, h), (width, height), &mut output, |y, weight, row| {
+        while next <= y {
+            let start = (next % count) as usize * stride;
+            read(&mut rows[start..start + stride])?;
+            next += 1;
+        }
+        debug_assert!(next - y <= count);
+        let start = (y % count) as usize * stride;
+        for (dst, src) in row
+            .iter_mut()
+            .zip(rows[start..start + stride].chunks_exact(channels))
+        {
+            accumulate(
+                dst,
+                [src[0], src[1], src[2], src.get(3).copied().unwrap_or(255)],
+                weight,
+            );
+        }
+        Ok::<_, String>(())
+    })?;
+    Ok(output)
+}
+
+fn filter_rows<E>(
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    output: &mut RgbaImage,
+    mut add_row: impl FnMut(u32, f32, &mut [[f32; 4]]) -> Result<(), E>,
+) -> Result<(), E> {
+    let horizontal: Vec<_> = (0..width).map(|x| sample(w, width, x)).collect();
+    let mut row = vec![[0.0f32; 4]; w as usize];
     for y in 0..height {
-        let vertical = sample(source.height(), height, y);
+        let vertical = sample(h, height, y);
         row.fill([0.0; 4]);
         // Traverse each source row consecutively to keep reads cache friendly.
         for (offset, weight) in vertical.weights.iter().enumerate() {
-            for (x, pixel) in row.iter_mut().enumerate() {
-                let input = source
-                    .get_pixel(x as u32, vertical.first + offset as u32)
-                    .to_rgba()
-                    .0;
-                let alpha = f32::from(input[3]) / 255.0;
-                pixel[3] += alpha * weight;
-                for channel in 0..3 {
-                    pixel[channel] += f32::from(input[channel]) * alpha * weight;
-                }
-            }
+            add_row(vertical.first + offset as u32, *weight, &mut row)?;
         }
         for (x, horizontal) in horizontal.iter().enumerate() {
             let mut pixel = [0.0f32; 4];
@@ -234,12 +298,48 @@ where
             );
         }
     }
-    output
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanlines_match_borrowed_crops_including_transparent_pixels() {
+        for channels in [3, 4] {
+            let bytes: Vec<u8> = (0..97 * 83 * channels)
+                .map(|i| (i * 173 + i / 3) as u8)
+                .collect();
+            let image = if channels == 3 {
+                DynamicImage::ImageRgb8(image::RgbImage::from_raw(97, 83, bytes).unwrap())
+            } else {
+                DynamicImage::ImageRgba8(RgbaImage::from_raw(97, 83, bytes).unwrap())
+            };
+            for (w, h) in [
+                (83, 71),
+                (82, 70),
+                (83, 1),
+                (1, 71),
+                (1, 1),
+                (23, 49),
+                (7, 3),
+            ] {
+                let mut rows = image
+                    .as_bytes()
+                    .chunks_exact(97 * channels)
+                    .skip(5)
+                    .take(71);
+                let from_rows = scanlines((83, 71), (w, h), channels, |dst| {
+                    dst.copy_from_slice(&rows.next().unwrap()[7 * channels..90 * channels]);
+                    Ok(())
+                })
+                .unwrap();
+                assert!(rows.next().is_none());
+                assert_eq!(from_rows, crop_resize(&image, (7, 5, 83, 71), w, h));
+            }
+        }
+    }
 
     #[test]
     fn streamed_triangle_matches_reference_for_downscale_upscale_and_borrowed_crops() {

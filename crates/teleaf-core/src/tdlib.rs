@@ -3,7 +3,7 @@
 use crate::host::{NoopWaker, WakeHandle};
 use std::ffi::{CStr, CString, c_char, c_double, c_int};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -124,10 +124,10 @@ impl TdJson {
         Ok(())
     }
 
-    fn receive(&self) -> Result<Option<Value>, String> {
+    fn receive(&self, wait: Duration) -> Result<Option<Value>, String> {
         // SAFETY: This worker is the only thread calling `td_receive`. The returned
         // pointer is copied before the next call, as required by TDLib.
-        let result = unsafe { (self.receive)(0.1) };
+        let result = unsafe { (self.receive)(wait.as_secs_f64()) };
         if result.is_null() {
             return Ok(None);
         }
@@ -283,8 +283,7 @@ impl EventSender {
 
 pub struct TdWorker {
     pub events: Receiver<TdEvent>,
-    commands: SyncSender<TdCommand>,
-    graceful: Arc<AtomicBool>,
+    commands: Arc<SyncSender<TdCommand>>,
     aborted: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -297,8 +296,7 @@ impl TdWorker {
         (
             Self {
                 events,
-                commands,
-                graceful: Default::default(),
+                commands: Arc::new(commands),
                 aborted: Default::default(),
                 join: None,
             },
@@ -317,8 +315,7 @@ impl TdWorker {
         let join = thread::spawn(move || crate::demo::serve_events(event_sender, receiver));
         Self {
             events,
-            commands,
-            graceful: Default::default(),
+            commands: Arc::new(commands),
             aborted: Default::default(),
             join: Some(join),
         }
@@ -333,9 +330,10 @@ impl TdWorker {
         let (tx, events) = mpsc::sync_channel(64);
         let event_sender = EventSender::new(tx, waker);
         let (commands, command_receiver) = mpsc::sync_channel(128);
-        let graceful = Arc::new(AtomicBool::new(false));
+        let commands = Arc::new(commands);
+        let stop_sender = Arc::downgrade(&commands);
         let aborted = Arc::new(AtomicBool::new(false));
-        let (finish, abort) = (graceful.clone(), aborted.clone());
+        let abort = aborted.clone();
         let join = thread::spawn(move || {
             let client = match TdJson::load() {
                 Ok(client) => client,
@@ -348,57 +346,23 @@ impl TdWorker {
             let _ = client.send(&crate::config::tdlib_boolean_option(
                 "use_storage_optimizer",
             ));
-            let connected = event_sender.send(TdEvent::Connected {
+            let _ = event_sender.send(TdEvent::Connected {
                 version: client.version.clone(),
                 path: client.path.clone(),
             });
-            if connected.is_ok() {
-                'worker: loop {
-                    loop {
-                        if abort.load(Ordering::Acquire) {
-                            break 'worker;
-                        }
-                        match command_receiver.try_recv() {
-                            Ok(TdCommand::Request(value)) => {
-                                if let Err(error) = client.send(&value) {
-                                    let _ = event_sender.send(TdEvent::Error(error));
-                                }
-                            }
-                            Ok(TdCommand::Shutdown) | Err(TryRecvError::Disconnected) => {
-                                break 'worker;
-                            }
-                            Err(TryRecvError::Empty) => break,
-                        }
-                    }
-                    if finish.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let event = match client.receive() {
-                        Ok(Some(value)) => TdEvent::Update(value),
-                        Ok(None) => continue,
-                        Err(error) => TdEvent::Error(error),
-                    };
-                    if event_sender.send(event).is_err() {
-                        break;
-                    }
-                }
-            }
-            // Shutdown releases a possibly blocked event send. Requests queued
-            // before the flag was published still belong to this session.
-            if finish.load(Ordering::Acquire) {
-                for command in command_receiver.try_iter() {
-                    if let TdCommand::Request(value) = command {
-                        let _ = client.send(&value);
-                    }
-                }
-            }
-            close_client(&client);
+            drive_client(
+                &event_sender,
+                command_receiver,
+                stop_sender,
+                &abort,
+                |request| client.send(request),
+                |wait| client.receive(wait),
+            );
         });
 
         Self {
             events,
             commands,
-            graceful,
             aborted,
             join: Some(join),
         }
@@ -417,14 +381,13 @@ impl TdWorker {
         self.finish();
     }
     pub(crate) fn finish(&mut self) {
-        self.graceful.store(true, Ordering::Release);
         self.stop();
     }
     fn stop(&mut self) {
-        // Unblock both a full events queue and a demo waiting for commands.
+        // Unblock both a full events queue and an idle command receiver.
         self.events = mpsc::channel().1;
         let _ = self.commands.try_send(TdCommand::Shutdown);
-        self.commands = mpsc::sync_channel(0).0;
+        self.commands = Arc::new(mpsc::sync_channel(0).0);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -440,27 +403,189 @@ impl Drop for TdWorker {
     }
 }
 
-fn close_client(client: &TdJson) {
-    let _ = client.send(&json!({"@type": "close"}));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        match client.receive() {
-            Ok(Some(value))
-                if value
-                    .pointer("/authorization_state/@type")
-                    .and_then(Value::as_str)
-                    == Some("authorizationStateClosed") =>
-            {
+// TDLib permits td_send from any thread, but td_receive must have a single
+// owner. Keep both bounded channels and never serialize JSON on the UI thread.
+// The scope also keeps the loaded library alive until both halves have stopped.
+fn drive_client(
+    events: &EventSender,
+    commands: Receiver<TdCommand>,
+    stop_sender: std::sync::Weak<SyncSender<TdCommand>>,
+    abort: &AtomicBool,
+    send: impl Fn(&Value) -> Result<(), String> + Sync,
+    mut receive: impl FnMut(Duration) -> Result<Option<Value>, String>,
+) {
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+    let closing = std::sync::OnceLock::new();
+    let closed = AtomicBool::new(false);
+    let close = || {
+        closing.get_or_init(|| Instant::now() + CLOSE_TIMEOUT);
+        let _ = send(&json!({"@type":"close"}));
+    };
+    thread::scope(|scope| {
+        let closed = &closed;
+        let send = &send;
+        let run = move || {
+            // Shutdown is queued *after* accepted requests. If the queue was
+            // full, dropping its last sender gives the same FIFO drain.
+            while let Ok(TdCommand::Request(value)) = commands.recv() {
+                if abort.load(Ordering::Acquire) || closed.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(error) = send(&value) {
+                    let _ = events.send(TdEvent::Error(error));
+                }
+            }
+            if !closed.load(Ordering::Acquire) {
+                close();
+            }
+        };
+        if let Err(error) = thread::Builder::new()
+            .name("td-send".into())
+            .spawn_scoped(scope, run)
+        {
+            let _ = events.send(TdEvent::Error(format!("无法启动 TDLib 发送线程：{error}")));
+            close();
+        }
+        loop {
+            // close itself normally wakes td_receive. Bound the wait even if
+            // the client fails to acknowledge close; no per-command polling.
+            let wait = closing.get().map_or(CLOSE_TIMEOUT, |end| {
+                end.saturating_duration_since(Instant::now())
+            });
+            if wait.is_zero() {
                 break;
             }
-            _ => {}
+            let event = match receive(wait) {
+                Ok(Some(value)) => TdEvent::Update(value),
+                Ok(None) => continue,
+                Err(error) => TdEvent::Error(error),
+            };
+            let done = matches!(&event, TdEvent::Update(v)
+                if v.pointer("/authorization_state/@type").and_then(Value::as_str)
+                    == Some("authorizationStateClosed"));
+            if done {
+                closed.store(true, Ordering::Release);
+                // TDLib can close itself (logout). Wake an idle sender, but
+                // never keep the channel alive if stop() found a full queue.
+                if let Some(tx) = stop_sender.upgrade() {
+                    let _ = tx.try_send(TdCommand::Shutdown);
+                }
+            }
+            if closing.get().is_none() {
+                let _ = events.send(event);
+            }
+            if done {
+                break;
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn closed_update() -> Value {
+        json!({"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateClosed"}})
+    }
+
+    #[test]
+    fn commands_wake_independently_and_logout_stops_both_halves() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (cmd, commands) = mpsc::sync_channel(4);
+        let cmd = Arc::new(cmd);
+        let weak = Arc::downgrade(&cmd);
+        let (out, sent) = mpsc::channel();
+        let (input, updates) = mpsc::channel();
+        let (start, waiting) = mpsc::channel();
+        let join = thread::spawn(move || {
+            drive_client(
+                &EventSender::new(tx, Arc::new(NoopWaker)),
+                commands,
+                weak,
+                &AtomicBool::new(false),
+                |v| {
+                    out.send(v.clone()).unwrap();
+                    Ok(())
+                },
+                |wait| {
+                    start.send(()).unwrap();
+                    Ok(updates.recv_timeout(wait).ok())
+                },
+            );
+        });
+        let limit = Duration::from_secs(3);
+        waiting.recv_timeout(limit).unwrap();
+        // No response can arrive until the sender progresses. Also verify
+        // backpressure on events does not reorder commands or updates.
+        for n in 0..3 {
+            input.send(json!(n)).unwrap();
+        }
+        waiting.recv_timeout(limit).unwrap();
+        for n in 10..14 {
+            cmd.try_send(TdCommand::Request(json!(n))).unwrap();
+        }
+        for n in 10..14 {
+            assert_eq!(sent.recv_timeout(limit).unwrap(), json!(n));
+        }
+        input.send(closed_update()).unwrap();
+        for expected in [json!(0), json!(1), json!(2), closed_update()] {
+            assert!(matches!(rx.recv_timeout(limit), Ok(TdEvent::Update(v)) if v == expected));
+        }
+        assert!(matches!(
+            rx.recv_timeout(limit),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        join.join().unwrap();
+        assert!(cmd.try_send(TdCommand::Shutdown).is_err());
+        assert!(sent.try_recv().is_err(), "no second close after logout");
+    }
+
+    #[test]
+    fn full_queues_drain_only_on_graceful_stop_before_close() {
+        for abort in [false, true] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.try_send(TdEvent::Update(Value::Null)).unwrap();
+            drop(rx);
+            let (cmd, commands) = mpsc::sync_channel(4);
+            let cmd = Arc::new(cmd);
+            for n in 0..4 {
+                cmd.try_send(TdCommand::Request(json!(n))).unwrap();
+            }
+            assert!(matches!(
+                cmd.try_send(TdCommand::Shutdown),
+                Err(TrySendError::Full(_))
+            ));
+            let weak = Arc::downgrade(&cmd);
+            drop(cmd);
+            let (out, sent) = mpsc::channel();
+            let (ack, closed) = mpsc::channel();
+            drive_client(
+                &EventSender::new(tx, Arc::new(NoopWaker)),
+                commands,
+                weak,
+                &AtomicBool::new(abort),
+                |v| {
+                    out.send(v.clone()).unwrap();
+                    if v["@type"] == "close" {
+                        ack.send(()).unwrap();
+                    }
+                    Ok(())
+                },
+                |wait| {
+                    closed.recv_timeout(wait).unwrap();
+                    Ok(Some(closed_update()))
+                },
+            );
+            let mut expected = if abort {
+                vec![]
+            } else {
+                (0..4).map(Value::from).collect()
+            };
+            expected.push(json!({"@type":"close"}));
+            assert_eq!(sent.try_iter().collect::<Vec<_>>(), expected);
+        }
+    }
 
     #[test]
     fn every_published_event_wakes_but_failed_sends_do_not() {

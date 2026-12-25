@@ -84,22 +84,31 @@ impl Avatars {
     }
     pub fn pump(&mut self, store: &Store, worker: &TdWorker, wake: Arc<dyn WakeHandle>) -> bool {
         let mut changed = false;
-        if let Some((id, rx)) = &self.decoding
-            && let Ok(result) = rx.try_recv()
-        {
-            let id = *id;
-            self.decoding = None;
-            self.dirty = true;
-            if let Some(image) = result {
-                if self.visible.iter().take(LIMIT).any(|v| *v == id) {
-                    if self.frames.len() >= LIMIT {
-                        self.frames.pop_front();
+        if let Some((id, rx)) = &self.decoding {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let id = *id;
+                    self.decoding = None;
+                    self.dirty = true;
+                    if let Some(image) = result {
+                        if self.visible.iter().take(LIMIT).any(|v| *v == id) {
+                            if self.frames.len() >= LIMIT {
+                                self.frames.pop_front();
+                            }
+                            self.frames.push_back((id, image));
+                            changed = true;
+                        }
+                    } else {
+                        self.fail(id);
                     }
-                    self.frames.push_back((id, image));
-                    changed = true;
                 }
-            } else {
-                self.fail(id);
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let id = *id;
+                    self.decoding = None;
+                    self.dirty = true;
+                    self.fail(id);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if !std::mem::take(&mut self.dirty) {

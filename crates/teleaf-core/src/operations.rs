@@ -281,6 +281,11 @@ impl CoreState {
         }
         let ids: Vec<_> = album.iter().map(|m| m.id).collect();
         if action == Action::AlbumExport {
+            if ids.iter().any(|id| !self.can_export_media(Some(*id))) {
+                self.notice_error = true;
+                self.notice = Some("相册包含受保护或尚未揭示的媒体，未导出".into());
+                return;
+            }
             let old = self.selected_message;
             let mut ok = 0;
             for &id in &ids {
@@ -341,6 +346,11 @@ impl CoreState {
                 self.notice = Some("下载目录已恢复默认".into());
             }
             SaveGif => {
+                if !self.can_export_media(self.selected_message) {
+                    self.notice_error = true;
+                    self.notice = Some("该媒体受保护或尚未揭示".into());
+                    return true;
+                }
                 if let Some(media) = self
                     .selected_message()
                     .and_then(|m| m.media.as_ref())

@@ -13,13 +13,7 @@ pub fn icon_btn_state(
     f: impl Fn() + 'static,
 ) -> View {
     let desktop = use_context::<crate::DesktopWindow>().is_some();
-    let side = move || {
-        px(if !desktop && window().width.0 < COMPACT {
-            44.
-        } else {
-            32.
-        })
-    };
+    let side = move || px(if touch_compact(desktop) { 44. } else { 32. });
     view()
         .w(side)
         .h(side)
@@ -58,15 +52,11 @@ fn label_btn(
     bg: AdaptiveColor,
 ) -> View {
     let desktop = use_context::<crate::DesktopWindow>().is_some();
-    let touch = move || {
-        px(if !desktop && window().width.0 < COMPACT {
-            44.
-        } else {
-            30.
-        })
-    };
+    let touch = move || px(if touch_compact(desktop) { 44. } else { 30. });
     view()
         .min_h(touch)
+        .min_w(px(0.))
+        .max_w(percentage(1.))
         .justify_center()
         .items_center()
         .px_3()
@@ -80,7 +70,8 @@ fn label_btn(
             text(label.into())
                 .text_color(fg)
                 .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM),
+                .font_weight(FontWeight::MEDIUM)
+                .truncate(),
         )
 }
 
@@ -106,13 +97,7 @@ pub fn menu_item(
     let fg = if danger { DANGER } else { INK };
     let icon_fg = if danger { DANGER } else { ACCENT };
     let desktop = use_context::<crate::DesktopWindow>().is_some();
-    let min_h = move || {
-        px(if !desktop && window().width.0 < COMPACT {
-            44.
-        } else {
-            34.
-        })
-    };
+    let min_h = move || px(if touch_compact(desktop) { 44. } else { 34. });
     let mut item = row()
         .min_h(min_h)
         .px_3()

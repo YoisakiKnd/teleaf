@@ -284,12 +284,10 @@ pub(super) fn chat_list(
         let badge_width = text_width(&tags) + text_width(&unread);
         let budget = width.saturating_sub(badge_width);
         let limit = budget.saturating_sub(usize::from(badge_width > 0));
-        let draft = app
-            .local_draft_preview(id)
-            .or_else(|| (!chat.draft_preview.is_empty()).then_some(chat.draft_preview.as_str()));
+        let draft = app.draft_snippet(id);
         let (preview, style) = if !chat.typing.is_empty() {
             (excerpt(&chat.typing, limit), accent)
-        } else if let Some(draft) = draft {
+        } else if let Some(draft) = draft.as_deref() {
             (
                 text::ellipsize(&format!("[草稿] {}", excerpt(draft, limit)), limit),
                 muted,

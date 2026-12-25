@@ -27,6 +27,8 @@ pub struct Entry {
 }
 #[derive(Clone)]
 pub struct SelectedFile {
+    /// A fresh local identity even when a path is overwritten and selected again.
+    pub preview_id: i32,
     pub file_size: u64,
     pub photo_summary: Option<String>,
 }
@@ -50,6 +52,7 @@ pub struct Picker {
     pub path: String,
     pub path_cursor: usize,
     pub caption: String,
+    pub(crate) caption_limit: usize,
     pub caption_cursor: usize,
     pub caption_width: usize,
     pub focus: Focus,
@@ -93,6 +96,7 @@ impl Picker {
             path: String::new(),
             path_cursor: usize::MAX,
             caption: String::new(),
+            caption_limit: 1024,
             caption_cursor: usize::MAX,
             caption_width: 80,
             focus: Focus::Browser,
@@ -203,9 +207,12 @@ impl Picker {
                 } else {
                     None
                 };
+                static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 info.insert(
                     path.clone(),
                     SelectedFile {
+                        preview_id: i32::MIN
+                            + (NEXT.fetch_add(1, Ordering::Relaxed) & 0x3fff_ffff) as i32,
                         file_size: metadata.len(),
                         photo_summary,
                     },
@@ -355,8 +362,15 @@ impl Picker {
                 return Err("GIF 请单独发送，音频请单独成组，或按 F5 使用原文件模式".into());
             }
         }
-        if self.caption.chars().count() > 1024 {
-            return Err("说明文字最多 1024 个字符".into());
+        if self.caption.chars().count() > self.caption_limit
+            && crate::markdown::formatted_text(&self.caption)["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                > self.caption_limit
+        {
+            return Err(format!("说明文字最多 {} 个字符", self.caption_limit));
         }
         Ok(())
     }

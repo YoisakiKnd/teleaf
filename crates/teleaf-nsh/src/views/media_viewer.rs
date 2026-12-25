@@ -10,9 +10,6 @@ use teleaf_core::media::{ImageKey, View as Crop};
 /// only the displayed frame, never re-open an unbounded original in Image.
 pub(super) fn inline_pixels(b: Bridge, file: i32) -> Option<ImageSrc> {
     b.media(|engine| {
-        if let Some((data, (w, h))) = engine.inline_frame(file) {
-            return Some(ImageSrc::rgba(w, h, data.to_vec()));
-        }
         let (_, img) = engine
             .decoded_images()
             .find(|(key, _)| key.0 == file && key.3.inline)?;
@@ -23,10 +20,68 @@ pub(super) fn inline_pixels(b: Bridge, file: i32) -> Option<ImageSrc> {
         ))
     })
 }
+/// Windows clears an image while a replacement source is loading. Keep
+/// the last presented surface visible until the other surface reports Load.
+pub(super) fn animated_pixels(b: Bridge, file: Option<i32>, fit: nsh_core::ResizeMode) -> View {
+    let index = computed(move || {
+        b.media(|e| match file {
+            Some(id) => e.inline_frame_index(id),
+            None => e.animation_frame_index(),
+        })
+    });
+    let pixels = move || {
+        untracked(|| {
+            b.media(|e| {
+                let (data, (w, h)) = e.shared_animation_frame(file)?;
+                Some(ImageSrc::rgba(w, h, data))
+            })
+        })
+    };
+    let sources = [signal(ImageSrc::from("")), signal(ImageSrc::from(""))];
+    let front = signal(0usize);
+    let loading = signal(None::<usize>);
+    let loaded = stored(None::<usize>);
+    effect(move || {
+        let Some(frame_idx) = index.get() else {
+            return;
+        };
+        if loading.get().is_some() || loaded.get() == Some(frame_idx) {
+            return;
+        }
+        if let Some(src) = pixels() {
+            let next = 1 - front.get_untracked();
+            loaded.replace(Some(frame_idx));
+            loading.set(Some(next));
+            sources[next].set(src);
+        }
+    });
+    view().children(sources.into_iter().enumerate().map(move |(i, source)| {
+        image(move || source.get())
+            .absolute()
+            .inset_0()
+            .w_full()
+            .h_full()
+            .object_fit(fit)
+            .opacity(move || if front.get() == i { 1.0_f32 } else { 0.0_f32 })
+            .on_load(move |_: &Size<nsh_core::geometry::DevicePixels>| {
+                if loading.get_untracked() == Some(i) {
+                    loading.set(None);
+                    front.set(i);
+                }
+            })
+            .on_error(move |_: &str| {
+                if loading.get_untracked() == Some(i) {
+                    loading.set(None);
+                }
+            })
+    }))
+}
+
 pub fn viewer(b: Bridge) -> Dialog {
     nsh_base::dialog()
         .animation(ModalAnimation::None)
         .presentation(ModalPresentation::FullScreen)
+        .close_on_escape(false)
         .on_cancel(move || b.dispatch(Cmd::CloseMediaPreview))
         .on_close(move || b.dispatch(Cmd::CloseMediaPreview))
         .child(contents(b))
@@ -88,6 +143,9 @@ fn backdrop(b: Bridge) -> View {
             let (_, img) = engine
                 .decoded_images()
                 .find(|(key, _)| key.0 == file && key.3.preview)?;
+            if img.width() == 0 || img.height() == 0 {
+                return None;
+            }
             let mut colors = Vec::with_capacity(4 * 6 * 4);
             for y in 0..6 {
                 for x in 0..4 {
@@ -241,7 +299,23 @@ fn arrow(b: Bridge, next: bool) -> View {
     }
 }
 
-fn toolbar(b: Bridge, saved: Signal<bool>) -> View {
+#[derive(Clone, Copy)]
+struct Playback {
+    native: Memo<Option<String>>,
+    paused: Signal<bool>,
+}
+
+impl Playback {
+    fn toggle(self, b: Bridge) {
+        if self.native.with(Option::is_some) {
+            self.paused.update(|paused| *paused = !*paused);
+        } else {
+            b.dispatch(Cmd::TogglePreviewAnimation);
+        }
+    }
+}
+
+fn toolbar(b: Bridge, saved: Signal<bool>, playback: Playback) -> View {
     let animated = computed(move || current(b).is_some_and(|item| item.animated));
     let zoom = computed(move || b.read(D::MEDIA_READY, |s| s.preview_view.zoom));
     row()
@@ -257,12 +331,19 @@ fn toolbar(b: Bridge, saved: Signal<bool>) -> View {
         .test_id("viewer-tools")
         .child(dynamic(move || {
             if animated.get() {
-                let playing = b.media(|e| e.animation_playing());
+                let native = playback.native.with(Option::is_some);
+                let playing = if native {
+                    !playback.paused.get()
+                } else {
+                    b.media(|e| e.animation_playing())
+                };
                 return control(
                     "toggle-anim",
                     if playing { "暂停" } else { "播放" },
-                    move || b.dispatch(Cmd::TogglePreviewAnimation),
+                    move || playback.toggle(b),
                 )
+                .disabled(move || !native && b.media(|e| e.animation_frame_index().is_none()))
+                .disabled_style(|s| s.opacity(0.35))
                 .child(icon_sized(
                     if playing { Icon::Pause } else { Icon::Play },
                     18.,
@@ -321,17 +402,52 @@ fn toolbar(b: Bridge, saved: Signal<bool>) -> View {
 }
 
 fn contents(b: Bridge) -> View {
+    let item = computed(move || current(b));
+    let rejected = signal(None::<(i64, i32)>);
+    let playback = Playback {
+        paused: signal(false),
+        native: computed(move || {
+            let current = item.get()?;
+            if !SYSTEM_VIDEO
+                || !current.animated
+                || rejected.get() == Some((current.id, current.file))
+            {
+                return None;
+            }
+            // The worker already verified a local MP4 signature. Don't
+            // keep the previous page's video alive across edits or a re-cover.
+            b.media(|e| {
+                let (file, path) = e.native_animation_video()?;
+                let s = e.state();
+                let m = s
+                    .active_messages()
+                    .iter()
+                    .find(|m| m.id == current.id && !s.media_hidden(m))?;
+                (s.window_focused
+                    && current.file == file
+                    && m.media.as_ref()?.detail_file() == (file, Some(path)))
+                    .then(|| path.to_owned())
+            })
+        }),
+    };
+    let opts = || KeyOptions {
+        when: nsh_core::keymap::When::Always,
+        over_focused: nsh_core::keymap::OverFocused::Pointer,
+        ..Default::default()
+    };
     for key in ["left", "["] {
-        on_key(key, move |_| b.action(Action::PreviewPrev));
+        on_key_with(key, opts(), move |_| b.action(Action::PreviewPrev));
     }
     for key in ["right", "]"] {
-        on_key(key, move |_| b.action(Action::PreviewNext));
+        on_key_with(key, opts(), move |_| b.action(Action::PreviewNext));
     }
-    on_key("space", move |_| b.dispatch(Cmd::TogglePreviewAnimation));
-    on_key("0", move |_| b.action(Action::ZoomReset));
-    on_key("=", move |_| b.dispatch(Cmd::PreviewZoom(1)));
-    on_key("-", move |_| b.dispatch(Cmd::PreviewZoom(-1)));
-    on_key("o", move |_| b.action(Action::OpenExternal));
+    on_key_with("space", opts(), move |_| playback.toggle(b));
+    on_key_with("0", opts(), move |_| b.action(Action::ZoomReset));
+    for key in ["=", "plus", "shift+="] {
+        on_key_with(key, opts(), move |_| b.dispatch(Cmd::PreviewZoom(1)));
+    }
+    on_key_with("-", opts(), move |_| b.dispatch(Cmd::PreviewZoom(-1)));
+    on_key_with("o", opts(), move |_| b.action(Action::OpenExternal));
     let scale = stored(0f32);
     let zoom = move |delta: f32| {
         scale.with(|v| {
@@ -345,12 +461,12 @@ fn contents(b: Bridge) -> View {
             }
         })
     };
-    let item = computed(move || current(b));
     let target = computed(move || {
         b.read(D::MEDIA_READY | D::OVERLAY, |s| {
             s.preview_view.preview_frame()
         })
     });
+    let has_animation = computed(move || b.media(|e| e.animation_frame_index().is_some()));
     let displayed = computed(move || display_frame(b, item.get().filter(|i| !i.animated)?));
     // NSH shares the displayed ImageSrc by reference. Only transfer new RGBA
     // bytes when the selected cache key changes, not on every wheel event.
@@ -367,6 +483,14 @@ fn contents(b: Bridge) -> View {
     let saved = signal(false);
     let size = signal((0, 0));
     let original = stored(None);
+    let pan_x = animated_value(0.0);
+    let pan_y = animated_value(0.0);
+    let pinch_scale = animated_value(1.0);
+    let reset_gestures = move || {
+        pan_x.set(0.0);
+        pan_y.set(0.0);
+        pinch_scale.set(1.0);
+    };
     effect(move || {
         let pane = size.get();
         let Some(PreviewItem {
@@ -410,21 +534,36 @@ fn contents(b: Bridge) -> View {
             b.dispatch(Cmd::SetPreviewFit(fit));
         }
     });
-    on_key("mod+s", move |_| save(b, Some(saved)));
+    on_key_with(
+        "mod+s",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| save(b, Some(saved)),
+    );
     let message = computed(move || item.get().map(|i| i.id));
+    effect(move || {
+        message.get();
+        target.get();
+        reset_gestures();
+    });
     effect(move || {
         message.get();
         scale.replace(0.);
         saved.set(false);
+        playback.paused.set(false);
+        rejected.set(None);
     });
     let position = computed(move || {
         b.read(D::OVERLAY | D::TIMELINE, |s| {
             let mut index = 0;
             let mut count = 0;
             for m in s.active_messages() {
-                if m.media
-                    .as_ref()
-                    .is_some_and(|media| media.kind.is_inline_image())
+                if !s.media_hidden(m)
+                    && m.media
+                        .as_ref()
+                        .is_some_and(|media| media.kind.is_inline_image())
                 {
                     count += 1;
                     if Some(m.id) == s.preview_message {
@@ -470,8 +609,13 @@ fn contents(b: Bridge) -> View {
                 })
                 .on_wheel(move |e: &nsh_core::WheelEvent| zoom(-e.delta.points(px(32.)).y.0 / 240.))
                 .on_pinch(move |e: &nsh_core::PinchEvent| zoom(e.delta.0))
+                .pinch_value(&pinch_scale)
+                .on_pinch_end(move |_: &nsh_core::element::GestureEvent| pinch_scale.set(1.0))
                 .pan_enabled(true)
+                .pan_values(Some(&pan_x), Some(&pan_y))
                 .on_pan_end(move |event: &PanEvent| {
+                    pan_x.set(0.0);
+                    pan_y.set(0.0);
                     if event.cancelled {
                         return;
                     }
@@ -497,15 +641,68 @@ fn contents(b: Bridge) -> View {
                         failed,
                         id,
                         animated,
-                        ..
+                        file,
+                        thumbnail,
                     } = item.get()?;
                     let requested = target.get();
-                    let frame = if animated {
-                        b.media(|engine| {
-                            let (data, (w, h)) = engine.animation_frame()?;
-                            Some((ImageSrc::rgba(w, h, data.to_vec()), requested))
-                        })
-                    } else if failed {
+                    if animated && let Some(path) = playback.native.get() {
+                        return Some(
+                            view()
+                                .flex_1()
+                                .w_full()
+                                .on_press(move || playback.toggle(b))
+                                .child(
+                                    nsh_core::element::video(path)
+                                        .test_id("native-animation")
+                                        .flex_1()
+                                        .w_full()
+                                        .muted(true)
+                                        .repeat(true)
+                                        .controls(false)
+                                        .paused(move || playback.paused.get())
+                                        .on_error(move |_: &str| rejected.set(Some((id, file)))),
+                                )
+                                .into_element(),
+                        );
+                    }
+                    if animated && has_animation.get() {
+                        return Some(
+                            view()
+                                .flex_1()
+                                .w_full()
+                                .on_press(move || b.dispatch(Cmd::TogglePreviewAnimation))
+                                .child(
+                                    animated_pixels(b, None, nsh_core::ResizeMode::Contain)
+                                        .flex_1()
+                                        .w_full()
+                                        .test_id("preview-pixels"),
+                                )
+                                .into_element(),
+                        );
+                    }
+                    if animated
+                        && (rejected.get() == Some((id, file)) || b.media(|e| e.animation_failed()))
+                    {
+                        if let Some(src) = inline_pixels(b, thumbnail) {
+                            return Some(
+                                image(src)
+                                    .test_id("animation-poster")
+                                    .flex_1()
+                                    .w_full()
+                                    .object_fit(nsh_core::ResizeMode::Contain)
+                                    .into_element(),
+                            );
+                        }
+                        return Some(
+                            view()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .child(note("当前无法播放此动图").text_color(DIM))
+                                .into_element(),
+                        );
+                    }
+                    let frame = if animated || failed {
                         None
                     } else {
                         still.get()
@@ -524,9 +721,7 @@ fn contents(b: Bridge) -> View {
                                 .flex_1()
                                 .w_full()
                                 .on_press(move |e: &PressEvent| {
-                                    if animated {
-                                        b.dispatch(Cmd::TogglePreviewAnimation);
-                                    } else if e.clicks == 2 {
+                                    if e.clicks == 2 {
                                         if requested.zoom > 100 {
                                             b.action(Action::ZoomReset)
                                         } else {
@@ -543,7 +738,10 @@ fn contents(b: Bridge) -> View {
                                         })
                                         .flex_1()
                                         .w_full()
-                                        .object_fit(nsh_core::ResizeMode::Contain),
+                                        .object_fit(nsh_core::ResizeMode::Contain)
+                                        .bind_translate_x(&pan_x)
+                                        .bind_translate_y(&pan_y)
+                                        .bind_scale(&pinch_scale),
                                 )
                                 .into_element(),
                         );
@@ -581,7 +779,12 @@ fn contents(b: Bridge) -> View {
             b.read(D::OVERLAY | D::TIMELINE, |s| {
                 let id = s.preview_message?;
                 let m = s.active_messages().iter().find(|m| m.id == id)?;
-                let (caption, _) = timeline::clean_body(m)?;
+                let (caption, start) = timeline::clean_body(m)?;
+                let caption = if s.revealed_spoilers.contains(&id) {
+                    caption.to_owned()
+                } else {
+                    m.snippet(start, usize::MAX)
+                };
                 Some(
                     scroll()
                         .max_h(px(68.))
@@ -589,7 +792,7 @@ fn contents(b: Bridge) -> View {
                         .self_center()
                         .test_id("viewer-caption")
                         .child(
-                            text(caption.to_owned())
+                            text(caption)
                                 .px_4()
                                 .py_2()
                                 .text_size(px(14.))
@@ -602,14 +805,23 @@ fn contents(b: Bridge) -> View {
             if saved.get() {
                 return Some(note("保存成功").self_center().text_color(BRAND));
             }
-            let animated = item.get()?.animated;
-            animated.then(|| {
-                note(b.media(|e| e.animation_hint()))
-                    .self_center()
-                    .text_color(DIM)
+            let current = item.get()?;
+            current.animated.then(|| {
+                let hint = if playback.native.with(Option::is_some) {
+                    if playback.paused.get() {
+                        "Space 继续"
+                    } else {
+                        "Space 暂停"
+                    }
+                } else if rejected.get() == Some((current.id, current.file)) {
+                    "系统播放器无法解码此动图"
+                } else {
+                    b.media(|e| e.animation_hint())
+                };
+                note(hint).self_center().text_color(DIM)
             })
         }))
-        .child(toolbar(b, saved).mt_2().mb_4())
+        .child(toolbar(b, saved, playback).mt_2().mb_4())
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PreviewItem {
@@ -626,7 +838,7 @@ fn current(b: Bridge) -> Option<PreviewItem> {
         let media = s
             .active_messages()
             .iter()
-            .find(|m| m.id == id)?
+            .find(|m| m.id == id && !s.media_hidden(m))?
             .media
             .as_ref()?;
         let file = media.detail_file().0;
@@ -659,6 +871,12 @@ pub fn save_selected(b: Bridge) {
     save(b, None);
 }
 fn save(b: Bridge, saved: Option<Signal<bool>>) {
+    if !b.read(D::default(), |s| {
+        s.can_export_media(s.preview_message.or(s.selected_message))
+    }) {
+        b.error.set(Some("该媒体受保护或尚未揭示".into()));
+        return;
+    }
     if cfg!(any(target_os = "ios", target_os = "android")) {
         b.action(Action::OpenExternal);
         return;
@@ -666,7 +884,7 @@ fn save(b: Bridge, saved: Option<Signal<bool>>) {
     if let Some(saved) = saved {
         saved.set(false);
     }
-    let Some(source) = b.read(D::default(), |s| {
+    let Some((chat, id, file, source)) = b.read(D::default(), |s| {
         let id = s.preview_message.or(s.selected_message)?;
         let media = s
             .active_messages()
@@ -674,13 +892,14 @@ fn save(b: Bridge, saved: Option<Signal<bool>>) {
             .find(|m| m.id == id)?
             .media
             .as_ref()?;
-        media.detail_file().1.map(PathBuf::from)
+        let (file, path) = media.detail_file();
+        Some((s.store.active_chat?, id, file, PathBuf::from(path?)))
     }) else {
         b.error.set(Some("请等待文件下载完成".into()));
         return;
     };
     let directory = b.read(D::default(), |s| s.download_dir.clone());
-    spawn(async move {
+    b.spawn(async move {
         let name = source.file_name().unwrap_or_default().to_string_lossy();
         let mut dialog = SaveDialog::new().file_name(name);
         if let Some(path) = directory {
@@ -688,6 +907,19 @@ fn save(b: Bridge, saved: Option<Signal<bool>>) {
         }
         match pick_save_path(dialog).await {
             Ok(Some(path)) => {
+                // The dialog can outlive the chat, the media, or its permission.
+                if !b.read(D::default(), |s| {
+                    s.store.active_chat == Some(chat)
+                        && s.can_export_media(Some(id))
+                        && s.active_messages()
+                            .iter()
+                            .find(|m| m.id == id)
+                            .and_then(|m| m.media.as_ref())
+                            .is_some_and(|media| media.detail_file() == (file, source.to_str()))
+                }) {
+                    b.error.set(Some("媒体或保存权限已变化，已取消保存".into()));
+                    return;
+                }
                 let result = blocking(move || {
                     let mut input = std::fs::File::open(source)?;
                     let mut output = std::fs::File::create_new(&path)?;

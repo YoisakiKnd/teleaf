@@ -743,6 +743,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 1.1.5",
@@ -3526,6 +3527,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rasterlottie"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec0be5cbb669d6a8685a7175f7c45b0beb9d704c6ac9b0c2322ea5cc64c28da"
+dependencies = [
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tiny-skia",
+]
+
+[[package]]
 name = "ratatui"
 version = "0.30.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4455,12 +4469,13 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "teleaf"
-version = "0.5.0-beta.2"
+version = "0.5.0-rc.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
  "crossterm",
  "directories",
+ "futures-core",
  "getrandom 0.2.17",
  "image",
  "libc",
@@ -4476,24 +4491,30 @@ dependencies = [
 
 [[package]]
 name = "teleaf-core"
-version = "0.5.0-beta.2"
+version = "0.5.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "directories",
+ "flate2",
  "getrandom 0.2.17",
  "image",
  "libc",
  "libloading",
+ "png",
+ "rasterlottie",
+ "ring",
+ "serde",
  "serde_json",
  "unicode-properties",
  "unicode-segmentation",
  "unicode-width",
+ "vp9dec",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "teleaf-nsh"
-version = "0.5.0-beta.2"
+version = "0.5.0-rc.1"
 dependencies = [
  "arboard",
  "async-channel",
@@ -5170,6 +5191,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vp9dec"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d40653c28c684be5c7e2ac7178ce6125bcb0059ce541f86d52bddcf6c2e0bc"
 
 [[package]]
 name = "vsimd"

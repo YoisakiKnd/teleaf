@@ -34,7 +34,24 @@ fn card(
 ) -> Dialog {
     let full = layer == Some(Layer::InstantView);
     let compact = layer == Some(Layer::DeleteConfirm);
-    let max_width = if compact { 420. } else { 560. };
+    let sending = layer == Some(Layer::Attachments);
+    let max_width = if compact {
+        420.
+    } else if sending {
+        464.
+    } else {
+        560.
+    };
+    let header = if sending {
+        attachments::header(b, close)
+    } else {
+        row().child(heading(title).flex_1().truncate()).child(
+            icon_btn(Icon::Close, "关闭", close)
+                .label("关闭")
+                .test_id("dismiss"),
+        )
+    };
+    let ime = use_context::<Ime>();
     nsh_base::dialog()
         .animation(ModalAnimation::Fade)
         .presentation(if full {
@@ -43,7 +60,11 @@ fn card(
             ModalPresentation::FormSheet
         })
         .close_on_escape(false)
-        .on_cancel(close)
+        .on_cancel(move || {
+            if !ime.is_some_and(|ime| ime.0.get_untracked()) {
+                close();
+            }
+        })
         .child(
             keyboard_avoiding_view()
                 .bg(nsh_core::color::rgba(0x08120f70))
@@ -54,24 +75,26 @@ fn card(
                     view()
                         .w_full()
                         .h_full()
-                        .max_h(px(if full {
-                            4000.
-                        } else if compact {
-                            320.
-                        } else {
-                            580.
-                        }))
+                        .max_h(move || {
+                            if sending {
+                                attachments::height(b)
+                            } else {
+                                px(if full {
+                                    4000.
+                                } else if compact {
+                                    320.
+                                } else {
+                                    580.
+                                })
+                            }
+                        })
                         .bg(PANEL)
                         .rounded_xl()
                         .max_w(px(if full { 4000. } else { max_width }))
                         .self_center()
                         .p_3()
                         .gap_3()
-                        .child(
-                            row()
-                                .child(heading(title).flex_1())
-                                .child(button("关闭", close).test_id("dismiss")),
-                        )
+                        .child(header)
                         .child(dynamic(move || {
                             b.error
                                 .get()
@@ -104,7 +127,15 @@ pub fn dialog(b: Bridge, open: Layer, in_chat: Signal<bool>) -> Dialog {
         Layer::Forward => ("转发到", modals::forward(b)),
         Layer::DeleteConfirm => ("删除消息", modals::delete(b)),
         Layer::InstantView => ("即时阅读", reader(b)),
-        Layer::Choice => ("请选择", choice(b)),
+        Layer::Choice => {
+            let title = b.read(D::default(), |s| {
+                s.choice
+                    .as_ref()
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| "选项".into())
+            });
+            return card(b, &title, choice(b), Some(open), move || dismiss(b, open));
+        }
         Layer::LinkPicker => ("链接与提及", links(b)),
         Layer::InlinePicker => ("Bot 按钮", inline(b)),
         Layer::Help => ("快捷键与使用指南", help(b)),
@@ -116,12 +147,8 @@ pub fn dialog(b: Bridge, open: Layer, in_chat: Signal<bool>) -> Dialog {
     card(b, title, panel, Some(open), move || dismiss(b, open))
 }
 
-fn help(b: Bridge) -> View {
-    view()
-        .flex_1()
-        .gap_2()
-        .child(shortcuts())
-        .child(row().justify_end().child(cancel(b)))
+fn help(_b: Bridge) -> View {
+    view().flex_1().gap_2().child(shortcuts())
 }
 
 pub(super) fn shortcuts() -> View {
@@ -159,53 +186,87 @@ pub(super) fn shortcuts() -> View {
                     )
             }))
     };
+    let show_advanced = signal(false);
     view().flex_1().gap_2().test_id("help").child(
         scroll().flex_1().child(
             view()
                 .gap_3()
                 .child(section(
-                    "会话与全局导航",
+                    "通用与导航",
                     &[
-                        ("⌘/Ctrl + K", "侧栏实时搜索（Tab 切换会话 / 全局消息）"),
-                        (
-                            "⌘/Ctrl + F  或  /",
-                            "会话内搜索（支持 /date YYYY-MM-DD 跳日期）",
-                        ),
-                        ("⌘/Ctrl + 0", "一键打开收藏夹 (Saved Messages)"),
-                        ("Alt + ↑ / ↓", "快速切换上 / 下一个会话"),
-                        ("Ctrl + Tab  或  [ ]", "切换聊天分组（文件夹）"),
-                        ("⌘/Ctrl + B", "展开 / 折叠左侧会话栏"),
-                        ("⌘/Ctrl + .  或  ⇧I", "展开 / 关闭右侧会话详情"),
-                        ("F9", "随时打开网络代理设置（含登录页）"),
+                        ("⌘/Ctrl + K", "全局搜索与快速切换会话（Tab 切换全局消息）"),
+                        ("⌘/Ctrl + F", "在当前会话内搜索消息或按日期跳转"),
+                        ("⌘/Ctrl + 0", "打开收藏夹 (Saved Messages)"),
+                        ("⌘/Ctrl + B", "展开 / 收起会话侧栏"),
+                        ("⌘/Ctrl + .", "打开 / 关闭会话详情"),
+                        ("⌘/Ctrl + ,", "打开应用设置"),
+                        ("Alt + ↑ / ↓", "切换上 / 下一个会话"),
+                        ("Ctrl + Tab", "切换会话分组"),
                     ],
                 ))
                 .child(section(
-                    "发消息与媒体附件",
+                    "输入、格式与媒体",
                     &[
-                        ("空输入框按 ↑", "快速编辑自己发送的上一条文字消息"),
-                        ("Enter / Shift+Enter", "发送消息 / 换行"),
-                        ("右键点击发送按钮", "切换静音发送（不打扰对方）"),
-                        ("⌘/Ctrl + O", "选择本地文件或照片发送"),
-                        ("F7  或  ⌘/Ctrl + V", "直接粘贴剪贴板截图、文件或文字"),
-                        ("⌘/Ctrl + Enter  或  F8", "在附件预览窗口立即确认发送"),
-                        ("@ / : 触发补全", "↑↓ 选择成员、命令或表情，Tab 补全"),
+                        ("Enter / Shift+Enter", "发送消息 / 插入换行"),
+                        ("空输入框按 ↑", "编辑自己发送的上一条消息"),
+                        ("⌘/Ctrl + ⇧B / I / U", "粗体 / 斜体 / 下划线"),
+                        ("⌘/Ctrl + ⇧X / ⇧P", "删除线 / 剧透遮罩"),
+                        ("⌘/Ctrl + O / ⇧O", "发送文件 / 发送照片"),
+                        ("⌘/Ctrl + V", "直接粘贴截图或文件进入附件预览"),
+                        ("⌘/Ctrl + Enter", "在附件预览弹窗中立即发送"),
+                        (
+                            "← / → / + / - / 0 / Space",
+                            "大图预览翻页 / 缩放 / 动图暂停",
+                        ),
                     ],
                 ))
-                .child(section(
-                    "时间线单键流（未聚焦输入框时）",
-                    &[
-                        ("↑ / ↓  或  K / J", "在聊天记录中上下选择消息"),
-                        ("R / E / F", "回复 / 编辑 / 转发选中消息"),
-                        ("⇧S / ⇧D", "快速收藏到收藏夹 / 复读到当前会话"),
-                        ("C / X / ⇧V", "复制文字 / 表情回应 / 开启多选"),
-                        (
-                            "V / O / ⇧E",
-                            "大图预览（动图 Space 暂停）/ 外部打开 / 另存为",
-                        ),
-                        ("⇧J / B / P", "跳转引用消息 / 返回原位置 / 跳至置顶"),
-                        ("D / Esc", "删除选中消息 / 取消选择或返回"),
-                    ],
-                )),
+                .child(
+                    view()
+                        .rounded_xl()
+                        .bg(FIELD)
+                        .overflow_hidden()
+                        .child(
+                            row()
+                                .px_3()
+                                .py_2()
+                                .hover(|s| s.bg(SURFACE_HOVER))
+                                .on_press(move || show_advanced.update(|v| *v = !*v))
+                                .child(
+                                    text("进阶：键盘单键导航（可选）")
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(MUTED)
+                                        .flex_1(),
+                                )
+                                .child(dynamic(move || {
+                                    icon_sized(
+                                        if show_advanced.get() {
+                                            Icon::ChevronUp
+                                        } else {
+                                            Icon::ChevronDown
+                                        },
+                                        15.,
+                                        MUTED,
+                                    )
+                                })),
+                        )
+                        .child(when(
+                            move || show_advanced.get(),
+                            move || {
+                                section(
+                                    "未聚焦输入框时的单键流",
+                                    &[
+                                        ("↑ / ↓  或  K / J", "上下选择时间线消息"),
+                                        ("R / E / F / D", "回复 / 编辑 / 转发 / 删除选中消息"),
+                                        ("C / X / ⇧V", "复制文字 / 表情回应 / 开启多选"),
+                                        ("V / O / ⇧E", "大图预览 / 外部打开 / 另存为"),
+                                        ("⇧J / B / P", "跳转引用 / 返回原位置 / 跳至置顶"),
+                                        ("F7 / F8 / F9", "粘贴剪贴板 / 发送附件 / 代理设置"),
+                                    ],
+                                )
+                            },
+                        )),
+                ),
         ),
     )
 }
@@ -272,7 +333,7 @@ fn choice(b: Bridge) -> View {
         .child(scroll().flex_1().child(dynamic(move || {
             b.read(D::OVERLAY | D::TIMELINE, |s| {
                 let c = s.choice.as_ref()?;
-                let mut body = view().gap_2().child(heading(c.title.clone()));
+                let mut body = view().gap_2();
                 if matches!(c.kind, teleaf_core::operations::Dialog::Poll { .. })
                     && let Some(p) = s.selected_message()?.poll()
                 {
@@ -282,12 +343,30 @@ fn choice(b: Bridge) -> View {
                             body =
                                 body.child(note(format!("正确选项：{}", i + 1)).text_color(ACCENT));
                         }
-                        body = body.child(text(p.explanation.clone()));
+                        if !p.explanation.is_empty() {
+                            body = body.child(text(p.explanation.clone()));
+                        }
                     }
                 }
                 Some(
                     body.children(c.labels(s, 256).into_iter().enumerate().map(|(i, label)| {
-                        action(b, &label, Action::Choose(i)).test_id(&format!("choice-{i}"))
+                        row()
+                            .px_3()
+                            .min_h(px(42.))
+                            .rounded_xl()
+                            .bg(FIELD)
+                            .hover(|s| s.bg(SURFACE_HOVER))
+                            .test_id(&format!("choice-{i}"))
+                            .on_press(move || b.action(Action::Choose(i)))
+                            .child(
+                                text(label)
+                                    .flex_1()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(INK)
+                                    .truncate(),
+                            )
+                            .child(icon_sized(Icon::ChevronRight, 15., MUTED))
                     })),
                 )
             })
@@ -304,14 +383,41 @@ fn links(b: Bridge) -> View {
                         .gap_2()
                         .children(s.link_picker.as_ref()?.items.iter().enumerate().map(
                             |(i, item)| {
-                                let label = match item {
-                                    LinkItem::InstantView(url) => format!("即时阅读 · {url}"),
-                                    LinkItem::Url(url) => format!("打开 · {url}"),
-                                    LinkItem::Mention(name) => format!("会话 · {name}"),
-                                    LinkItem::Tag(tag) => format!("搜索 · {tag}"),
+                                let (glyph, kind, target) = match item {
+                                    LinkItem::InstantView(url) => {
+                                        (Icon::Details, "即时阅读", url.as_str())
+                                    }
+                                    LinkItem::Url(url) => {
+                                        (Icon::External, "打开链接", url.as_str())
+                                    }
+                                    LinkItem::Mention(name) => {
+                                        (Icon::User, "打开会话", name.as_str())
+                                    }
+                                    LinkItem::Tag(tag) => (Icon::Search, "搜索标签", tag.as_str()),
                                 };
-                                button(label, move || b.dispatch(Cmd::ChooseLink(i)))
+                                row()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_3()
+                                    .rounded_xl()
+                                    .bg(FIELD)
+                                    .hover(|s| s.bg(SURFACE_HOVER))
                                     .test_id(&format!("link-{i}"))
+                                    .on_press(move || b.dispatch(Cmd::ChooseLink(i)))
+                                    .child(icon_sized(glyph, 18., ACCENT))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .gap(px(2.))
+                                            .child(
+                                                text(target.to_owned())
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate(),
+                                            )
+                                            .child(note(kind)),
+                                    )
                             },
                         )),
                 )
@@ -352,16 +458,36 @@ fn reader(b: Bridge) -> View {
     view()
         .flex_1()
         .gap_2()
+        .w_full()
+        .max_w(px(680.))
+        .self_center()
         .test_id("reader")
-        .child(action(b, "在浏览器中打开", Action::OpenInstantViewBrowser))
-        .child(dynamic(move || {
-            b.read(D::OVERLAY, |s| match &s.instant_view.as_ref()?.state {
-                State::Loading => Some(note("正在载入…")),
-                State::Failed => Some(note("无法获取文章，请使用浏览器")),
-                State::Ready(a) if a.partial => Some(note("部分内容须在浏览器查看")),
-                _ => None,
-            })
-        }))
+        .child(
+            row()
+                .justify_between()
+                .child(dynamic(move || {
+                    b.read(D::OVERLAY, |s| match &s.instant_view.as_ref()?.state {
+                        State::Loading => Some(note("正在载入文章…")),
+                        State::Failed => {
+                            Some(note("无法获取文章，请使用浏览器").text_color(DANGER))
+                        }
+                        State::Ready(a) if a.partial => Some(note("部分排版或媒体须在浏览器查看")),
+                        _ => None,
+                    })
+                }))
+                .child(
+                    row()
+                        .gap_1()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(FIELD)
+                        .hover(|s| s.bg(SURFACE_HOVER))
+                        .on_press(move || b.action(Action::OpenInstantViewBrowser))
+                        .child(icon_sized(Icon::External, 14., ACCENT))
+                        .child(note("在浏览器中打开").text_color(ACCENT)),
+                ),
+        )
         .child(
             list(
                 move || b.read(D::OVERLAY, |s| blocks(s).map_or(0, |v| v.len())),
@@ -371,16 +497,68 @@ fn reader(b: Bridge) -> View {
                         b.read(D::OVERLAY, |s| {
                             let block = blocks(s)?.get(index)?;
                             let label = block.text.clone();
-                            let line = match block.kind {
-                                Kind::Title => heading(label).text_size(px(24.)),
-                                Kind::Heading => heading(label),
-                                Kind::Body => text(label),
-                                Kind::Muted => note(label),
-                                Kind::Divider => note("────────────"),
-                                Kind::Quote => text(label).italic().text_color(ACCENT),
-                                Kind::Code => text(label).font_family("monospace").bg(FIELD).p_2(),
+                            let indent = px(f32::from(block.indent) * 14.);
+                            let item: AnyElement = match block.kind {
+                                Kind::Title => heading(label)
+                                    .text_size(px(24.))
+                                    .py_2()
+                                    .ml(indent)
+                                    .selectable(true)
+                                    .into_element(),
+                                Kind::Heading => heading(label)
+                                    .text_size(px(17.5))
+                                    .pt_3()
+                                    .pb_1()
+                                    .ml(indent)
+                                    .selectable(true)
+                                    .into_element(),
+                                Kind::Body => text(label)
+                                    .text_size(px(15.))
+                                    .py_1()
+                                    .ml(indent)
+                                    .selectable(true)
+                                    .into_element(),
+                                Kind::Muted => note(label)
+                                    .text_size(px(13.))
+                                    .py_1()
+                                    .ml(indent)
+                                    .into_element(),
+                                Kind::Divider => {
+                                    view().my_3().h(px(1.)).w_full().bg(DIVIDER).into_element()
+                                }
+                                Kind::Quote => view()
+                                    .my_1()
+                                    .ml(indent)
+                                    .pl_3()
+                                    .py_2()
+                                    .pr_2()
+                                    .rounded_md()
+                                    .bg(FIELD)
+                                    .border_l(px(3.))
+                                    .border_l_color(BRAND)
+                                    .child(
+                                        text(label)
+                                            .italic()
+                                            .text_size(px(14.5))
+                                            .text_color(INK)
+                                            .selectable(true),
+                                    )
+                                    .into_element(),
+                                Kind::Code => view()
+                                    .my_1()
+                                    .ml(indent)
+                                    .p_3()
+                                    .rounded_xl()
+                                    .bg(CODE_BG)
+                                    .child(
+                                        text(label)
+                                            .text_size(px(13.))
+                                            .font_family("monospace")
+                                            .selectable(true),
+                                    )
+                                    .into_element(),
                             };
-                            Some(line.py_2().ml(px(f32::from(block.indent) * 12.)))
+                            Some(item)
                         })
                     })
                 },
@@ -403,7 +581,18 @@ pub fn notices(b: Bridge) -> AnyElement {
             .or_else(|| b.read(D::NOTICE, |s| Some((s.notice.clone()?, s.notice_error))))
     });
     effect(move || {
-        let Some(value) = notice.get() else { return };
+        let Some(value) = notice.get() else {
+            let dismissed = manager.with(|m| !m.dismiss_all(Instant::now()).is_empty());
+            if dismissed {
+                rev.update(|r| *r += 1);
+                spawn(async move {
+                    timer_until(Instant::now() + motion.exit_duration).await;
+                    manager.with(|m| m.advance(Instant::now(), false));
+                    rev.update(|r| *r += 1);
+                });
+            }
+            return;
+        };
         let timeout = Duration::from_secs(4);
         manager.with(|m| {
             m.push(

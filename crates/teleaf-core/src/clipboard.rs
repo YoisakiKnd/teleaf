@@ -14,9 +14,18 @@ pub struct State {
     busy: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     completed: std::collections::VecDeque<(i64, i64)>,
+    failed_sends: std::collections::VecDeque<(i64, i64, i64)>,
     submitted: Vec<Upload>,
+    sent: std::collections::VecDeque<SentSource>,
     upload_id: u64,
 }
+struct SentSource {
+    chat: i64,
+    message: i64,
+    file: i32,
+    source: Arc<TemporaryImage>,
+}
+
 struct Upload {
     tag: String,
     chat: i64,
@@ -76,11 +85,22 @@ impl State {
         }
     }
     pub fn budget(&self, queue: &[Arc<TemporaryImage>]) -> (u64, usize) {
+        self.budget_with(queue.iter())
+    }
+
+    pub(crate) fn budget_with<'a>(
+        &'a self,
+        queue: impl Iterator<Item = &'a Arc<TemporaryImage>>,
+    ) -> (u64, usize) {
+        // Until acknowledgement the retry picker and upload may share a source.
+        let mut seen = std::collections::HashSet::new();
         let files = self
             .submitted
             .iter()
             .flat_map(|upload| &upload.files)
-            .chain(queue);
+            .chain(self.sent.iter().map(|s| &s.source))
+            .chain(queue)
+            .filter(|image| seen.insert(Arc::as_ptr(image)));
         crate::staging::remaining_budget(files.map(Arc::as_ref))
     }
 
@@ -103,17 +123,112 @@ impl State {
         });
     }
 
+    pub(crate) fn clear_sent(&mut self) {
+        self.sent.clear();
+    }
+
+    // TDLib can keep the upload's original local path even after it has a
+    // remote file ID. Lease only our own submitted files still referenced by
+    // the final message. No pixel copies, and never adopt an arbitrary path.
+    fn keep_sent(&mut self, message: &serde_json::Value) {
+        let (Some(chat), Some(id)) = (message["chat_id"].as_i64(), message["id"].as_i64()) else {
+            return;
+        };
+        let content = &message["content"];
+        if !message["sending_state"].is_null()
+            || !message["self_destruct_type"].is_null()
+            || content["is_secret"] == true
+            || message["is_outgoing"] != true
+        {
+            return;
+        }
+        let Some(media) = crate::store::media_ref(content) else {
+            return;
+        };
+        for (file, location) in [(media.file_id, media.path.as_deref()), media.detail_file()] {
+            let Some(path) = location else {
+                continue;
+            };
+            if file <= 0
+                || self
+                    .sent
+                    .iter()
+                    .any(|s| (s.chat, s.message, s.file) == (chat, id, file))
+            {
+                continue;
+            }
+            let Some(source) = self
+                .submitted
+                .iter()
+                .filter(|u| u.chat == 0 || u.chat == chat)
+                .flat_map(|u| &u.files)
+                .chain(self.sent.iter().map(|s| &s.source))
+                .find(|source| source.matches_path(path))
+            else {
+                continue;
+            };
+            self.sent.push_back(SentSource {
+                chat,
+                message: id,
+                file,
+                source: source.clone(),
+            });
+        }
+        while self.sent.len() > 16
+            || self.sent.iter().map(|s| s.source.bytes).sum::<u64>() > 32 * 1024 * 1024
+        {
+            self.sent.pop_front();
+        }
+    }
+
+    fn refresh_sent(&mut self, value: &serde_json::Value) {
+        match value["@type"].as_str() {
+            Some("updateFile" | "file") => {
+                let file = value.get("file").unwrap_or(value);
+                if file["local"]["is_downloading_completed"] == true
+                    && let Some(path) = file["local"]["path"].as_str().filter(|p| !p.is_empty())
+                {
+                    self.sent
+                        .retain(|s| file["id"] != s.file || s.source.matches_path(path));
+                }
+            }
+            Some("updateMessageContent") => {
+                let content = &value["new_content"];
+                let media =
+                    crate::store::media_ref(content).filter(|_| content["is_secret"] != true);
+                self.sent.retain(|s| {
+                    value["chat_id"] != s.chat
+                        || value["message_id"] != s.message
+                        || media.as_ref().is_some_and(|m| {
+                            [(m.file_id, m.path.as_deref()), m.detail_file()]
+                                .iter()
+                                .any(|(id, path)| {
+                                    *id == s.file && path.is_some_and(|p| s.source.matches_path(p))
+                                })
+                        })
+                });
+            }
+            _ => {}
+        }
+    }
+
     pub fn observe_upload(&mut self, value: &serde_json::Value) {
         let kind = value["@type"].as_str();
+        if !self.sent.is_empty() {
+            self.refresh_sent(value);
+        }
         if let Some(tag) = value["@extra"].as_str()
             && let Some(index) = self.submitted.iter().position(|upload| upload.tag == tag)
         {
-            let upload = &mut self.submitted[index];
             let messages: &[serde_json::Value] = match kind {
                 Some("message") => std::slice::from_ref(value),
                 Some("messages") => value["messages"].as_array().map_or(&[], Vec::as_slice),
                 _ => &[],
             };
+            for message in messages {
+                self.keep_sent(message);
+            }
+            let upload = &mut self.submitted[index];
             for message in messages {
                 if matches!(
                     message["sending_state"]["@type"].as_str(),
@@ -124,11 +239,24 @@ impl State {
                     if self.completed.contains(&(chat, id)) {
                         continue;
                     }
+                    let (id, failed) = if let Some(pos) = self
+                        .failed_sends
+                        .iter()
+                        .position(|(c, old, _)| *c == chat && *old == id)
+                    {
+                        let (_, _, new) = self.failed_sends.remove(pos).unwrap();
+                        (new, true)
+                    } else {
+                        (
+                            id,
+                            message["sending_state"]["@type"] == "messageSendingStateFailed",
+                        )
+                    };
+                    if self.completed.contains(&(chat, id)) {
+                        continue;
+                    }
                     upload.chat = chat;
-                    upload.pending.push((
-                        id,
-                        message["sending_state"]["@type"] == "messageSendingStateFailed",
-                    ));
+                    upload.pending.push((id, failed));
                 }
             }
             if upload.pending.is_empty() {
@@ -140,32 +268,41 @@ impl State {
                 value["message"]["chat_id"].as_i64(),
                 value["old_message_id"].as_i64(),
             )
-            && let Some(index) = self
+        {
+            let new = value["message"]["id"].as_i64().unwrap_or(old);
+            if let Some(index) = self
                 .submitted
                 .iter()
                 .position(|u| u.chat == chat && u.pending.iter().any(|(id, _)| *id == old))
-        {
-            let mut upload = self.submitted.remove(index);
-            let new = value["message"]["id"].as_i64().unwrap_or(old);
-            for pending in &mut upload.pending {
-                if pending.0 == old {
-                    *pending = (new, true);
+            {
+                let mut upload = self.submitted.remove(index);
+                for pending in &mut upload.pending {
+                    if pending.0 == old {
+                        *pending = (new, true);
+                    }
                 }
+                self.submitted.push(upload);
+                self.prune_failed();
+            } else {
+                if self.failed_sends.len() >= 256 {
+                    self.failed_sends.pop_front();
+                }
+                self.failed_sends.push_back((chat, old, new));
             }
-            self.submitted.push(upload);
-            self.prune_failed();
         } else if kind == Some("updateMessageSendSucceeded")
             && let (Some(chat), Some(id)) = (
                 value["message"]["chat_id"].as_i64(),
                 value["old_message_id"].as_i64(),
             )
         {
+            self.keep_sent(&value["message"]);
             self.complete(chat, id);
         } else if kind == Some("updateDeleteMessages")
             && let (Some(chat), Some(ids)) =
                 (value["chat_id"].as_i64(), value["message_ids"].as_array())
         {
             for id in ids.iter().filter_map(|v| v.as_i64()) {
+                self.sent.retain(|s| (s.chat, s.message) != (chat, id));
                 self.complete(chat, id);
             }
         }
@@ -216,6 +353,73 @@ pub(crate) fn test_image() -> TemporaryImage {
 mod tests {
     use super::*;
     use crate::staging::stage_image;
+    fn document(id: i64, path: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({"@type":"message","chat_id":7,"id":id,"is_outgoing":true,"content":{"@type":"messageDocument","document":{"document":{"id":id,"local":{"is_downloading_completed":true,"path":path}}}}})
+    }
+
+    #[test]
+    fn sent_sources_handle_early_album_success_retry_and_path_replacement() {
+        use serde_json::json;
+        let mut state = State::default();
+        let a = test_image();
+        let b = test_image();
+        let (first, second) = (a.path.clone(), b.path.clone());
+        let bytes = a.bytes + b.bytes;
+        state.submitted("album".into(), vec![Arc::new(a), Arc::new(b)]);
+        let sent = document(11, &first.canonicalize().unwrap());
+        assert!(
+            state.submitted[0].files[0]
+                .matches_path(first.canonicalize().unwrap().to_str().unwrap())
+        );
+        state.observe_upload(
+            &json!({"@type":"updateMessageSendSucceeded","old_message_id":1,"message":sent}),
+        );
+        state.observe_upload(&json!({"@type":"messages","@extra":"album","messages":[{"chat_id":7,"id":1,"sending_state":{"@type":"messageSendingStatePending"}},{"chat_id":7,"id":2,"sending_state":{"@type":"messageSendingStatePending"}}]}));
+        assert_eq!(state.budget(&[]).0, crate::staging::MAX_BYTES - bytes);
+        state.observe_upload(&json!({"@type":"updateMessageSendFailed","old_message_id":2,"message":{"id":3,"chat_id":7}}));
+        assert!(first.exists() && second.exists());
+        state.observe_upload(&json!({"@type":"updateMessageSendSucceeded","old_message_id":3,"message":document(12,&second)}));
+        assert!(state.submitted.is_empty());
+        state.observe_upload(&json!({"@type":"updateMessageContent","chat_id":7,"message_id":11,"new_content":sent["content"]}));
+        state.observe_upload(
+            &json!({"@type":"updateDeleteMessages","chat_id":8,"message_ids":[11,12]}),
+        );
+        assert!(first.exists() && second.exists());
+        state.observe_upload(&json!({"@type":"updateFile","file":{"id":11,"local":{"is_downloading_completed":true,"path":"tdlib/copy"}}}));
+        assert!(!first.exists() && second.exists());
+        state.clear_sent();
+        assert!(!second.exists());
+    }
+
+    #[test]
+    fn sent_sources_are_bounded_and_never_adopt_unrelated_or_secret_files() {
+        let mut state = State::default();
+        let mut paths = vec![];
+        let other = test_image();
+        for id in 1..=102 {
+            let mut image = test_image();
+            image.bytes = if id <= 50 { 1 } else { 8 * 1024 * 1024 };
+            let path = image.path.clone();
+            let mut message = document(id, if id == 101 { &other.path } else { &path });
+            if id == 102 {
+                message["self_destruct_type"] =
+                    serde_json::json!({"@type":"messageSelfDestructTypeImmediately"});
+            }
+            message["@extra"] = "sent".into();
+            state.submitted("sent".into(), vec![Arc::new(image)]);
+            state.observe_upload(&message);
+            if id == 50 {
+                assert_eq!(state.sent.len(), 16);
+            }
+            paths.push(path);
+        }
+        assert_eq!(paths.iter().filter(|p| p.exists()).count(), 4);
+        assert!(paths[96..100].iter().all(|p| p.exists()));
+        drop(state);
+        assert!(paths.iter().all(|p| !p.exists()));
+        assert!(other.path.exists());
+    }
+
     #[test]
     fn retry_and_early_album_completion_keep_only_live_files() {
         use serde_json::json;
@@ -270,5 +474,31 @@ mod tests {
         assert!(!path.exists());
         assert!(stage_image(20_000, 20_000, &[]).is_err());
         assert!(stage_image(2, 1, &[0; 4]).is_err());
+    }
+
+    #[test]
+    fn early_send_failed_before_extra_response_remaps_and_releases_on_delete() {
+        use serde_json::json;
+        let mut state = State::default();
+        let image = test_image();
+        let path = image.path.clone();
+        state.submitted("early-fail".into(), vec![Arc::new(image)]);
+        state.observe_upload(&json!({
+            "@type": "updateMessageSendFailed",
+            "old_message_id": 10,
+            "message": {"chat_id": 7, "id": 11}
+        }));
+        state.observe_upload(&json!({
+            "@type": "message",
+            "@extra": "early-fail",
+            "chat_id": 7,
+            "id": 10,
+            "sending_state": {"@type": "messageSendingStatePending"}
+        }));
+        assert!(path.exists());
+        state.observe_upload(
+            &json!({"@type": "updateDeleteMessages", "chat_id": 7, "message_ids": [11]}),
+        );
+        assert!(!path.exists());
     }
 }

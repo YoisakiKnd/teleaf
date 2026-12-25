@@ -14,7 +14,8 @@ impl CoreDelta {
     pub const NOTICE: Self = Self(1 << 9);
     pub const SETTINGS: Self = Self(1 << 10);
     pub const AVATARS: Self = Self(1 << 11);
-    pub const ALL: Self = Self((1 << 12) - 1);
+    pub const FILES: Self = Self(1 << 12);
+    pub const ALL: Self = Self((1 << 13) - 1);
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }

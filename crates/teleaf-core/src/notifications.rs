@@ -120,16 +120,14 @@ impl State {
     }
 
     pub fn update(&mut self, update: &Value, store: &Store, ready: bool) {
-        if let Some(server) = (if update["@type"] == "updateOption" && update["name"] == "unix_time"
-        {
-            update["value"]["value"].as_i64()
+        let server = if update["@type"] == "updateOption" && update["name"] == "unix_time" {
+            crate::store::integer(update.pointer("/value/value"))
         } else if update["@extra"] == "notification-clock" {
-            update["value"].as_i64()
+            crate::store::integer(update.get("value"))
         } else {
-            None
-        })
-        .filter(|t| *t > 0)
-        {
+            0
+        };
+        if server > 0 {
             self.clock_offset = server.saturating_sub(timestamp());
         }
         if ready {
@@ -366,7 +364,7 @@ fn clean(text: &str, limit: usize) -> String {
     normalized.graphemes(true).take(limit).collect()
 }
 
-fn masked_formatted_text(value: &Value, limit: usize) -> String {
+pub(crate) fn masked_formatted_text(value: &Value, limit: usize) -> String {
     let raw = value["text"].as_str().unwrap_or_default();
     if raw.is_empty() {
         return String::new();
@@ -378,7 +376,7 @@ fn masked_formatted_text(value: &Value, limit: usize) -> String {
     for entity in entities
         .iter()
         .filter(|e| e["type"]["@type"] == "textEntityTypeSpoiler")
-        .take(64)
+        .take(256)
     {
         let offset = entity["offset"].as_u64().unwrap_or(0) as usize;
         let len = entity["length"].as_u64().unwrap_or(0) as usize;
@@ -1000,5 +998,34 @@ mod tests {
             })),
             "[转发] 公告"
         );
+    }
+
+    #[test]
+    fn unix_time_option_accepts_tdlib_string_int64() {
+        let store = Store::default();
+        let mut state = State::default();
+        let skewed = timestamp() + 600;
+        state.update(
+            &json!({
+                "@type": "updateOption",
+                "name": "unix_time",
+                "value": {"@type": "optionValueInteger", "value": skewed.to_string()}
+            }),
+            &store,
+            false,
+        );
+        assert!((state.clock_offset - 600).abs() <= 2);
+
+        let skewed2 = timestamp() - 480;
+        state.update(
+            &json!({
+                "@type": "optionValueInteger",
+                "@extra": "notification-clock",
+                "value": skewed2.to_string()
+            }),
+            &store,
+            false,
+        );
+        assert!((state.clock_offset + 480).abs() <= 2);
     }
 }

@@ -71,6 +71,7 @@ pub struct State {
     setup_error: Option<String>,
     worker: Option<Sender>,
     errors: Option<std::sync::mpsc::Receiver<String>>,
+    wake: Option<std::sync::Arc<dyn teleaf_core::WakeHandle>>,
     account: String,
     #[cfg(target_os = "linux")]
     history: std::sync::Arc<std::sync::Mutex<native::History>>,
@@ -97,6 +98,7 @@ impl Default for State {
             terminal_queue: VecDeque::new(),
             worker: None,
             errors: None,
+            wake: None,
             #[cfg(target_os = "linux")]
             history: Default::default(),
             account: {
@@ -110,6 +112,12 @@ impl Default for State {
 }
 
 impl State {
+    pub fn with_waker(wake: std::sync::Arc<dyn teleaf_core::WakeHandle>) -> Self {
+        Self {
+            wake: Some(wake),
+            ..Self::default()
+        }
+    }
     pub fn policy(&self) -> Policy {
         Policy::new(
             self.enabled,
@@ -156,6 +164,7 @@ impl State {
         let (sender, receiver) = channel(self.backend.replaces_by_chat());
         let (errors, error_receiver) = mpsc::sync_channel(1);
         let thread_errors = errors.clone();
+        let thread_wake = self.wake.clone();
         let account = self.account.clone();
         let hook = if let Backend::Hook(argv) = &self.backend {
             Some(argv.clone())
@@ -188,10 +197,16 @@ impl State {
                 };
                 if let Err(error) = result {
                     let _ = thread_errors.try_send(format!("桌面通知不可用：{error}"));
+                    if let Some(wake) = &thread_wake {
+                        wake.wake();
+                    }
                 }
             })
         {
             let _ = errors.try_send(format!("无法启动通知线程：{error}"));
+            if let Some(wake) = &self.wake {
+                wake.wake();
+            }
             self.errors = Some(error_receiver);
             return;
         }

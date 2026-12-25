@@ -272,6 +272,47 @@ impl Config {
         )
     }
 
+    /// Separate recovery material from TDLib's database key. Both the
+    /// authenticated owner and the login session are part of the context.
+    #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
+    pub(crate) fn recovery_storage(&self, owner: i64) -> (PathBuf, ring::aead::LessSafeKey) {
+        use ring::{aead, hkdf};
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"teleaf/draft-recovery/v1");
+        let secret = salt.extract(self.database_key.as_bytes());
+        let id = owner.to_le_bytes();
+        let info = [
+            id.as_slice(),
+            self.session.as_deref().unwrap_or_default().as_bytes(),
+        ];
+        let key = secret
+            .expand(&info, &aead::CHACHA20_POLY1305)
+            .expect("fixed AEAD key length");
+        (
+            self.session_directory()
+                .join(format!("teleaf-drafts-{owner}.bin")),
+            aead::LessSafeKey::new(key.into()),
+        )
+    }
+
+    // Logout may arrive before getMe, or after a damaged backup failed to
+    // authenticate. Purge only Teleaf's files in this TDLib login directory.
+    #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
+    pub(crate) fn clear_recovery_storage(&self) -> std::io::Result<()> {
+        for entry in fs::read_dir(self.session_directory())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some((owner, "bin" | "tmp")) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("teleaf-drafts-"))
+                .and_then(|s| s.split_once('.'))
+                && owner.parse::<i64>().is_ok_and(|id| id > 0)
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn tdlib_parameters(&self, legacy: bool) -> Result<Value, String> {
         let directory = self.session_directory();
         let database_dir = directory.join("tdlib");
@@ -433,6 +474,7 @@ pub struct Preferences {
     pub mouse_enabled: Option<bool>,
     pub notifications_enabled: Option<bool>,
     pub download_dir: Option<String>,
+    pub parallel_downloads: Option<u8>,
 }
 impl Preferences {
     pub fn load() -> Self {
@@ -460,6 +502,10 @@ impl Preferences {
             hide_notification_body: v["hide_notification_body"].as_bool(),
             mouse_enabled: v["mouse_enabled"].as_bool(),
             notifications_enabled: v["notifications_enabled"].as_bool(),
+            parallel_downloads: v["parallel_downloads"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| matches!(n, 1 | 3 | 6)),
             download_dir: v["download_dir"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -500,6 +546,9 @@ impl Preferences {
         if let Some(value) = &self.download_dir {
             v["download_dir"] = json!(value);
         }
+        if let Some(value) = self.parallel_downloads {
+            v["parallel_downloads"] = json!(value);
+        }
         write_settings(dir, &v)
     }
 }
@@ -514,6 +563,15 @@ fn write_settings(dir: &Path, settings: &Value) -> Result<(), String> {
     let mut random = [0; 16];
     getrandom::getrandom(&mut random).map_err(|e| e.to_string())?;
     let temporary = dir.join(format!("config-{:032x}.tmp", u128::from_ne_bytes(random)));
+    write_private_file(&path, &temporary, bytes.as_bytes())
+        .map_err(|e| format!("无法保存配置 {}：{e}", path.display()))
+}
+
+pub(crate) fn write_private_file(
+    path: &Path,
+    temporary: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -521,18 +579,14 @@ fn write_settings(dir: &Path, settings: &Value) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|e| format!("无法创建临时配置：{e}"))?;
-    let result = file
-        .write_all(bytes.as_bytes())
-        .and_then(|_| file.sync_all());
+    let mut file = options.open(temporary)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
-    let result = result.and_then(|_| fs::rename(&temporary, &path));
+    let result = result.and_then(|_| fs::rename(temporary, path));
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(temporary);
     }
-    result.map_err(|e| format!("无法保存配置 {}：{e}", path.display()))
+    result
 }
 fn read_settings(data_dir: &Path) -> Result<Value, String> {
     let path = data_dir.join("config.json");
@@ -591,6 +645,7 @@ mod tests {
             window_pinned: Some(false),
             sidebar_auto_split: Some(false),
             sidebar_share: Some(300),
+            parallel_downloads: Some(6),
             ..Default::default()
         }
         .save(&dir)
@@ -610,6 +665,7 @@ mod tests {
         assert_eq!(p.window_pinned, Some(false));
         assert_eq!(p.sidebar_auto_split, Some(false));
         assert_eq!(p.sidebar_share, Some(300));
+        assert_eq!(p.parallel_downloads, Some(6));
         assert_eq!(p.chat_wallpaper, Some(false));
         assert_eq!(p.message_scale, Some(120));
         assert_eq!(p.hide_notification_body, Some(true));

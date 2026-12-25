@@ -2,6 +2,7 @@ use super::*;
 use teleaf_core::{InputMode, QUICK_REACTIONS, parity::ReactionChoice};
 
 pub fn batch_bar(b: Bridge, selecting: Signal<bool>) -> View {
+    let empty = computed(move || b.read(D::TIMELINE | D::OVERLAY, |s| s.multi_select.is_empty()));
     row()
         .px_4()
         .py_2()
@@ -29,14 +30,22 @@ pub fn batch_bar(b: Bridge, selecting: Signal<bool>) -> View {
                     ),
                 )
                 .child(view().flex_1())
-                .child(action(b, "复制", Action::MultiCopy))
+                .child(
+                    action(b, "复制", Action::MultiCopy)
+                        .disabled(move || empty.get())
+                        .disabled_style(|s| s.opacity(0.45)),
+                )
                 .child(
                     btn_primary("转发", move || b.action(Action::MultiForward))
-                        .test_id("batch-forward"),
+                        .test_id("batch-forward")
+                        .disabled(move || empty.get())
+                        .disabled_style(|s| s.opacity(0.45)),
                 )
                 .child(
                     btn_danger("删除", move || b.action(Action::MultiDelete))
-                        .test_id("batch-delete"),
+                        .test_id("batch-delete")
+                        .disabled(move || empty.get())
+                        .disabled_style(|s| s.opacity(0.45)),
                 )
                 .child(button("清除", move || {
                     selecting.set(false);
@@ -58,6 +67,34 @@ fn targets<'a>(s: &'a teleaf_core::CoreState, q: &'a str) -> impl Iterator<Item 
 pub fn forward(b: Bridge) -> View {
     let query = signal(String::new());
     let target = signal(None::<i64>);
+    let list_ref = element_ref();
+    let ime = use_context::<Ime>();
+    let key_opts = || KeyOptions {
+        when: nsh_core::keymap::When::Always,
+        ..Default::default()
+    };
+    for (key, step) in [("up", -1isize), ("down", 1)] {
+        on_key_with(key, key_opts(), move |_| {
+            if ime.is_some_and(|ime| ime.0.get_untracked()) {
+                return;
+            }
+            let ids = b.read(D::CHAT_LIST, |s| {
+                query.with(|q| targets(s, q).collect::<Vec<_>>())
+            });
+            if ids.is_empty() {
+                return;
+            }
+            let next = target
+                .get_untracked()
+                .and_then(|cur| ids.iter().position(|&id| id == cur))
+                .map_or_else(
+                    || if step > 0 { 0 } else { ids.len() - 1 },
+                    |i| i.saturating_add_signed(step).min(ids.len() - 1),
+                );
+            target.set(Some(ids[next]));
+            list_ref.scroll_to_index(next as u32, percentage(0.5), px(0.), false);
+        });
+    }
     view()
         .flex_1()
         .gap_2()
@@ -67,7 +104,10 @@ pub fn forward(b: Bridge) -> View {
                 .auto_focus(true)
                 .max_length(128)
                 .test_id("forward-query")
-                .on_change(move |v: &str| query.set(v.trim().to_lowercase()))
+                .on_change(move |v: &str| {
+                    target.set(None);
+                    query.set(v.trim().to_lowercase())
+                })
                 .on_submit(move |_: &str| {
                     let chosen = target
                         .get_untracked()
@@ -147,7 +187,9 @@ pub fn forward(b: Bridge) -> View {
                 },
             )
             .flex_1()
-            .estimated_item_size(px(52.)),
+            .element_ref(&list_ref)
+            .estimated_item_size(px(52.))
+            .empty(note("没有匹配的会话").py_4().self_center()),
         )
         .child(
             row()
@@ -162,10 +204,22 @@ pub fn forward(b: Bridge) -> View {
                         return None;
                     }
                     Some(
-                        btn_primary(format!("确认转发至 {title}"), move || {
-                            b.dispatch(Cmd::ConfirmForwardTo(id));
-                        })
-                        .test_id("forward-confirm"),
+                        row()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                button("转发并前往", move || {
+                                    b.dispatch(Cmd::ForwardAndOpen(id))
+                                })
+                                .test_id("forward-open"),
+                            )
+                            .child(
+                                btn_primary(format!("确认转发至 {title}"), move || {
+                                    b.dispatch(Cmd::ConfirmForwardTo(id));
+                                })
+                                .max_w(px(240.))
+                                .test_id("forward-confirm"),
+                            ),
                     )
                 })),
         )
@@ -202,6 +256,20 @@ pub fn delete(b: Bridge) -> View {
             })
         }))
 }
+fn reaction_tile(label: String, click: impl Fn() + 'static) -> View {
+    view()
+        .w(px(46.))
+        .h(px(46.))
+        .rounded_xl()
+        .bg(FIELD)
+        .hover(|s| s.bg(ACTIVE))
+        .active(|s| s.opacity(0.75))
+        .items_center()
+        .justify_center()
+        .on_press(click)
+        .child(text(label).text_size(px(22.)))
+}
+
 pub fn reactions(b: Bridge) -> Dialog {
     let panel = view()
         .flex_1()
@@ -212,9 +280,9 @@ pub fn reactions(b: Bridge) -> Dialog {
                 let InputMode::React(message_id) = s.input_mode else {
                     return None;
                 };
-                let mut grid = row().flex_wrap();
+                let mut quick = row().flex_wrap().gap_2();
                 for glyph in QUICK_REACTIONS {
-                    grid = grid.child(button(glyph, move || {
+                    quick = quick.child(reaction_tile(glyph.into(), move || {
                         batch(|| {
                             b.dispatch(Cmd::ToggleReaction {
                                 message_id,
@@ -224,6 +292,8 @@ pub fn reactions(b: Bridge) -> Dialog {
                         })
                     }));
                 }
+                let mut more = row().flex_wrap().gap_2();
+                let mut has_more = false;
                 for (i, r) in s.reaction_choices().iter().enumerate() {
                     let label = match r {
                         ReactionChoice::Emoji(glyph)
@@ -236,11 +306,18 @@ pub fn reactions(b: Bridge) -> Dialog {
                             .store
                             .custom_emoji(*id)
                             .map(str::to_owned)
-                            .unwrap_or_else(|| format!("✦ {id}")),
+                            .unwrap_or_else(|| "✦".into()),
                     };
-                    grid = grid.child(action(b, &label, Action::QuickReact(i)));
+                    has_more = true;
+                    more = more.child(reaction_tile(label, move || {
+                        b.action(Action::QuickReact(i))
+                    }));
                 }
-                Some(grid)
+                let mut body = view().gap_3().child(note("常用回应")).child(quick);
+                if has_more {
+                    body = body.child(note("更多可用回应")).child(more);
+                }
+                Some(body)
             })
         })));
     overlays::sheet(b, "表情回应", panel, move || b.action(Action::Cancel))

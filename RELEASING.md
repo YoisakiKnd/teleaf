@@ -294,6 +294,8 @@ teleaf                       # Windows 为 teleaf.exe
 - Linux：Ubuntu 24.04 的 glibc 基线，x64、ARM64；随附非系统依赖并写入 `$ORIGIN`，glibc 和系统加载器由系统提供。不是 musl/Alpine 通用包。
 - Windows 10/11：x64。随附 TDLib 的 DLL 依赖和 MSVC 可再分发运行库；从 DLL 所在目录加载依赖，不要求用户设置 PATH。
 
+Windows 原生桌面包（`--native`）不附带开发文档。用 MSVC dumpbin 递归检查导入表，主程序依赖的运行库放在 `teleaf-nsh.exe` 旁，仅 TDLib 依赖的运行库放在 `tdlib/`。项目及第三方许可证保存在 `tdlib/LICENSES/`。重新打包后应在未安装 VC++ 可再发行组件的 Windows 环境下复测 `--check` 和 `--demo`。
+
 TDLib 上游发布包固定为 tdlib-rs `v1.4.0` 中的 TDLib `1.8.61`，平台和 SHA-256 记录在 `packaging/tdlib.json`。运行库许可证随包附带；项目自己的 `LICENSE` 存在时也会附带。更新 TDLib 时需同时更新版本、平台哈希、运行库依赖及加载测试。
 
 ## 本地打包验证

@@ -62,7 +62,8 @@ pub trait PlatformHost: Send + Sync + 'static {
 }
 
 #[cfg(test)]
-pub(crate) struct TestHost;
+#[derive(Default)]
+pub(crate) struct TestHost(std::sync::Mutex<Option<String>>);
 #[cfg(test)]
 impl PlatformHost for TestHost {
     fn data_dir(&self) -> Result<PathBuf, String> {
@@ -75,9 +76,15 @@ impl PlatformHost for TestHost {
         Ok(())
     }
     fn read_clipboard(&self) -> Result<ClipboardPayload, String> {
-        Err("empty".into())
+        self.0
+            .lock()
+            .unwrap()
+            .clone()
+            .map(ClipboardPayload::Text)
+            .ok_or_else(|| "empty".into())
     }
-    fn write_clipboard_text(&self, _: &str) -> Result<(), String> {
+    fn write_clipboard_text(&self, text: &str) -> Result<(), String> {
+        *self.0.lock().unwrap() = Some(text.to_owned());
         Ok(())
     }
     fn send_notification(&self, _: NotifyCommand) {}

@@ -17,7 +17,7 @@ mod ui;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -133,7 +133,81 @@ impl Drop for TerminalGuard {
     }
 }
 
-struct TuiHost(Arc<Mutex<notifications::State>>);
+struct WakeSignal {
+    notified: Mutex<bool>,
+    condvar: Condvar,
+}
+
+#[derive(Clone)]
+struct TuiWaker(Arc<WakeSignal>);
+
+impl TuiWaker {
+    fn new() -> Self {
+        Self(Arc::new(WakeSignal {
+            notified: Mutex::new(false),
+            condvar: Condvar::new(),
+        }))
+    }
+
+    fn notify(&self) {
+        let mut notified = self.0.notified.lock().unwrap();
+        if !*notified {
+            *notified = true;
+            self.0.condvar.notify_one();
+        }
+    }
+
+    fn clear(&self) {
+        *self.0.notified.lock().unwrap() = false;
+    }
+
+    /// Block until `notify()` is called or `deadline` expires (`None` sleeps
+    /// indefinitely with zero polling).
+    fn wait(&self, deadline: Option<Instant>) {
+        let mut notified = self.0.notified.lock().unwrap();
+        while !*notified {
+            match deadline {
+                Some(at) => {
+                    let remaining = at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (guard, timeout) =
+                        self.0.condvar.wait_timeout(notified, remaining).unwrap();
+                    notified = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                None => {
+                    notified = self.0.condvar.wait(notified).unwrap();
+                }
+            }
+        }
+        *notified = false;
+    }
+}
+
+impl host::WakeHandle for TuiWaker {
+    fn wake(&self) {
+        self.notify();
+    }
+}
+
+impl std::task::Wake for TuiWaker {
+    fn wake(self: Arc<Self>) {
+        self.notify();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notify();
+    }
+}
+
+struct TuiHost {
+    notifications: Arc<Mutex<notifications::State>>,
+    waker: Arc<TuiWaker>,
+}
 impl PlatformHost for TuiHost {
     fn data_dir(&self) -> Result<std::path::PathBuf, String> {
         config::Config::data_dir()
@@ -157,10 +231,10 @@ impl PlatformHost for TuiHost {
         interaction::copy(text)
     }
     fn send_notification(&self, cmd: host::NotifyCommand) {
-        self.0.lock().unwrap().dispatch(cmd);
+        self.notifications.lock().unwrap().dispatch(cmd);
     }
     fn waker(&self) -> Arc<dyn host::WakeHandle> {
-        Arc::new(host::NoopWaker)
+        self.waker.clone()
     }
 }
 #[derive(Default)]
@@ -220,7 +294,13 @@ impl App {
         let transport = notifications::State::default();
         let policy = transport.policy();
         let notifications_transport = Arc::new(Mutex::new(transport));
-        let mut core = CoreState::new(auth, Arc::new(TuiHost(notifications_transport.clone())));
+        let mut core = CoreState::new(
+            auth,
+            Arc::new(TuiHost {
+                notifications: notifications_transport.clone(),
+                waker: Arc::new(TuiWaker::new()),
+            }),
+        );
         core.notifications = policy;
         Self::from_session(core, media, notifications_transport)
     }
@@ -461,9 +541,7 @@ fn handle_help_key(app: &mut App, code: KeyCode) {
     let page = app.modal_visible.saturating_sub(1).max(1) as u16;
     match code {
         KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('s') | KeyCode::F(1) => {
-            app.show_settings = false;
-            app.show_help = false;
-            app.modal_scroll = 0;
+            app.close_overlays();
         }
         KeyCode::Down | KeyCode::Char('j') => {
             app.modal_scroll = app.modal_scroll.saturating_add(1);
@@ -516,14 +594,15 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
                 }
                 KeyCode::Tab | KeyCode::BackTab => {
                     let reverse = code == KeyCode::BackTab;
+                    let n = actions.len();
                     let index = app
                         .info_focus
                         .and_then(|a| actions.iter().position(|b| *b == a));
                     app.info_focus = Some(
                         actions[match (index, reverse) {
-                            (Some(i), true) => (i + 3) % 4,
-                            (Some(i), false) => (i + 1) % 4,
-                            (None, true) => 3,
+                            (Some(i), true) => (i + n - 1) % n,
+                            (Some(i), false) => (i + 1) % n,
+                            (None, true) => n - 1,
                             (None, false) => 0,
                         }],
                     );
@@ -612,13 +691,14 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
                     }
                 }
                 key => {
-                    if let Some(sw) = &mut app.quick_switcher
-                        && text::edit(&mut sw.query, &mut sw.cursor, key)
-                    {
-                        sw.query.truncate(text::cursor(&sw.query, 128));
-                        sw.cursor = sw.cursor.min(sw.query.len());
-                        sw.selected = 0;
-                        sw.scroll = 0;
+                    if let Some(sw) = &mut app.quick_switcher {
+                        let before = sw.query.clone();
+                        if text::edit(&mut sw.query, &mut sw.cursor, key) && sw.query != before {
+                            sw.query.truncate(text::cursor(&sw.query, 128));
+                            sw.cursor = sw.cursor.min(sw.query.len());
+                            sw.selected = 0;
+                            sw.scroll = 0;
+                        }
                     }
                 }
             }
@@ -661,7 +741,7 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
             let Some(index) = app.action_menu else { return };
             let count = menu::items(app).count();
             match code {
-                KeyCode::Esc => app.action_menu = None,
+                KeyCode::Esc => app.close_overlays(),
                 KeyCode::Up | KeyCode::Char('k') => app.action_menu = Some(index.saturating_sub(1)),
                 KeyCode::Down | KeyCode::Char('j') => {
                     app.action_menu = Some((index + 1).min(count.saturating_sub(1)))
@@ -755,7 +835,7 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
             };
             let len = picker.items.len();
             match code {
-                KeyCode::Esc => app.link_picker = None,
+                KeyCode::Esc => app.close_overlays(),
                 KeyCode::Up | KeyCode::Char('k') => {
                     picker.selected = picker.selected.saturating_sub(1);
                 }
@@ -776,7 +856,7 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
                 .and_then(|id| app.store.chat(id))
                 .map_or(0, |chat| chat.topics.len());
             match code {
-                KeyCode::Esc => app.show_topics = false,
+                KeyCode::Esc => app.close_overlays(),
                 KeyCode::Up | KeyCode::Char('k') => {
                     app.topic_cursor = app.topic_cursor.saturating_sub(1);
                 }
@@ -806,9 +886,7 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
             } else if matches!(code, KeyCode::Char('y') | KeyCode::Enter) {
                 interaction::perform(app, worker, ui::Action::Confirm);
             } else if matches!(code, KeyCode::Esc | KeyCode::Char('n')) {
-                app.confirm_delete = None;
-                app.confirm_delete_many = false;
-                app.cancel_batch();
+                app.close_overlays();
             }
         }
         Forward => match code {
@@ -827,11 +905,13 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
                 );
             }
             key => {
+                let before = app.core.forward.query.clone();
                 if text::edit(
                     &mut app.core.forward.query,
                     &mut app.core.forward.cursor,
                     key,
-                ) {
+                ) && app.core.forward.query != before
+                {
                     app.core
                         .forward
                         .query
@@ -851,7 +931,7 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
             {
                 interaction::perform(app, worker, ui::Action::Confirm);
             } else if code == KeyCode::Esc {
-                app.attachments = None;
+                app.close_overlays();
             } else if let Some(picker) = &mut app.attachments {
                 picker.key(text::edit_key(code));
             }
@@ -906,11 +986,18 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
     app.media.last_error = None;
     app.auth.clear_message();
     if code == KeyCode::Esc && !app.has_overlay() && selection::active(app) {
+        app.cancel_checked_copy();
         app.selection = None;
         return false;
     }
     if let Some(overlay) = app.active_overlay() {
-        if code == KeyCode::Char('q') {
+        let takes_text = matches!(
+            overlay,
+            ActiveOverlay::QuickSwitcher | ActiveOverlay::Forward | ActiveOverlay::Attachments
+        ) || (overlay == ActiveOverlay::Stickers
+            && app.sticker_panel.search_focus)
+            || (overlay == ActiveOverlay::Proxy && app.proxy.form.is_some());
+        if code == KeyCode::Char('q') && !takes_text {
             app.dismiss_overlay();
         } else {
             handle_overlay_key(app, worker, code, overlay);
@@ -1048,7 +1135,7 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
             }
         }
         KeyCode::Esc if !app.multi_select.is_empty() => {
-            app.multi_select.clear();
+            interaction::perform(app, worker, ui::Action::MultiClear);
         }
         KeyCode::Esc if app.show_chat_info => {
             app.show_chat_info = false;
@@ -1205,6 +1292,12 @@ fn handle_editor_shortcut(app: &mut App, code: KeyCode, modifiers: KeyModifiers)
                 sw.scroll = 0;
             }
         }
+        Some(ActiveOverlay::Forward) => {
+            if edit(&mut app.core.forward.query, &mut app.core.forward.cursor, 0) {
+                app.selected_chat = app.filtered_chats().first().copied();
+                app.reveal_chat = true;
+            }
+        }
         Some(ActiveOverlay::Attachments) => {
             let picker = app.attachments.as_mut().unwrap();
             if picker.preparing.is_none() {
@@ -1333,31 +1426,70 @@ impl PathBurst {
         self.ready.push_back(event);
     }
 
-    fn next(&mut self, timeout: Duration, eligible: bool) -> io::Result<Option<Event>> {
+    fn deadline(&self) -> Option<Instant> {
+        self.last.map(|t| t + Duration::from_millis(35))
+    }
+
+    fn poll_event(
+        &mut self,
+        stream: &mut event::EventStream,
+        cx: &mut std::task::Context<'_>,
+        eligible: bool,
+    ) -> io::Result<Option<Event>> {
+        use futures_core::Stream;
+        use std::pin::Pin;
+        use std::task::Poll;
+
         if let Some(event) = self.ready.pop_front() {
             return Ok(Some(event));
         }
-        let wait = self
-            .last
-            .map(|last| Duration::from_millis(35).saturating_sub(last.elapsed()));
-        let queued = self.last.is_some() && event::poll(Duration::ZERO)?;
-        if queued || event::poll(wait.map_or(timeout, |w| w.min(timeout)))? {
-            self.push(event::read()?, Instant::now(), queued, eligible);
-            // Drain queued characters together without running a full UI cycle per byte.
-            for _ in 1..64 {
-                if !self.ready.is_empty() || self.last.is_none() || !event::poll(Duration::ZERO)? {
-                    break;
+        let mut drained = false;
+        for _ in 0..64 {
+            match Pin::new(&mut *stream).poll_next(cx) {
+                Poll::Ready(Some(Ok(ev))) => {
+                    self.push(ev, Instant::now(), drained, eligible);
+                    drained = true;
+                    if !self.ready.is_empty() || self.last.is_none() {
+                        break;
+                    }
                 }
-                self.push(event::read()?, Instant::now(), true, eligible);
+                Poll::Ready(Some(Err(err))) => return Err(err),
+                Poll::Ready(None) | Poll::Pending => break,
             }
-        } else if self
-            .last
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(35))
+        }
+        if !drained
+            && self
+                .last
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(35))
         {
             self.settle(eligible);
         }
         Ok(self.ready.pop_front())
     }
+}
+
+fn next_deadline(
+    app: &App,
+    dirty: bool,
+    last_draw: Option<Instant>,
+    burst_deadline: Option<Instant>,
+) -> Option<Instant> {
+    let frame_deadline = if dirty || interaction::needs_tick(app) {
+        Some(last_draw.map_or_else(Instant::now, |t| t + Duration::from_millis(33)))
+    } else {
+        None
+    };
+    [
+        frame_deadline,
+        burst_deadline,
+        app.next_sync_deadline(!dirty),
+        app.presence_deadline,
+        app.media.animation_deadline(),
+        app.media.idle_deadline(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 #[test]
@@ -1385,13 +1517,19 @@ fn burst_preserves_slash_and_converts_dropped_file_with_enter() {
 }
 
 fn run(demo: bool) -> io::Result<()> {
-    let transport = Arc::new(Mutex::new(notifications::State::default()));
-    let host = Arc::new(TuiHost(transport.clone()));
+    let waker = Arc::new(TuiWaker::new());
+    let transport = Arc::new(Mutex::new(notifications::State::with_waker(waker.clone())));
+    let host = Arc::new(TuiHost {
+        notifications: transport.clone(),
+        waker: waker.clone(),
+    });
     let (mut core, _session, mut worker) =
         CoreState::start_session(demo, host).map_err(io::Error::other)?;
+    let hide_body = core.notifications.hide_body;
     core.notifications = transport.lock().unwrap().policy();
+    core.notifications.hide_body = hide_body;
     let mut terminal = TerminalGuard::new()?;
-    let mut app = App::from_session(core, MediaManager::new(), transport);
+    let mut app = App::from_session(core, MediaManager::with_waker(waker.clone()), transport);
     if !demo {
         app.mouse_enabled = config::Preferences::load().mouse_enabled.unwrap_or(true);
     }
@@ -1400,19 +1538,26 @@ fn run(demo: bool) -> io::Result<()> {
     if app.mouse_enabled {
         let _ = enable_mouse_capture(terminal.terminal.backend_mut());
     }
+    // Start EventStream only after startup stdio graphics queries complete.
+    let mut event_stream = event::EventStream::new();
+    let std_waker = std::task::Waker::from(waker.clone());
+    let mut cx = std::task::Context::from_waker(&std_waker);
     let mut dirty = true;
     let mut capture = true;
     let mut last_draw = None::<Instant>;
     let mut burst = PathBurst::default();
 
     'running: loop {
+        waker.clear();
         if dirty {
             app.observe_draft(Instant::now());
         }
         dirty |= !app.core.service(&worker, Instant::now(), true).is_empty();
         app.sync_layout();
         app.media.prune_idle(Instant::now());
-        dirty |= app.media.poll();
+        dirty |= app
+            .media
+            .poll_with_missing(|id, path| app.core.recover_missing_image(&worker, id, path));
         dirty |= app.media.poll_animations(Instant::now());
         let error = app.notifications_transport.lock().unwrap().poll_error();
         if let Some(error) = error {
@@ -1427,10 +1572,20 @@ fn run(demo: bool) -> io::Result<()> {
             dirty = true;
         }
         if app.core.restart_if_needed(&mut worker, Instant::now()) {
-            let transport = Arc::new(Mutex::new(notifications::State::default()));
-            app.core.host = Arc::new(TuiHost(transport.clone()));
+            let transport = Arc::new(Mutex::new(notifications::State::with_waker(waker.clone())));
+            let hide_body = app.core.notifications.hide_body;
+            app.core.host = Arc::new(TuiHost {
+                notifications: transport.clone(),
+                waker: waker.clone(),
+            });
             app.core.notifications = transport.lock().unwrap().policy();
-            app = App::from_session(app.core, MediaManager::new(), transport);
+            app.core.notifications.hide_body = hide_body;
+            let picker = app.media.picker_clone();
+            app = App::from_session(
+                app.core,
+                MediaManager::from_picker_with_waker(picker, Some(waker.clone())),
+                transport,
+            );
             app.mouse_enabled = capture;
             dirty = true;
         }
@@ -1463,26 +1618,11 @@ fn run(demo: bool) -> io::Result<()> {
         if !dirty {
             dirty |= app.report_viewport(&worker, Instant::now());
         }
-        let timeout = if dirty || app.drag.is_some() {
-            Duration::from_millis(10)
-        } else {
-            Duration::from_millis(100)
-        };
-        let timeout = app
-            .next_sync_deadline(!dirty)
-            .into_iter()
-            .chain(app.presence_deadline)
-            .chain(app.media.animation_deadline())
-            .min()
-            .map_or(timeout, |deadline| {
-                timeout.min(deadline.saturating_duration_since(Instant::now()))
-            });
-        for i in 0..64 {
-            let Some(event) = burst.next(
-                if i == 0 { timeout } else { Duration::ZERO },
-                accepts_drop(&app),
-            )?
+        let mut stream_pending = false;
+        for _ in 0..64 {
+            let Some(event) = burst.poll_event(&mut event_stream, &mut cx, accepts_drop(&app))?
             else {
+                stream_pending = true;
                 break;
             };
             match event {
@@ -1499,7 +1639,11 @@ fn run(demo: bool) -> io::Result<()> {
                     {
                         continue;
                     }
-                    if !bare && matches!(key.code, KeyCode::F(_) | KeyCode::Esc) {
+                    let discard_backup = key.code == KeyCode::F(12)
+                        && key.modifiers == KeyModifiers::CONTROL
+                        && key.kind == KeyEventKind::Press;
+                    if !bare && !discard_backup && matches!(key.code, KeyCode::F(_) | KeyCode::Esc)
+                    {
                         continue;
                     }
                     if key.code == KeyCode::Esc {
@@ -1533,7 +1677,17 @@ fn run(demo: bool) -> io::Result<()> {
                     {
                         continue;
                     }
-                    if key.code == KeyCode::F(2) {
+                    if key.code == KeyCode::F(12)
+                        && app.auth.state == "authorizationStateReady"
+                        && !app.has_overlay()
+                    {
+                        let action = if discard_backup {
+                            ui::Action::DiscardRecovery
+                        } else {
+                            ui::Action::RecoverDraft
+                        };
+                        interaction::perform(&mut app, &worker, action);
+                    } else if key.code == KeyCode::F(2) {
                         let url = if app.auth.setup.is_some() || app.show_settings {
                             "https://my.telegram.org/apps"
                         } else {
@@ -1600,9 +1754,14 @@ fn run(demo: bool) -> io::Result<()> {
                                 KeyCode::Char('k') => ui::Action::QuickSwitch,
                                 KeyCode::Char('o') => ui::Action::File,
                                 KeyCode::Char('f')
-                                    if app.composer_focus
-                                        && app.input_mode == InputMode::Search =>
+                                    if (app.composer_focus
+                                        && app.input_mode == InputMode::Search)
+                                        || app.show_search =>
                                 {
+                                    if !(app.composer_focus && app.input_mode == InputMode::Search)
+                                    {
+                                        interaction::perform(&mut app, &worker, ui::Action::Search);
+                                    }
                                     ui::Action::CycleMediaFilter
                                 }
                                 _ => continue,
@@ -1653,19 +1812,26 @@ fn run(demo: bool) -> io::Result<()> {
                 _ => {}
             }
         }
+        if stream_pending {
+            let deadline = next_deadline(&app, dirty, last_draw, burst.deadline());
+            waker.wait(deadline);
+        }
     }
 
+    drop(event_stream);
     app.finish_session(&worker, Instant::now());
     worker.shutdown();
     Ok(())
 }
 
 fn open_url(url: &str) -> Result<(), String> {
-    if !(text::web_url(url)
-        || url.strip_prefix("tg://").is_some_and(|s| {
-            !s.is_empty() && !s.contains(|c: char| c.is_control() || c.is_whitespace())
-        }))
-    {
+    let valid_scheme = ["tg://", "mailto:", "tel:"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            && url.len() > scheme.len()
+            && !url.contains(|c: char| c.is_control() || c.is_whitespace())
+    });
+    if !(text::web_url(url) || valid_scheme) {
         return Err("链接地址无效".into());
     }
     launch_external(url).map_err(|error| format!("无法打开浏览器：{error}"))
@@ -1768,6 +1934,12 @@ mod interaction_tests {
             path: Some(source.to_string_lossy().into_owned()),
             detail: None,
         });
+        for permission in [None, Some(false)] {
+            app.store.messages[1].info.extras_mut().can_save = permission;
+            app.save_selected_file();
+            assert!(app.notice_error && !downloads.join("media.jpg").exists());
+        }
+        app.store.messages[1].info.extras_mut().can_save = Some(true);
         app.save_selected_file();
         assert_eq!(
             std::fs::read(downloads.join("media.jpg")).unwrap(),
@@ -2057,7 +2229,7 @@ mod interaction_tests {
                 file_id: 77,
                 path: Some(gif_path.clone()),
                 size: 1024,
-                is_gif: true,
+                builtin_animation: true,
             }),
         });
         let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
@@ -2088,7 +2260,7 @@ mod interaction_tests {
                         file_id: 81,
                         path: Some(gif_path),
                         size: 1024,
-                        is_gif: true,
+                        builtin_animation: true,
                     }),
                 },
             },
@@ -2249,5 +2421,151 @@ mod interaction_tests {
         assert!(app.draft.is_empty());
         assert!(app.attachments.is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn text_overlays_accept_q_and_chat_info_tabs_through_all_actions() {
+        let mut app = ui::tests::fixture();
+        let (worker, _requests) = TdWorker::test_pair();
+        // QuickSwitcher must type 'q' instead of dismissing the overlay.
+        app.quick_switcher = Some(QuickSwitcher::default());
+        handle_ready_key(&mut app, &worker, KeyCode::Char('q'));
+        assert_eq!(
+            app.quick_switcher.as_ref().map(|sw| sw.query.as_str()),
+            Some("q")
+        );
+        // Cursor Left/Right in QuickSwitcher must not reset selection.
+        app.quick_switcher.as_mut().unwrap().selected = 1;
+        handle_ready_key(&mut app, &worker, KeyCode::Left);
+        assert_eq!(app.quick_switcher.as_ref().unwrap().selected, 1);
+        app.close_overlays();
+
+        // Forward dialog must type 'q' and handle Ctrl+W word delete.
+        app.forward_message = Some(2);
+        handle_ready_key(&mut app, &worker, KeyCode::Char('q'));
+        assert_eq!(app.forward.query, "q");
+        assert!(handle_editor_shortcut(
+            &mut app,
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(app.forward.query.is_empty());
+        app.close_overlays();
+
+        // ChatInfo Tab must reach every action beyond index 3.
+        app.show_chat_info = true;
+        app.chat_info_modal = true;
+        let mut visited = Vec::new();
+        for _ in 0..10 {
+            handle_ready_key(&mut app, &worker, KeyCode::Tab);
+            visited.push(app.info_focus.unwrap());
+        }
+        assert!(visited.contains(&ui::Action::Archive));
+        assert!(visited.contains(&ui::Action::MarkUnread));
+        app.close_overlays();
+
+        // Cancelling album delete via Esc must clear forward.album and multi_select.
+        app.forward.album = true;
+        app.multi_select = vec![1, 2];
+        app.confirm_delete = Some(1);
+        app.confirm_delete_many = true;
+        handle_ready_key(&mut app, &worker, KeyCode::Esc);
+        assert!(!app.forward.album);
+        assert!(app.multi_select.is_empty());
+        assert!(app.confirm_delete.is_none());
+        assert!(!app.confirm_delete_many);
+    }
+
+    #[test]
+    fn draw_line_expands_tabs_without_forced_width_and_selection_masks_spoilers() {
+        let mut app = ui::tests::fixture();
+        // Unrevealed spoiler text must be masked in selection copy.
+        app.store.messages[0].text = "hi secret!".into();
+        app.store.messages[0].info.extras_mut().entities = vec![store::TextEntity {
+            start: 3,
+            end: 9,
+            kind: store::EntityKind::Spoiler,
+        }];
+        let id = app.store.messages[0].id;
+        app.selection = Some(selection::Selection {
+            anchor: selection::Point {
+                source: selection::Source::Message(id),
+                byte: 0,
+            },
+            head: selection::Point {
+                source: selection::Source::Message(id),
+                byte: 10,
+            },
+        });
+        assert_eq!(
+            selection::selected_text(&app).unwrap().as_deref(),
+            Some("hi ░░░░░░!")
+        );
+        app.revealed_spoilers.insert(id);
+        assert_eq!(
+            selection::selected_text(&app).unwrap().as_deref(),
+            Some("hi secret!")
+        );
+
+        // open_url rejects empty/whitespace mailto: and tel: URIs.
+        assert!(open_url("mailto:").is_err());
+        assert!(open_url("tel:").is_err());
+        assert!(open_url("mailto:a b@c.com").is_err());
+
+        // Sidebar toggle button [◁] must be clickable above Target::Panel(Pane::Timeline).
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let toggle_rect =
+            interaction::target_rect(&app, ui::Target::Command(ui::Action::ToggleSidebar))
+                .expect("sidebar toggle button");
+        let top_hit = app
+            .hit_targets
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains((toggle_rect.x, toggle_rect.y).into()))
+            .map(|(_, t)| *t);
+        assert_eq!(
+            top_hit,
+            Some(ui::Target::Command(ui::Action::ToggleSidebar))
+        );
+    }
+
+    #[test]
+    fn tui_waker_wakes_without_polling_and_idle_app_has_no_deadline() {
+        use teleaf_core::WakeHandle;
+        let waker = Arc::new(TuiWaker::new());
+        // Pre-wait notification must not be lost.
+        waker.wake();
+        let start = Instant::now();
+        waker.wait(None);
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Background std::task::Waker notification wakes an indefinite wait.
+        let std_waker = std::task::Waker::from(waker.clone());
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            std_waker.wake();
+        });
+        let start = Instant::now();
+        waker.wait(None);
+        bg.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        // Idle app with no pending timers has no deadline (sleeps indefinitely).
+        let app = ui::tests::fixture();
+        assert!(next_deadline(&app, false, None, None).is_none());
+
+        // Dirty app or burst deadline schedules the earliest exact deadline.
+        let now = Instant::now();
+        let burst = now + Duration::from_millis(35);
+        assert_eq!(
+            next_deadline(&app, false, Some(now), Some(burst)),
+            Some(burst)
+        );
+        assert_eq!(
+            next_deadline(&app, true, Some(now), Some(burst)),
+            Some(now + Duration::from_millis(33))
+        );
     }
 }

@@ -85,12 +85,14 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
                         return None;
                     }
                     Some(
-                        app.selected_message()?
-                            .text
-                            .get(a.byte..b.byte)?
-                            .chars()
-                            .take(256)
-                            .collect(),
+                        crate::selection::visible_slice(
+                            app,
+                            app.selected_message()?,
+                            a.byte..b.byte,
+                        )
+                        .chars()
+                        .take(256)
+                        .collect(),
                     )
                 });
                 let result = dispatch(app, worker, Command::PerformAction(action));
@@ -101,25 +103,43 @@ pub fn perform(app: &mut App, worker: &TdWorker, action: Action) -> bool {
         }
         Action::Copy => {
             let value = match crate::selection::selected_text(app) {
-                Ok(Some(value)) => Some(value),
-                Ok(None) => app.selected_message().map(|m| m.text.clone()),
+                Ok(Some(value)) => {
+                    if crate::selection::ordered(app).is_some_and(|(p, _)| {
+                        matches!(p.source, crate::selection::Source::Message(_))
+                    }) {
+                        let ids = app
+                            .active_messages()
+                            .iter()
+                            .filter(|m| {
+                                crate::selection::range(
+                                    app,
+                                    crate::selection::Source::Message(m.id),
+                                )
+                                .is_some()
+                            })
+                            .map(|m| m.id)
+                            .collect();
+                        app.start_checked_copy(worker, ids, value, false);
+                        return true;
+                    }
+                    value
+                }
+                Ok(None) => return dispatch(app, worker, Command::PerformAction(action)),
                 Err(error) => {
                     app.notice = Some(error);
                     return true;
                 }
             };
-            if let Some(value) = value {
-                app.notice = Some(match copy(&value) {
-                    Ok(()) => {
-                        if crate::terminal::prefer_terminal_clipboard() {
-                            "已请求终端写入剪贴板".into()
-                        } else {
-                            "已复制文字".into()
-                        }
+            app.notice = Some(match copy(&value) {
+                Ok(()) => {
+                    if crate::terminal::prefer_terminal_clipboard() {
+                        "已请求终端写入剪贴板".into()
+                    } else {
+                        "已复制文字".into()
                     }
-                    Err(e) => format!("复制失败：{e}；可按 F6 使用终端选字"),
-                });
-            }
+                }
+                Err(e) => format!("复制失败：{e}；可按 F6 使用终端选字"),
+            });
         }
         _ => {
             return dispatch(app, worker, Command::PerformAction(action));
@@ -326,25 +346,31 @@ fn point_at(
         .hit_targets
         .iter()
         .rev()
-        .filter(|(_, t)| {
-            matches!(
-                (source, t),
-                (
-                    Source::Composer,
-                    Target::TextRow(ui::TextRowHit {
-                        source: ui::RowSource::Editor(Editor::Composer),
-                        ..
-                    })
-                ) | (
-                    Source::Message(_),
-                    Target::TextRow(ui::TextRowHit {
-                        source: ui::RowSource::Message(_),
-                        ..
-                    })
+        .filter(|(r, t)| {
+            r.width > 0
+                && matches!(
+                    (source, t),
+                    (
+                        Source::Composer,
+                        Target::TextRow(ui::TextRowHit {
+                            source: ui::RowSource::Editor(Editor::Composer),
+                            ..
+                        })
+                    ) | (
+                        Source::Message(_),
+                        Target::TextRow(ui::TextRowHit {
+                            source: ui::RowSource::Message(_),
+                            ..
+                        })
+                    )
                 )
-            )
         })
-        .min_by_key(|(r, _)| (y.abs_diff(r.y), x.abs_diff(x.clamp(r.x, r.right() - 1))))?;
+        .min_by_key(|(r, _)| {
+            (
+                y.abs_diff(r.y),
+                x.abs_diff(x.clamp(r.x, r.right().saturating_sub(1).max(r.x))),
+            )
+        })?;
     point(resolve_row(app, rect, target, x)?)
 }
 
@@ -390,6 +416,20 @@ fn drag_text(app: &mut App, anchor: crate::selection::Point, x: u16, y: u16) -> 
     }
     changed
 }
+pub fn needs_tick(app: &App) -> bool {
+    matches!(
+        app.drag,
+        Some(Drag::Text {
+            anchor: crate::selection::Point {
+                source: crate::selection::Source::Message(_),
+                ..
+            },
+            moved: true,
+            ..
+        })
+    ) && !app.has_overlay()
+}
+
 pub fn tick(app: &mut App) -> bool {
     let Some(Drag::Text {
         anchor,
@@ -929,7 +969,18 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                     | Target::InlineButton(_, _, _)
                     | Target::CommentThread(_)
                     | Target::PinnedBanner(_)
-                    | Target::Command(Action::Bottom | Action::QuoteBack),
+                    | Target::Command(
+                        Action::Bottom
+                        | Action::QuoteBack
+                        | Action::ToggleSidebar
+                        | Action::Topics
+                        | Action::ExitTopic
+                        | Action::Search
+                        | Action::ChatInfo
+                        | Action::ChatMenu
+                        | Action::Back
+                        | Action::PollOption(_, _),
+                    ),
                 ) => {
                     let changed = ui::scroll_timeline(app, delta);
                     if delta < 0
@@ -1001,6 +1052,7 @@ fn activate(app: &mut App, worker: &TdWorker, target: Target) -> bool {
         | Target::CommentThread(id)
         | Target::PreviewLink(id)
         | Target::InstantViewLink(id)
+        | Target::Command(Action::PollOption(id, _))
             if !app.multi_select.is_empty() =>
         {
             activate(app, worker, Target::Message(id))
@@ -2196,7 +2248,7 @@ mod tests {
                 file_id: 43,
                 path: None,
                 size: 0,
-                is_gif: false,
+                builtin_animation: false,
             }),
         });
         app.selected_message = Some(2);

@@ -125,7 +125,7 @@ impl Page {
                 "数据与存储",
                 Icon::Folder,
                 5,
-                "清理缓存 下载目录 文件夹 空间",
+                "清理缓存 下载目录 文件夹 空间 并行 并发 加速 视频",
             ),
             Self::Network => (
                 "proxy-open",
@@ -260,11 +260,16 @@ pub fn dialog(b: Bridge, opts: Options, nav: Navigation) -> Dialog {
     .bg(PANEL)
     .border_b_1()
     .border_b_color(DIVIDER);
+    let ime = use_context::<Ime>();
     nsh_base::dialog()
         .presentation(ModalPresentation::FullScreen)
         .animation(ModalAnimation::None)
         .close_on_escape(false)
-        .on_cancel(back)
+        .on_cancel(move || {
+            if !ime.is_some_and(|ime| ime.0.get_untracked()) {
+                back();
+            }
+        })
         .child(
             keyboard_avoiding_view()
                 .justify_center()

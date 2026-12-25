@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::{CoreState, InputMode, QUICK_REACTIONS, TdWorker, actions, send_request};
 
 const GLOBAL_LIMIT: usize = 32;
+const GLOBAL_WINDOW: usize = GLOBAL_LIMIT * 3;
 const BATCH_IN_FLIGHT: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,6 +80,9 @@ struct GlobalHit {
 
 #[derive(Default)]
 struct GlobalSearch {
+    // Title lookups may finish after another page of this query arrives.
+    query_generation: u64,
+    failed: bool,
     next_offset: String,
     offset: String,
     loading: bool,
@@ -98,10 +102,16 @@ enum Permission {
     OnlySelf,
 }
 
+enum BatchKind {
+    Forward,
+    Delete,
+    Copy { text: String, multi: bool },
+}
+
 struct Batch {
     chat: i64,
     generation: u64,
-    forward: bool,
+    kind: BatchKind,
     requires_revoke: bool,
     items: Vec<(i64, Permission)>,
 }
@@ -224,6 +234,20 @@ impl CoreState {
         self.parity.global = GlobalSearch::default();
     }
 
+    pub fn global_search_status(&self) -> Option<&'static str> {
+        let g = &self.parity.global;
+        if !self.global_message_mode() || g.query.is_empty() {
+            return None;
+        }
+        if g.deadline.is_some() || g.loading {
+            Some("正在搜索…")
+        } else if g.failed {
+            Some("搜索失败，请稍后重试")
+        } else {
+            None
+        }
+    }
+
     pub fn global_has_more(&self) -> bool {
         let g = &self.parity.global;
         !g.loading
@@ -239,7 +263,6 @@ impl CoreState {
         }
         self.parity.global.generation = self.next_sync_generation();
         self.parity.global.offset = self.parity.global.next_offset.clone();
-        self.parity.global.pending_chats.clear();
         self.request_global(worker);
         true
     }
@@ -247,6 +270,7 @@ impl CoreState {
         let g = &self.parity.global;
         let request = json!({"@type":"searchMessages","query":g.query,"offset":g.offset,"limit":GLOBAL_LIMIT,"filter":{"@type":"searchMessagesFilterEmpty"},"@extra":format!("global-messages:{}",g.generation)});
         self.parity.global.loading = send_request(self, worker, request);
+        self.parity.global.failed = !self.parity.global.loading;
     }
     pub fn service_global_search(&mut self, worker: &TdWorker, now: Instant) -> bool {
         if !self.global_message_mode() {
@@ -261,6 +285,7 @@ impl CoreState {
             self.parity.global = GlobalSearch::default();
             self.parity.global.query = query.chars().take(128).collect();
             self.parity.global.generation = self.next_sync_generation();
+            self.parity.global.query_generation = self.parity.global.generation;
             self.parity.global.deadline = has_query.then_some(now + Duration::from_millis(250));
         }
         if self.parity.global.deadline.is_some_and(|at| at <= now) {
@@ -270,7 +295,7 @@ impl CoreState {
         }
         while let Some(chat) = self.parity.global.pending_chats.pop() {
             let request = json!({"@type":"getChat","chat_id":chat,
-                "@extra":format!("global-chat:{}:{chat}", self.parity.global.generation)});
+                "@extra":format!("global-chat:{}:{chat}", self.parity.global.query_generation)});
             if !send_request(self, worker, request) {
                 self.parity.global.pending_chats.clear();
                 changed = true;
@@ -320,7 +345,11 @@ impl CoreState {
         self.parity.batch = Some(Batch {
             chat,
             generation: self.next_sync_generation(),
-            forward,
+            kind: if forward {
+                BatchKind::Forward
+            } else {
+                BatchKind::Delete
+            },
             requires_revoke: false,
             items: self
                 .multi_select
@@ -334,6 +363,98 @@ impl CoreState {
 
     pub fn cancel_batch(&mut self) {
         self.parity.batch = None;
+    }
+
+    // A native multi-selection and a terminal drag can both span messages.
+    // Bind permission checks to that exact snapshot, never the current cursor.
+    pub fn start_checked_copy(
+        &mut self,
+        worker: &TdWorker,
+        ids: Vec<i64>,
+        text: String,
+        multi: bool,
+    ) {
+        let Some(chat) = self.store.active_chat else {
+            return;
+        };
+        if ids.is_empty() || ids.len() > 100 || text.len() > 1024 * 1024 || self.protected_chat() {
+            self.notice = Some("内容受保护或选区过大，未复制".into());
+            self.notice_error = true;
+            return;
+        }
+        if self
+            .parity
+            .batch
+            .as_ref()
+            .is_some_and(|b| !matches!(b.kind, BatchKind::Copy { .. }))
+        {
+            self.notice = Some("请先完成当前批量操作".into());
+            return;
+        }
+        let state = if self.demo {
+            Permission::Allowed
+        } else {
+            Permission::Unsent
+        };
+        self.parity.batch = Some(Batch {
+            chat,
+            generation: self.next_sync_generation(),
+            kind: BatchKind::Copy { text, multi },
+            requires_revoke: false,
+            items: ids.into_iter().map(|id| (id, state)).collect(),
+        });
+        if self.demo {
+            self.finish_checked_copy();
+        } else {
+            self.notice = Some("正在检查复制权限…".into());
+            self.notice_error = false;
+            self.service_batch(worker);
+        }
+    }
+
+    pub fn cancel_checked_copy(&mut self) {
+        if self
+            .parity
+            .batch
+            .as_ref()
+            .is_some_and(|b| matches!(b.kind, BatchKind::Copy { .. }))
+        {
+            self.cancel_batch();
+        }
+    }
+
+    fn finish_checked_copy(&mut self) {
+        let Some(batch) = self.parity.batch.take() else {
+            return;
+        };
+        let BatchKind::Copy { text, multi } = batch.kind else {
+            unreachable!()
+        };
+        if Some(batch.chat) != self.store.active_chat
+            || self.protected_chat()
+            || batch.items.iter().any(|(id, p)| {
+                *p != Permission::Allowed
+                    || !self
+                        .active_messages()
+                        .iter()
+                        .any(|m| m.id == *id && !m.copy_restricted())
+            })
+        {
+            self.notice_error = true;
+            self.notice = Some("选区包含受保护或不可用的消息，未复制".into());
+            return;
+        }
+        let result = self.host.write_clipboard_text(&text);
+        self.notice_error = result.is_err();
+        self.notice = Some(match result {
+            Ok(()) => {
+                if multi {
+                    self.multi_select.clear();
+                }
+                format!("已复制 {} 条消息文字", batch.items.len())
+            }
+            Err(e) => format!("复制失败：{e}"),
+        });
     }
 
     pub fn service_batch(&mut self, worker: &TdWorker) -> bool {
@@ -358,7 +479,13 @@ impl CoreState {
                 json!({"@type":"getMessageProperties","chat_id":batch.chat,"message_id":message,
                 "@extra":format!("batch-permission:{}:{}:{message}",batch.chat,batch.generation)}),
             );
-            if sent.is_err() {
+            if let Err(error) = sent {
+                if matches!(batch.kind, BatchKind::Copy { .. }) {
+                    self.cancel_batch();
+                    self.notice = Some(format!("复制权限检查失败，未复制：{error}"));
+                    self.notice_error = true;
+                    return true;
+                }
                 break;
             }
             *state = Permission::Pending;
@@ -376,7 +503,7 @@ impl CoreState {
             return self.delete_toggle;
         }
         self.parity.batch.as_ref().is_some_and(|b| {
-            !b.forward
+            matches!(b.kind, BatchKind::Delete)
                 && !b.checking()
                 && !b.requires_revoke
                 && b.items.iter().any(|(_, p)| *p == Permission::Allowed)
@@ -385,6 +512,9 @@ impl CoreState {
 
     pub fn batch_prompt(&self) -> Option<String> {
         let batch = self.parity.batch.as_ref()?;
+        if matches!(batch.kind, BatchKind::Copy { .. }) {
+            return None;
+        }
         if batch.checking() {
             return Some("正在检查所选消息的权限…".into());
         }
@@ -398,7 +528,7 @@ impl CoreState {
             .iter()
             .filter(|(_, p)| *p == Permission::OnlySelf)
             .count();
-        Some(if batch.forward {
+        Some(if matches!(batch.kind, BatchKind::Forward) {
             if denied == 0 {
                 "全部可转发 · 确认转发".into()
             } else {
@@ -409,11 +539,18 @@ impl CoreState {
         })
     }
 
+    pub(crate) fn batch_submitted(&self) -> bool {
+        self.parity.batch_result.is_some()
+    }
+
     pub fn confirm_batch(&mut self, worker: &TdWorker) {
         let Some(batch) = self.parity.batch.as_ref() else {
             return;
         };
-        if batch.checking() || Some(batch.chat) != self.store.active_chat {
+        if matches!(batch.kind, BatchKind::Copy { .. })
+            || batch.checking()
+            || Some(batch.chat) != self.store.active_chat
+        {
             return;
         }
         let mut primary: Vec<_> = batch
@@ -430,7 +567,7 @@ impl CoreState {
         local.sort_unstable();
         let skipped = batch.items.len() - primary.len() - local.len();
         let mut requests = Vec::new();
-        if batch.forward {
+        if matches!(batch.kind, BatchKind::Forward) {
             let Some(to) = self.selected_chat else { return };
             if !primary.is_empty() {
                 requests.push(actions::forward_many_with_options(
@@ -459,8 +596,6 @@ impl CoreState {
         }
         let generation = batch.generation;
         let count = requests.len();
-        self.close_overlays();
-        self.multi_select.clear();
         let mut pending = 0;
         let mut rejected = 0;
         for mut request in requests {
@@ -472,6 +607,8 @@ impl CoreState {
             }
         }
         if pending > 0 {
+            self.close_overlays();
+            self.multi_select.clear();
             self.parity.batch_result = Some(BatchResult {
                 generation,
                 pending,
@@ -479,6 +616,9 @@ impl CoreState {
                 skipped,
             });
         } else {
+            if count == 0 {
+                self.close_overlays();
+            }
             self.notice_error = true;
             self.notice = Some(if count == 0 {
                 format!("{skipped} 条消息均无法处理")
@@ -690,6 +830,7 @@ impl CoreState {
             "immunity_delay":60,"file_types":[],"chat_ids":[],"exclude_chat_ids":[],
             "return_deleted_file_statistics":false,"chat_limit":0,"@extra":format!("storage-clean:{generation}")}),
         ) {
+            self.clipboard.clear_sent();
             self.parity.storage_generation = None;
             self.parity.cleanup_generation = Some(generation);
             self.notice = Some("正在清理 TDLib 缓存…".into());
@@ -707,17 +848,22 @@ impl CoreState {
                     && self.quick_switcher.as_ref().is_some_and(|sw| {
                         sw.global_messages && sw.query.trim() == self.parity.global.query
                     });
-                if !current {
+                if !current || !self.parity.global.loading {
                     return Some(false);
                 }
                 self.parity.global.loading = false;
                 if kind == "error" {
+                    self.parity.global.failed = true;
                     self.sync_error(value, "全局消息搜索失败");
                 } else if kind == "foundMessages" {
-                    let mut results = Vec::new();
-                    let mut missing_chats = Vec::new();
+                    let g = &mut self.parity.global;
+                    if !self.inline_search || g.offset.is_empty() {
+                        g.results.clear();
+                        g.pending_chats.clear();
+                    }
+                    let before = g.results.len();
                     for msg in value["messages"].as_array().into_iter().flatten() {
-                        if results.len() == GLOBAL_LIMIT {
+                        if g.results.len() == before + GLOBAL_LIMIT {
                             break;
                         }
                         let (Some(chat), Some(message)) =
@@ -725,31 +871,36 @@ impl CoreState {
                         else {
                             continue;
                         };
-                        if results
-                            .iter()
-                            .any(|hit: &GlobalHit| (hit.chat, hit.message) == (chat, message))
+                        if chat == 0
+                            || message <= 0
+                            || g.results
+                                .iter()
+                                .any(|hit: &GlobalHit| (hit.chat, hit.message) == (chat, message))
                         {
                             continue;
                         }
-                        if !self.store.has_chat_title(chat)
-                            && missing_chats.len() < GLOBAL_LIMIT
-                            && !missing_chats.contains(&chat)
+                        let known = g.results.iter().find(|hit| hit.chat == chat);
+                        if known.is_none()
+                            && !self.store.has_chat_title(chat)
+                            && g.pending_chats.len() < GLOBAL_WINDOW
                         {
-                            missing_chats.push(chat);
+                            g.pending_chats.push(chat);
                         }
-                        results.push(GlobalHit {
+                        g.results.push(GlobalHit {
                             chat,
                             message,
-                            title: self.store.chat_title(chat),
+                            title: known
+                                .map(|hit| hit.title.clone())
+                                .unwrap_or_else(|| self.store.chat_title(chat)),
                             preview: crate::store::search_message_preview(msg),
                         });
                     }
-                    missing_chats.reverse();
-                    self.parity.global.pending_chats = missing_chats;
-                    self.parity.global.results = results;
-                    self.parity.global.next_offset = value["next_offset"]
+                    let advanced = g.results.len() > before;
+                    let excess = g.results.len().saturating_sub(GLOBAL_WINDOW);
+                    g.results.drain(..excess);
+                    g.next_offset = value["next_offset"]
                         .as_str()
-                        .filter(|s| s.len() <= 4096 && *s != self.parity.global.offset)
+                        .filter(|s| advanced && s.len() <= 4096 && *s != g.offset)
                         .unwrap_or_default()
                         .to_owned();
                     if let Some(sw) = &mut self.quick_switcher {
@@ -761,7 +912,7 @@ impl CoreState {
             }
             "global-chat" => {
                 let current = parts.next().and_then(|part| part.parse().ok())
-                    == Some(self.parity.global.generation)
+                    == Some(self.parity.global.query_generation)
                     && self.quick_switcher.as_ref().is_some_and(|sw| {
                         sw.global_messages && sw.query.trim() == self.parity.global.query
                     });
@@ -809,8 +960,16 @@ impl CoreState {
                 };
                 *state = if kind != "messageProperties" {
                     Permission::Denied
-                } else if batch.forward {
-                    if value["can_be_forwarded"] == true {
+                } else if !matches!(batch.kind, BatchKind::Delete) {
+                    let field = if matches!(batch.kind, BatchKind::Forward) {
+                        "can_be_forwarded"
+                    } else {
+                        "can_be_copied"
+                    };
+                    if value[field] == true
+                        && (!matches!(batch.kind, BatchKind::Copy { .. })
+                            || value["can_be_saved"] != false)
+                    {
                         Permission::Allowed
                     } else {
                         Permission::Denied
@@ -823,6 +982,9 @@ impl CoreState {
                 } else {
                     Permission::Denied
                 };
+                if matches!(batch.kind, BatchKind::Copy { .. }) && !batch.checking() {
+                    self.finish_checked_copy();
+                }
                 Some(true)
             }
             "batch-result" => {

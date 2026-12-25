@@ -179,6 +179,14 @@ fn keyboard_and_safe_area_bound_composer_and_overlays() -> Result<(), String> {
             }
             fits(app, panel, w, h - 310.)?;
             app.wait_for(field)?;
+            if button == "queue" {
+                app.send_host_event("paste", serde_json::json!("image"))?;
+                app.press("paste-attachment")?;
+                app.wait_for("attachment-preview-0")?;
+                for id in ["caption", "send-queue", "add-file", "dismiss"] {
+                    fits(app, id, w, h - 310.)?;
+                }
+            }
             app.press(if button == "贴纸" {
                 "close-picker"
             } else {

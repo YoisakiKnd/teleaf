@@ -3,6 +3,15 @@ use nsh_core::prelude::*;
 
 pub const COMPACT: f32 = 720.;
 
+pub fn available_width() -> f32 {
+    let edges = safe_area();
+    (window().width - edges.left - edges.right).0.max(0.)
+}
+
+pub fn touch_compact(desktop: bool) -> bool {
+    !desktop && available_width() < COMPACT
+}
+
 // Core #a6d189 sage-green brand tokens (WCAG AA+ contrast tuned for Day & Night).
 pub const BRAND: AdaptiveColor = AdaptiveColor::rgb(0xa6d189, 0xa6d189);
 pub const ON_BRAND: AdaptiveColor = AdaptiveColor::rgb(0x142211, 0x142211);

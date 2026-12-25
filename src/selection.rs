@@ -80,6 +80,41 @@ pub fn range(app: &App, source: Source) -> Option<Range<usize>> {
 pub fn active(app: &App) -> bool {
     ordered(app).is_some_and(|(a, b)| a != b)
 }
+pub(crate) fn visible_slice(
+    app: &App,
+    message: &crate::store::Message,
+    span: std::ops::Range<usize>,
+) -> String {
+    let Some(slice) = message.text.get(span.clone()) else {
+        return String::new();
+    };
+    if app.revealed_spoilers.contains(&message.id) {
+        return slice.to_owned();
+    }
+    let spoilers: Vec<(usize, usize)> = message
+        .info
+        .extras()
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, crate::store::EntityKind::Spoiler))
+        .filter(|e| e.start < span.end && e.end > span.start)
+        .map(|e| (e.start, e.end))
+        .collect();
+    if spoilers.is_empty() {
+        return slice.to_owned();
+    }
+    let mut out = String::with_capacity(slice.len());
+    for (rel, ch) in slice.char_indices() {
+        let abs = span.start + rel;
+        if spoilers.iter().any(|&(s, e)| abs >= s && abs < e) {
+            out.push('░');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn selected_text(app: &App) -> Result<Option<String>, String> {
     let Some((a, b)) = ordered(app) else {
         return Ok(None);
@@ -101,7 +136,7 @@ pub fn selected_text(app: &App) -> Result<Option<String>, String> {
         if offset > 0 {
             result.push('\n');
         }
-        result.push_str(&message.text[span]);
+        result.push_str(&visible_slice(app, message, span));
     }
     Ok(Some(result))
 }

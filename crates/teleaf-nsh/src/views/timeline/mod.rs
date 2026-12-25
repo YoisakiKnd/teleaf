@@ -8,10 +8,11 @@ mod bubble;
 mod media;
 mod poll;
 mod rich;
+mod voice;
 use bubble::{message, select};
 #[cfg(test)]
 pub(crate) use media::fit_media_box;
-pub(crate) use rich::clean_body;
+pub(crate) use rich::{clean_body, preview};
 
 // Indices only. Consecutive album members share one virtual list cell.
 fn groups(messages: &[Message]) -> Vec<(usize, usize)> {
@@ -28,15 +29,92 @@ fn groups(messages: &[Message]) -> Vec<(usize, usize)> {
     }
     rows
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HighlightMode {
+    Off,
+    Keyboard,
+    Flash(i64),
+}
+
 #[derive(Clone, Copy)]
-struct VisibleTiles(Signal<Vec<i32>>);
+pub(crate) struct MessageHighlight(pub(crate) Signal<HighlightMode>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct VideoPlayer(pub(crate) Signal<Option<Playback>>);
+#[derive(Clone, PartialEq)]
+pub(crate) struct Playback {
+    pub(crate) id: i64,
+    pub(crate) file: i32,
+    pub(crate) path: String,
+    pub(crate) seconds: u32,
+}
 type Range = Option<(usize, usize)>;
+
+fn current_playback(
+    b: Bridge,
+    chat: i64,
+    kind: MediaKind,
+    selected: Signal<Option<Playback>>,
+    blocked: Memo<bool>,
+) -> Memo<Option<Playback>> {
+    let current = computed(move || {
+        let source = selected.get()?;
+        let valid = !blocked.get()
+            && b.read(D::ACTIVE_CHAT | D::FILES | D::TIMELINE, |s| {
+                s.playback_path(chat, source.id, source.file, kind) == Some(source.path.as_str())
+            });
+        valid.then_some(source)
+    });
+    // Drop stale requests too: restoring focus or redownloading the same file
+    // must not start playback without a new gesture.
+    effect(move || {
+        if selected.with(Option::is_some) && current.with(Option::is_none) {
+            selected.set(None);
+        }
+    });
+    current
+}
 
 pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>) -> AnyElement {
     let groups = computed(move || b.read(D::TIMELINE, |s| groups(&s.store.messages)));
-    let tiles = signal(Vec::new());
-    provide_context(VisibleTiles(tiles));
+    let highlight = use_context::<MessageHighlight>().unwrap_or_else(|| {
+        let h = MessageHighlight(signal(HighlightMode::Off));
+        provide_context(h);
+        h
+    });
+    cleanup(move || highlight.0.set(HighlightMode::Off));
+    let player = use_context::<VideoPlayer>().unwrap_or_else(|| {
+        let p = VideoPlayer(signal(None));
+        provide_context(p);
+        p
+    });
+    cleanup(move || player.0.set(None));
+    let blocked = computed(move || {
+        hidden.get() || !b.read(D::MEDIA_READY | D::ACTIVE_CHAT, |s| s.window_focused)
+    });
+    let video = current_playback(b, chat, MediaKind::Video, player.0, blocked);
+    let voice = voice::install(
+        b,
+        chat,
+        computed(move || blocked.get() || video.with(Option::is_some)),
+    );
     let hovered = signal(None);
+    effect(move || {
+        if let Some(id) = hovered.get()
+            && !selection.get()
+            && !blocked.get()
+        {
+            set_timeout(std::time::Duration::from_millis(70), move || {
+                if hovered.get_untracked() == Some(id)
+                    && !selection.get_untracked()
+                    && !blocked.get_untracked()
+                    && b.read(D::default(), |s| s.store.active_chat == Some(chat))
+                {
+                    b.dispatch(Cmd::PrepareTextSelection(id));
+                }
+            });
+        }
+    });
     let senders = use_context::<avatar::Visible>().unwrap().senders;
     cleanup(move || senders.set(Vec::new()));
     let viewport = signal(None::<(usize, usize)>);
@@ -46,13 +124,14 @@ pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>)
     let rows = list(
         move || groups.with(|v| v.len()),
         move |at| {
-            dynamic(move || {
+            let content = computed(move || {
                 let index = at.index();
                 let bounds = groups.with(|v| v.get(index).copied())?;
+                b.read(D::TIMELINE, |s| bubble::snapshot(s, bounds, index))
+            });
+            dynamic(move || {
                 let selecting = selection.get();
-                b.read(D::TIMELINE, |s| {
-                    message(b, s, bounds, index, range, selecting, hovered)
-                })
+                content.with(|data| message(b, data.as_ref()?, range, selecting, hovered))
             })
         },
     )
@@ -124,6 +203,7 @@ pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>)
             let mut ids = Vec::new();
             let mut files = Vec::new();
             let mut avatars = Vec::new();
+            let mut emoji = Vec::new();
             if let Some((first, end)) = visible {
                 for m in s.store.messages.iter().take(end).skip(first) {
                     if !m.outgoing
@@ -136,34 +216,59 @@ pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>)
                     {
                         avatars.push(file.file_id);
                     }
+                    let entities = &m.info.extras().entities;
+                    for entity in entities {
+                        if emoji.len() >= 24 {
+                            break;
+                        }
+                        if let Kind::CustomEmoji(id) = entity.kind
+                            && let Some(file) = s.store.emoji_thumbnail(id)
+                            && !emoji.contains(&file)
+                            && (s.revealed_spoilers.contains(&m.id)
+                                || !entities.iter().any(|e| {
+                                    matches!(e.kind, Kind::Spoiler)
+                                        && e.start < entity.end
+                                        && e.end > entity.start
+                                }))
+                        {
+                            emoji.push(file);
+                        }
+                    }
                     ids.push(m.id);
-                    if let Some(media) = &m.media
-                        && media.kind.is_inline_image()
-                        && !files.contains(&media.file_id)
+                    if !s.media_hidden(m)
+                        && let Some(media) = &m.media
+                        && let Some(file) = media.timeline_id()
+                        && !files.contains(&file)
                     {
-                        files.push(media.file_id);
+                        files.push(file);
                     }
                 }
             }
+            avatars.extend(emoji);
             Some((ids, files, avatars))
         }) else {
             return;
         };
         senders.set(avatars);
-        tiles.set(files.iter().take(10).copied().collect());
         b.dispatch(Cmd::ReportVisibleMedia(files));
         b.dispatch(Cmd::ReportVisibleMessages(ids));
     });
     let first_anchor = stored(true);
     let reveal = computed(move || {
         b.read(D::TIMELINE, |s| {
-            (s.reveal_message && !s.show_search)
+            s.reveal_message
                 .then_some((s.selected_message, s.timeline_generation))
         })
     });
     effect(move || {
         if let Some((Some(id), _)) = reveal.get() {
             jump.set(Some(id));
+            highlight.0.set(HighlightMode::Flash(id));
+            set_timeout(std::time::Duration::from_millis(1600), move || {
+                if highlight.0.get_untracked() == HighlightMode::Flash(id) {
+                    highlight.0.set(HighlightMode::Off);
+                }
+            });
             b.dispatch(Cmd::AcknowledgeReveal(id));
         }
     });
@@ -215,10 +320,27 @@ pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>)
                                 )
                                 .child(note(&pin.excerpt).truncate().text_color(INK)),
                         )
-                        .child(button("收起", move || b.action(Action::DismissPinBanner))),
+                        .child(
+                            icon_btn(Icon::List, "全部置顶消息", move || {
+                                b.dispatch(Cmd::SearchChat {
+                                    query: String::new(),
+                                    filter: teleaf_core::parity::MediaFilter::Pinned,
+                                })
+                            })
+                            .label("全部置顶")
+                            .test_id("all-pins"),
+                        )
+                        .child(
+                            icon_btn(Icon::Close, "收起置顶横幅", move || {
+                                b.action(Action::DismissPinBanner)
+                            })
+                            .label("收起")
+                            .test_id("dismiss-pin"),
+                        ),
                 )
             })
         }))
+        .child(voice.bar(b, jump))
         .child(
             view()
                 .flex_1()
@@ -295,5 +417,8 @@ pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>)
                     .test_id("latest")
             },
         ))
+        .child(dynamic(move || {
+            Some(media::player(b, player, video.get()?))
+        }))
         .into_element()
 }

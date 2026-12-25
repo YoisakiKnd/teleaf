@@ -396,6 +396,10 @@ pub fn send_animation(chat_id: i64, file_id: i32, width: i32, height: i32, durat
     })
 }
 
+pub fn open_message_content(chat_id: i64, message_id: i64) -> Value {
+    json!({"@type":"openMessageContent", "chat_id":chat_id, "message_id":message_id})
+}
+
 pub fn view_messages(
     chat_id: i64,
     ids: Vec<i64>,
@@ -415,7 +419,7 @@ pub fn view_messages(
 
 pub fn set_draft(chat_id: i64, text: &str, reply_to: Option<i64>) -> Value {
     let draft = (!text.is_empty() || reply_to.is_some()).then(|| {
-        let mut content = text_content(json!({"@type":"formattedText","text":text,"entities":[]}));
+        let mut content = text_content(crate::markdown::formatted_text(text));
         content["clear_draft"] = json!(false);
         json!({
             "@type":"draftMessage",
@@ -545,7 +549,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sent_text_is_formatted_but_synced_drafts_keep_the_original_markup() {
+    fn sent_text_and_synced_drafts_use_the_same_entities() {
         let input = "中文😀 **测试**";
         let sent = send_text(7, input.into(), Some(11), None);
         let text = &sent["input_message_content"]["text"];
@@ -555,8 +559,8 @@ mod tests {
         assert_eq!(text["entities"][0]["length"], 2);
         let draft = set_draft(7, input, None);
         let text = &draft["draft_message"]["input_message_text"]["text"];
-        assert_eq!(text["text"], input);
-        assert_eq!(text["entities"], json!([]));
+        assert_eq!(text, &sent["input_message_content"]["text"]);
+        assert_eq!(crate::markdown::draft_source(text).as_deref(), Some(input));
     }
 
     #[test]

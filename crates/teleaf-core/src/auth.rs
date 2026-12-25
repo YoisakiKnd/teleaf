@@ -277,6 +277,11 @@ impl AuthFlow {
         std::mem::take(&mut self.restart)
     }
 
+    #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
+    pub(crate) fn session_config(&self) -> Option<&Config> {
+        self.config.as_ref()
+    }
+
     pub fn config_summary(&self) -> (String, String) {
         match &self.config {
             Some(config) => (

@@ -99,14 +99,17 @@ pub fn App() -> impl IntoElement {
 
 fn surface() -> AnyElement {
     let demo = std::env::args_os().any(|arg| arg == "--demo");
-    match bridge::CoreBridge::start(demo, None) {
-        Ok(bridge) => session(bridge),
-        Err(error) => views::keyboard_avoiding_view()
-            .bg(theme::BG)
-            .child(text("Teleaf").text_color(theme::ACCENT))
-            .child(text(error).text_color(theme::DANGER))
-            .into_element(),
-    }
+    let attempt = signal(0u64);
+    dynamic(move || {
+        attempt.get();
+        match bridge::CoreBridge::start(demo, None) {
+            Ok(bridge) => session(bridge),
+            Err(error) => views::startup_error(error, move || {
+                attempt.update(|n| *n = n.wrapping_add(1));
+            }),
+        }
+    })
+    .into_element()
 }
 
 /// Mount in a window's content, or directly on the mobile surface.

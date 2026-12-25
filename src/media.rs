@@ -67,24 +67,49 @@ pub struct MediaManager {
 }
 
 impl MediaManager {
+    #[cfg(test)]
     pub fn new() -> Self {
         let picker = crate::terminal::picker();
-        Self::from_picker(picker)
+        Self::from_picker_with_waker(picker, None)
     }
 
+    pub fn with_waker(wake: std::sync::Arc<dyn teleaf_core::WakeHandle>) -> Self {
+        let picker = crate::terminal::picker();
+        Self::from_picker_with_waker(picker, Some(wake))
+    }
+
+    pub(crate) fn picker_clone(&self) -> Picker {
+        self.picker.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_picker(picker: Picker) -> Self {
+        Self::from_picker_with_waker(picker, None)
+    }
+
+    pub(crate) fn from_picker_with_waker(
+        picker: Picker,
+        wake: Option<std::sync::Arc<dyn teleaf_core::WakeHandle>>,
+    ) -> Self {
         let protocol_name = format!("{:?}", picker.protocol_type());
         let is_kitty = picker.protocol_type() == ProtocolType::Kitty;
         let animation_picker = picker.clone();
+        let (animation, inline_animations) = match wake.as_ref() {
+            Some(wake) => (
+                crate::animation::Player::terminal_with_waker(wake.clone()),
+                crate::animation::InlinePool::terminal_with_waker(wake.clone()),
+            ),
+            None => (Default::default(), Default::default()),
+        };
         let decoder =
-            ImageDecoderPool::with_encoder(decode_profile(&picker), None, move |job, source| {
+            ImageDecoderPool::with_encoder(decode_profile(&picker), wake, move |job, source| {
                 encode(&picker, job, source)
             });
         Self {
             picker: animation_picker,
-            animation: Default::default(),
+            animation,
             animation_image: None,
-            inline_animations: Default::default(),
+            inline_animations,
             inline_animation_images: std::array::from_fn(|_| None),
             decoder,
             prune_next_frame: false,
@@ -157,6 +182,10 @@ impl MediaManager {
             .into_iter()
             .chain(self.inline_animations.deadline())
             .min()
+    }
+
+    pub fn idle_deadline(&self) -> Option<Instant> {
+        self.idle_deadline
     }
 
     pub fn animation_view(&mut self, file: i32, path: &str, size: Size) -> Option<&Protocol> {
@@ -437,7 +466,12 @@ impl MediaManager {
         ))
     }
 
+    #[cfg(test)]
     pub fn poll(&mut self) -> bool {
+        self.poll_with_missing(|_, _| false)
+    }
+
+    pub fn poll_with_missing(&mut self, mut missing: impl FnMut(i32, &str) -> bool) -> bool {
         let mut changed = false;
         while let Ok((key, result)) = self.decoder.try_recv() {
             self.pending.remove(&key);
@@ -457,7 +491,10 @@ impl MediaManager {
                     self.evict_hidden();
                     self.last_error = None;
                 }
-                DecodeOutcome::Ready(Err(error)) => {
+                DecodeOutcome::Missing(path) if missing(key.0, &path) => {
+                    self.kitty_slots.remove(&key);
+                }
+                DecodeOutcome::Ready(Err(_)) | DecodeOutcome::Missing(_) => {
                     self.kitty_slots.remove(&key);
                     if self.failed.len() >= 64
                         && let Some(old) = self.failed.iter().next().copied()
@@ -465,7 +502,10 @@ impl MediaManager {
                         self.failed.remove(&old);
                     }
                     self.failed.insert(key);
-                    self.last_error = Some(error);
+                    self.last_error = Some(match result {
+                        DecodeOutcome::Ready(Err(error)) => error,
+                        _ => "本地图片已失效".into(),
+                    });
                 }
                 DecodeOutcome::Cancelled | DecodeOutcome::Superseded => {
                     changed |= visible && matches!(result, DecodeOutcome::Cancelled);

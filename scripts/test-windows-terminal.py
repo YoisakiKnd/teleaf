@@ -176,6 +176,11 @@ def clipboard_regression():
                         terminal.send('\x1b[17~')  # F6: mouse off.
                         terminal.read(.2)
                     put(formats)
+                    if os.environ.get('TELEAF_TEST_NATIVE_CLIPBOARD') == '1':
+                        import subprocess
+                        subprocess.run(['cargo', 'test', '--locked', '-p', 'teleaf-nsh', '--lib',
+                                        'windows_system_clipboard_to_photo', '--', '--ignored', '--nocapture'],
+                                       check=True, timeout=180)
                     before = staged()
                     # F7 and a directly forwarded Ctrl+V both use the worker.
                     terminal.send('\x1b[18~' if index == 0 else '\x16')

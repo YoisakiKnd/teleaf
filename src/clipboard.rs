@@ -7,18 +7,11 @@ use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
 
-#[cfg(any(windows, test))]
-mod dib;
-#[cfg(windows)]
-mod windows;
-
 pub use teleaf_core::host::ClipboardPayload as Content;
 #[cfg(test)]
 use teleaf_core::staging::TemporaryImage;
 #[cfg(any(test, not(target_os = "macos")))]
 use teleaf_core::staging::stage_image;
-#[cfg(any(test, windows))]
-use teleaf_core::staging::stage_pixels;
 #[cfg(target_os = "macos")]
 use teleaf_core::staging::temporary_file;
 
@@ -47,16 +40,8 @@ fn read_local(_: &AtomicBool) -> Result<Content, String> {
     // arboard reads PNG / CF_DIBV5 on Windows. Some screenshot tools only
     // provide CF_DIB, or an invalid PNG alongside a valid bitmap.
     #[cfg(windows)]
-    let dib_error = match windows::read_dib() {
-        Ok(Some(image)) => {
-            return stage_pixels(
-                image.width() as usize,
-                image.height() as usize,
-                image.as_bytes(),
-                image.color(),
-            )
-            .map(Content::Image);
-        }
+    let dib_error = match teleaf_core::staging::read_windows_bitmap() {
+        Ok(Some(image)) => return Ok(Content::Image(image)),
         Ok(None) => None,
         Err(error) => Some(error),
     };

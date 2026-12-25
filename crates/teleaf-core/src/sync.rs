@@ -1,6 +1,5 @@
 //! Correlates TDLib responses with the current view and its outstanding requests.
 use std::collections::VecDeque;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -9,6 +8,11 @@ use crate::store::{ChatList, ChatPeer, MessageScope, chat_username};
 use crate::{CoreState, InputMode, TdWorker, actions, send_request};
 
 type Response = (Option<Value>, bool);
+mod drafts;
+use drafts::DraftSync;
+mod outbox;
+mod recovery;
+mod resume;
 pub fn internal_link(url: &str) -> bool {
     url.len() <= crate::text::MAX_WEB_URL_BYTES
         && !url.contains(|c: char| c.is_whitespace() || c.is_control())
@@ -25,6 +29,9 @@ struct Resolution {
 
 #[derive(Default)]
 pub struct Sync {
+    online: Option<bool>,
+    resume: resume::Resume,
+    pub(crate) draining: bool,
     resolution: Option<Resolution>,
     generation: u64,
     mention: Option<(Option<i64>, String)>,
@@ -43,6 +50,7 @@ pub struct Sync {
     newer: Option<(String, i64)>,
     search: Option<String>,
     search_next: i64,
+    search_failed: bool,
     search_filter: crate::parity::MediaFilter,
     jump: Option<String>,
     pinned: Option<String>,
@@ -60,7 +68,10 @@ pub struct Sync {
     chat_list_load: Option<String>,
     toggles: Vec<ChatToggle>,
     draft: DraftSync,
+    outbox: outbox::Outbox,
+    recovery: recovery::Recovery,
     media: Vec<FileOperation>,
+    waiting: VecDeque<WaitingDownload>,
 }
 
 enum Navigation {
@@ -83,6 +94,25 @@ struct ReadSync {
     at_bottom: bool,
 }
 
+impl ReadSync {
+    fn defer_retry(&mut self, now: Instant) {
+        if self.initialized && !self.retried && self.deadline.is_none() && !self.visible.is_empty()
+        {
+            self.retried = true;
+            self.deadline = Some(now + Duration::from_secs(3));
+        }
+    }
+}
+
+// Local queue rejection has no TDLib error code. Permission errors and
+// flood waits must not be replayed just because the network changed.
+fn transient_failure(value: &Value) -> bool {
+    matches!(
+        value["code"].as_i64(),
+        None | Some(-1 | 0 | 408 | 500..=599)
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Toggle {
     Mute,
@@ -96,20 +126,20 @@ struct ChatToggle {
     previous: Option<bool>,
 }
 
-type DraftKey = (i64, Option<MessageScope>);
-#[derive(Default)]
-struct DraftSync {
-    fingerprint: u64,
-    deadline: Option<Instant>,
-    pending: VecDeque<(DraftKey, u64)>,
-    failed: VecDeque<DraftKey>,
-    cloud_update_seen: bool,
+pub type DraftKey = (i64, Option<MessageScope>);
+
+struct WaitingDownload {
+    chat: u64,
+    scope: Option<MessageScope>,
+    message: i64,
+    file: i32,
 }
 
 struct FileOperation {
     id: i32,
     generation: u64,
     cancel: bool,
+    started: bool,
     stopped_during_cancel: bool,
     previous_download: Option<u64>,
 }
@@ -287,6 +317,7 @@ impl CoreState {
     }
 
     pub fn reset_chat_requests(&mut self) {
+        self.sync.waiting.clear();
         self.sync.resolution = None;
         self.sync.mention = None;
         self.sync.callback = None;
@@ -324,18 +355,6 @@ impl CoreState {
         send_request(self, worker, request);
     }
 
-    pub fn park_composer(&mut self) {
-        if self.store.message_scope.is_none() {
-            self.save_draft();
-        } else {
-            self.draft.clear();
-            self.suspended_input = None;
-            self.input_mode = InputMode::Off;
-            self.draft_cursor = usize::MAX;
-            self.composer_focus = false;
-        }
-    }
-
     pub fn scope_outgoing_request(&self, request: &mut Value) {
         if let Some(scope) = self.store.message_scope
             && matches!(
@@ -352,20 +371,30 @@ impl CoreState {
         }
     }
 
+    pub(crate) fn reset_history_sync(&mut self) {
+        self.text_check = None;
+        self.sync.resume = Default::default();
+        self.sync.history = None;
+        self.sync.thread_history = None;
+        self.sync.newer = None;
+        self.sync.jump = None;
+        self.sync.search = None;
+        self.sync.read = ReadSync::default();
+        self.cancel_unread_context();
+        self.history_loading = false;
+    }
+
     fn reset_scoped_timeline(&mut self) {
+        self.sync.waiting.clear();
+        self.reset_history_sync();
+        self.cancel_batch();
         self.revealed_spoilers.clear();
+        self.revealed_media.clear();
         self.close_preview();
         self.chat_generation = self.chat_generation.wrapping_add(1);
         self.sync.mention = None;
-        self.sync.history = None;
-        self.sync.newer = None;
-        self.sync.search = None;
-        self.sync.jump = None;
-        self.cancel_unread_context();
         self.sync.thread_info = None;
-        self.sync.thread_history = None;
         self.sync.callback = None;
-        self.sync.read = ReadSync::default();
         self.selected_message = None;
         self.timeline_anchor = None;
         self.invalidate_timeline();
@@ -380,6 +409,7 @@ impl CoreState {
     }
 
     pub fn scoped_history_request(&mut self, chat: i64, from: i64) -> Value {
+        self.sync.resume.history_started(from);
         let scope = self.store.message_scope.expect("scoped history");
         let mut request = actions::scoped_history(chat, scope, from);
         self.sync.thread_history = Some(tag(&mut request, self.next_sync_generation()));
@@ -394,10 +424,11 @@ impl CoreState {
         if let Some(request) = self.flush_draft(Instant::now(), true) {
             send_request(self, worker, request);
         }
-        self.park_composer();
+        self.save_draft();
         self.active_thread = None;
         self.store
             .set_message_scope(Some(MessageScope::Forum(topic)));
+        self.restore_draft(chat);
         self.store
             .chat_mut_by_id(chat)
             .expect("forum chat")
@@ -417,7 +448,7 @@ impl CoreState {
         if let Some(request) = self.flush_draft(Instant::now(), true) {
             send_request(self, worker, request);
         }
-        self.park_composer();
+        self.save_draft();
         self.store.set_message_scope(None);
         self.restore_draft(chat);
         self.reset_scoped_timeline();
@@ -443,7 +474,7 @@ impl CoreState {
         else {
             return false;
         };
-        let title: String = post.text.chars().take(48).collect();
+        let title = post.snippet(0, 48);
         self.active_thread = Some(crate::ThreadView {
             source_chat,
             post_id,
@@ -482,6 +513,25 @@ impl CoreState {
             }
         }
         self.jump_to(worker, thread.post_id);
+    }
+
+    pub fn open_forward_origin(&mut self, worker: &TdWorker, id: i64) {
+        let Some((chat, post)) = self
+            .store
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.info.extras().forward_target)
+        else {
+            self.notice = Some("这条转发没有提供可跳转的原消息".into());
+            return;
+        };
+        if self.store.active_chat == Some(chat) && self.store.message_scope.is_none() {
+            crate::interaction::jump_reference(self, worker, post);
+        } else {
+            self.sync.navigation = Some(Navigation::OpenPost(chat, post));
+            self.service_navigation(worker);
+        }
     }
 
     pub fn service_navigation(&mut self, worker: &TdWorker) -> bool {
@@ -526,7 +576,7 @@ impl CoreState {
                 if let Some(request) = self.flush_draft(Instant::now(), true) {
                     send_request(self, worker, request);
                 }
-                self.park_composer();
+                self.save_draft();
                 self.close_overlays();
                 self.reset_chat_requests();
                 self.sync.pinned = None;
@@ -537,6 +587,7 @@ impl CoreState {
                 self.store.open(chat);
                 self.store
                     .set_message_scope(Some(MessageScope::Discussion(root)));
+                self.restore_draft(chat);
                 self.reset_scoped_timeline();
                 if let Some(thread) = &mut self.active_thread {
                     thread.discussion_chat = Some(chat);
@@ -660,6 +711,7 @@ impl CoreState {
                 }
             }
             "thread-history" => {
+                self.sync.resume.history_finished(value);
                 self.history_loading = false;
                 if kind == "messages"
                     && let Some(messages) = value["messages"].as_array()
@@ -685,10 +737,7 @@ impl CoreState {
     }
 
     pub fn sync_open(&mut self, id: i64, requests: &mut Vec<Value>) {
-        self.sync.history = None;
-        self.sync.newer = None;
-        self.sync.search = None;
-        self.sync.jump = None;
+        self.reset_history_sync();
         self.sync.pinned = None;
         self.sync.chat = None;
         self.sync.open_session = None;
@@ -696,9 +745,7 @@ impl CoreState {
             json!({"@type":"openChat", "chat_id":id, "@extra":format!("open-session:{id}")});
         self.sync.open_session = Some(tag(&mut open, self.next_sync_generation()));
         requests.push(open);
-        self.sync.read = ReadSync::default();
         self.sync.enter_unread = !self.demo;
-        self.sync.unread_context = None;
         self.sync.draft.cloud_update_seen = false;
         self.sync.details_generation = self.next_sync_generation();
         self.sync.details_requested = false;
@@ -720,6 +767,7 @@ impl CoreState {
     }
 
     pub fn history_request(&mut self, chat: i64, from: i64) -> Value {
+        self.sync.resume.history_started(from);
         let mut request = actions::history(chat, from);
         self.sync.history = Some(tag(&mut request, self.next_sync_generation()));
         self.history_loading = true;
@@ -734,10 +782,7 @@ impl CoreState {
         {
             return false;
         }
-        let (Some(chat), Some(from)) = (
-            self.store.active_chat,
-            self.store.messages.last().map(|m| m.id),
-        ) else {
+        let (Some(chat), Some(from)) = (self.store.active_chat, self.store.newer_cursor()) else {
             return false;
         };
         let mut request = self.store.message_scope.map_or_else(
@@ -779,8 +824,54 @@ impl CoreState {
         (None, true)
     }
 
+    /// Native search has its own editor. Never suspend the message composer,
+    /// erase an edit, or change the read anchor just to issue a query.
+    pub fn search_chat(
+        &mut self,
+        worker: &TdWorker,
+        query: String,
+        filter: crate::parity::MediaFilter,
+    ) {
+        let Some(chat) = self.store.active_chat else {
+            return;
+        };
+        let query: String = query.trim().chars().take(256).collect();
+        self.clear_message_search();
+        self.parity.filter = filter;
+        let mut request = if let Some(raw) = query.strip_prefix("/date ") {
+            let Some(date) = crate::calendar::day_end(raw.trim()) else {
+                self.notice = Some("请输入有效日期 YYYY-MM-DD".into());
+                self.notice_error = true;
+                return;
+            };
+            actions::get_chat_message_by_date(chat, date)
+        } else {
+            if query.is_empty() && filter == crate::parity::MediaFilter::All {
+                return;
+            }
+            let mut r = actions::search(chat, query.clone());
+            r["filter"] = json!({"@type":filter.tdlib_type()});
+            self.scope_outgoing_request(&mut r);
+            self.show_search = true;
+            self.search_query = query;
+            self.invalidate_timeline();
+            r
+        };
+        self.tag_search(&mut request);
+        send_request(self, worker, request);
+    }
+
+    pub fn search_pending(&self) -> bool {
+        self.sync.search.is_some()
+    }
+
+    pub fn search_failed(&self) -> bool {
+        self.sync.search_failed
+    }
+
     pub fn tag_search(&mut self, request: &mut Value) {
         self.sync.search_next = 0;
+        self.sync.search_failed = false;
         self.sync.search_filter = self.parity.filter;
         self.sync.search = Some(tag(request, self.next_sync_generation()));
         self.sync.jump = None;
@@ -805,11 +896,21 @@ impl CoreState {
         r["filter"] = json!({"@type":self.sync.search_filter.tdlib_type()});
         self.scope_outgoing_request(&mut r);
         self.sync.search = Some(tag(&mut r, self.next_sync_generation()));
+        self.sync.search_failed = false;
         send_request(self, worker, r);
     }
     pub fn clear_message_search(&mut self) {
+        self.sync.search_failed = false;
+        self.sync.search_next = 0;
+        if matches!(self.sync.navigation, Some(Navigation::Date(..))) {
+            self.sync.navigation = None;
+        }
         if self.show_search {
+            self.sync.jump = None;
             self.invalidate_timeline();
+            if self.sync.resume.due {
+                self.host.waker().wake();
+            }
         }
         self.show_search = false;
         self.store.search_results = Vec::new();
@@ -818,10 +919,23 @@ impl CoreState {
     }
 
     pub fn jump_to(&mut self, worker: &TdWorker, target: i64) -> bool {
+        self.clear_message_search();
+        self.reveal_target(worker, target)
+    }
+
+    pub fn step_search(&mut self, worker: &TdWorker, target: i64) {
+        if self.inline_search
+            && self.show_search
+            && self.store.search_results.iter().any(|m| m.id == target)
+        {
+            self.reveal_target(worker, target);
+        }
+    }
+
+    fn reveal_target(&mut self, worker: &TdWorker, target: i64) -> bool {
         let Some(chat) = self.store.active_chat else {
             return false;
         };
-        self.clear_message_search();
         self.sync.jump = None;
         if self.sync.newer.take().is_some() {
             self.history_loading = false;
@@ -838,6 +952,7 @@ impl CoreState {
         {
             self.reveal_jump(target);
         } else {
+            self.sync.resume = Default::default();
             let mut request = actions::jump_to_message(chat, target);
             if let Some(scope) = self.store.message_scope {
                 let extra = request["@extra"].clone();
@@ -870,6 +985,7 @@ impl CoreState {
             && let Some(chat) = self.store.active_chat
         {
             self.store.context_window = false;
+            self.store.forward_gap = None;
             self.store.history_exhausted = false;
             self.store.messages.clear();
             self.invalidate_timeline();
@@ -1080,7 +1196,20 @@ impl CoreState {
         (Some(request), true)
     }
     pub fn receive_sync(&mut self, value: &Value) -> Option<Response> {
+        self.invalidate_catchup(value);
+        if value["@type"] == "updateOption" {
+            self.observe_length_limit(value);
+        }
         if let Some(extra) = value["@extra"].as_str() {
+            if extra.starts_with("catchup:") {
+                return Some(self.receive_catchup(value, extra));
+            }
+            if extra.starts_with("draft-owner:") {
+                return Some((None, self.receive_draft_owner(value, extra)));
+            }
+            if extra.starts_with("composer:") || (!self.demo && extra.starts_with("attachment:")) {
+                return Some((None, self.composer_response(value, extra)));
+            }
             if extra.starts_with("resolve:") {
                 return Some(self.resolved(value, extra));
             }
@@ -1175,8 +1304,17 @@ impl CoreState {
                     let target = fields.next().and_then(|id| id.parse::<i64>().ok())?;
                     return Some(self.receive_jump(value, chat, target));
                 }
-                "history" => self.history_loading = false,
+                "history" => {
+                    self.history_loading = false;
+                    self.sync.resume.history_finished(value);
+                }
                 "search" if !self.show_search => return Some((None, false)),
+                "search" if value["@type"] == "error" => {
+                    self.sync.search_failed = true;
+                    self.sync_error(value, "搜索消息失败");
+                    self.invalidate_timeline();
+                    return Some((None, true));
+                }
                 "date" => {
                     if let Some(id) = value["id"]
                         .as_i64()
@@ -1196,13 +1334,24 @@ impl CoreState {
                             .and_then(|a| a.last()?["id"].as_i64())
                             .unwrap_or(0)
                     });
+                    let more = self.sync.search_next > 0;
                     self.sync.search_next = if next == self.sync.search_next {
                         0
                     } else {
                         next
                     };
-                    self.timeline_anchor = None;
-                    self.selected_message = None;
+                    if self.inline_search {
+                        if more {
+                            if !self.store.append_search_page(value) {
+                                self.sync.search_next = 0;
+                            }
+                            self.invalidate_timeline();
+                            return Some((None, true));
+                        }
+                    } else {
+                        self.timeline_anchor = None;
+                        self.selected_message = None;
+                    }
                 }
                 "pinned" => {
                     let changed = matches!(
@@ -1237,7 +1386,7 @@ impl CoreState {
                         if !self.sync.draft.cloud_update_seen
                             && value.get("draft_message").is_some()
                         {
-                            self.accept_cloud_draft(chat, &value["draft_message"]);
+                            self.accept_cloud_draft((chat, None), &value["draft_message"]);
                         }
                         return Some((None, true));
                     }
@@ -1246,7 +1395,7 @@ impl CoreState {
                 _ => {}
             }
             if value["@type"] == "error" {
-                if route == "history" {
+                if route == "history" && !transient_failure(value) {
                     self.sync.enter_unread = false;
                 }
                 self.sync_error(
@@ -1333,6 +1482,9 @@ impl CoreState {
         }
         let marker = *marker;
         self.cancel_unread_context();
+        if value["@type"] == "error" && !transient_failure(value) {
+            self.sync.resume.history_finished(value);
+        }
         if self.store.chat(chat).is_some_and(|chat| chat.unread == 0) {
             return (None, false);
         }
@@ -1355,6 +1507,29 @@ impl CoreState {
         }
         self.anchor_unread(marker);
         (None, true)
+    }
+
+    pub(crate) fn sync_connection_changed(&mut self, online: bool, now: Instant) {
+        let previous = self.sync.online.replace(online);
+        if previous == Some(online) {
+            return;
+        }
+        self.history_connection(online, previous);
+        // Drain the complete event batch before replaying drafts: errors or
+        // conflicting remote edits can arrive immediately after Ready.
+        self.sync.draft.retry_due = online;
+        let read = &mut self.sync.read;
+        if online
+            && self.window_focused
+            && read.initialized
+            && read.retried
+            && read.pending.is_none()
+        {
+            // Recheck focus, overlays, visibility and the server watermark
+            // after a fresh dwell period instead of resending the old request.
+            read.retried = false;
+            self.restart_viewport_stability(now);
+        }
     }
 
     pub fn record_viewport(&mut self, visible: Vec<i64>, at_bottom: bool, now: Instant) {
@@ -1385,6 +1560,9 @@ impl CoreState {
     }
 
     pub fn report_viewport(&mut self, worker: &TdWorker, now: Instant) -> bool {
+        if self.sync.draining {
+            return false;
+        }
         let Some(chat) = self.store.active_chat else {
             self.sync.read.deadline = None;
             return false;
@@ -1429,6 +1607,7 @@ impl CoreState {
             self.sync.read.pending = Some((generation, newest));
             false
         } else {
+            self.sync.read.defer_retry(now);
             true
         }
     }
@@ -1550,6 +1729,7 @@ impl CoreState {
         [
             self.store.typing_deadline(),
             self.sync.draft.deadline,
+            self.sync.recovery.next_deadline(),
             self.global_search_deadline(),
             self.proxy_deadline(),
             read.deadline
@@ -1561,17 +1741,19 @@ impl CoreState {
     }
 
     pub fn refresh_visible_chat_info(&mut self, worker: &TdWorker) {
-        if let Some(c) = self
+        if let Some((chat_id, markup_id)) = self
             .store
             .active_chat
-            .and_then(|id| self.store.chat_mut_by_id(id))
-            && c.markup_id > 0
-            && c.keyboard.is_none()
-            && !c.markup_requested
+            .and_then(|id| self.store.chat(id))
+            .filter(|c| c.markup_id > 0 && c.keyboard.is_none() && !c.markup_requested)
+            .map(|c| (c.id, c.markup_id))
         {
-            c.markup_requested = true;
-            let r = json!({"@type":"getMessage","chat_id":c.id,"message_id":c.markup_id,"@extra":format!("keyboard:{}:{}",c.id,c.markup_id)});
-            send_request(self, worker, r);
+            let r = json!({"@type":"getMessage","chat_id":chat_id,"message_id":markup_id,"@extra":format!("keyboard:{chat_id}:{markup_id}")});
+            if send_request(self, worker, r)
+                && let Some(c) = self.store.chat_mut_by_id(chat_id)
+            {
+                c.markup_requested = true;
+            }
         }
         if (self.show_chat_info || self.store.bot_chat()) && !self.sync.details_requested {
             self.request_chat_info(worker);
@@ -1580,8 +1762,15 @@ impl CoreState {
 
     pub fn request_chat_info(&mut self, worker: &TdWorker) {
         self.request_chat_summary(worker);
-        for request in self.chat_info_requests() {
-            send_request(self, worker, request);
+        let requests = self.chat_info_requests();
+        let mut all_sent = !requests.is_empty();
+        for request in requests {
+            if !send_request(self, worker, request) {
+                all_sent = false;
+            }
+        }
+        if all_sent {
+            self.sync.details_requested = true;
         }
     }
 
@@ -1592,7 +1781,6 @@ impl CoreState {
         let Some(peer) = self.store.chat(chat).and_then(|chat| chat.peer) else {
             return Vec::new();
         };
-        self.sync.details_requested = true;
         let generation = self.sync.details_generation;
         let (field, id, full) = match peer {
             ChatPeer::Private(id) => ("user_id", id, "getUserFullInfo"),
@@ -1791,13 +1979,12 @@ impl CoreState {
                         self.sync.read.pending = None;
                         if kind == "ok" {
                             self.sync.read.reported = newest;
-                        } else if kind == "error"
-                            && !self.sync.read.retried
-                            && self.sync.read.deadline.is_none()
-                            && !self.sync.read.visible.is_empty()
+                            self.sync.read.retried = false;
+                        } else if kind == "error" && transient_failure(value) && self.window_focused
                         {
-                            self.sync.read.retried = true;
-                            self.sync.read.deadline = Some(Instant::now() + Duration::from_secs(3));
+                            self.sync.read.defer_retry(Instant::now());
+                        } else {
+                            self.sync.read.retried = false;
                         }
                     }
                     false
@@ -1853,11 +2040,15 @@ impl CoreState {
             self.sync.presence_updated = true;
         }
         if let Some(chat) = value["chat_id"].as_i64() {
-            if kind == "updateChatDraftMessage" && !crate::store::scoped_draft(value) {
-                if self.store.active_chat == Some(chat) {
+            if kind == "updateChatDraftMessage" {
+                let scope = crate::store::message_scope(value);
+                if !crate::store::scoped_draft(value) && self.store.active_chat == Some(chat) {
                     self.sync.draft.cloud_update_seen = true;
                 }
-                self.accept_cloud_draft(chat, &value["draft_message"]);
+                // A legacy thread ID alone cannot distinguish a forum from a discussion.
+                if scope.is_some() || !crate::store::scoped_draft(value) {
+                    self.accept_cloud_draft((chat, scope), &value["draft_message"]);
+                }
             }
             for pending in self
                 .sync
@@ -1909,165 +2100,82 @@ impl CoreState {
         true
     }
 
-    fn composer_draft(&self) -> (&str, Option<i64>) {
-        match self.draft_source() {
-            Some((InputMode::Reply(id), text, _)) => (text, Some(id)),
-            Some((_, text, _)) => (text, None),
-            None => ("", None),
-        }
+    pub(crate) fn reset_downloads(&mut self) {
+        self.sync.waiting.clear();
+        self.sync.media.clear();
     }
 
-    fn draft_fingerprint(&self) -> u64 {
-        let mut hash = DefaultHasher::new();
-        self.composer_draft().hash(&mut hash);
-        hash.finish()
+    fn manual_slots_full(&self) -> bool {
+        self.sync
+            .media
+            .iter()
+            .filter(|op| !op.cancel || op.previous_download.is_some())
+            .count()
+            >= usize::from(self.parallel_downloads.clamp(1, 6))
     }
 
-    pub fn reset_draft_snapshot(&mut self) {
-        if let Some(chat) = self.store.active_chat {
-            self.sync
-                .draft
-                .failed
-                .retain(|key| *key != (chat, self.store.message_scope));
-        }
-        self.sync.draft.fingerprint = self.draft_fingerprint();
-        self.sync.draft.deadline = None;
+    pub fn download_queued(&self, id: i32) -> bool {
+        self.sync.waiting.iter().any(|job| job.file == id)
     }
 
-    /// Whether TDLib still owes an acknowledgement for this chat/topic's draft.
-    pub fn draft_pending(&self) -> bool {
-        self.store.active_chat.is_some_and(|chat| {
-            let key = (chat, self.store.message_scope);
-            self.sync.draft.pending.iter().any(|(id, _)| *id == key)
-        })
-    }
-
-    pub fn observe_draft(&mut self, now: Instant) {
-        if (self.demo && !self.demo_drafts) || self.store.active_chat.is_none() {
-            return;
-        }
-        let fingerprint = self.draft_fingerprint();
-        if fingerprint != self.sync.draft.fingerprint {
-            self.sync.draft.fingerprint = fingerprint;
-            self.sync.draft.deadline = Some(now + Duration::from_millis(1500));
-        }
-    }
-
-    pub fn flush_draft(&mut self, now: Instant, force: bool) -> Option<Value> {
-        let chat = self.store.active_chat?;
-        let key = (chat, self.store.message_scope);
-        if force {
-            self.observe_draft(now);
-        }
-        if (self.demo && !self.demo_drafts)
-            || (!self
-                .sync
-                .draft
-                .deadline
-                .is_some_and(|deadline| force || deadline <= now)
-                && !(force && self.sync.draft.failed.contains(&key)))
-        {
+    pub(crate) fn download_source(&self, id: i32) -> Option<i64> {
+        if id <= 0 || self.requested_files.contains(&id) {
             return None;
         }
-        self.sync.draft.deadline = None;
-        let generation = self.next_sync_generation();
-        let (text, reply) = self.composer_draft();
-        let mut request = actions::set_draft(chat, text, reply);
-        self.scope_outgoing_request(&mut request);
-        tag(&mut request, generation);
-        self.sync.draft.pending.retain(|(id, _)| *id != key);
-        if self.sync.draft.pending.len() == 16 {
-            self.sync.draft.pending.pop_front();
-        }
-        self.sync.draft.pending.push_back((key, generation));
-        self.sync.draft.failed.retain(|id| *id != key);
-        Some(request)
-    }
-
-    fn receive_draft(&mut self, value: &Value, chat: i64, generation: u64) -> bool {
-        let Some(index) = self
-            .sync
-            .draft
-            .pending
+        self.store
+            .messages
             .iter()
-            .position(|&((id, _), gen_id)| id == chat && gen_id == generation)
-        else {
-            return false;
-        };
-        let (key, _) = self.sync.draft.pending.remove(index).unwrap();
-        if value["@type"] == "error" {
-            if self.sync.draft.failed.len() == 16 {
-                self.sync.draft.failed.pop_front();
-            }
-            self.sync.draft.failed.push_back(key);
-            if self.store.active_chat == Some(chat) && key.1 == self.store.message_scope {
-                self.sync_error(value, "草稿同步失败");
-                return true;
-            }
-        }
-        false
+            .chain(&self.store.search_results)
+            .find_map(|m| {
+                let media = m.media.as_ref()?;
+                (media.kind.is_large_file()
+                    && media.detail_file() == (id, None)
+                    && !self.media_hidden(m)
+                    && !m
+                        .info
+                        .extras()
+                        .media_meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.downloading))
+                .then_some(m.id)
+            })
     }
 
-    fn accept_cloud_draft(&mut self, chat: i64, value: &Value) {
-        if self.demo
-            || self
-                .sync
-                .draft
-                .pending
-                .iter()
-                .any(|(id, _)| *id == (chat, None))
-            || self.sync.draft.failed.contains(&(chat, None))
+    // FIFO admission only. TDLib owns the file parts, sessions and DC resource limits.
+    // Do not start a deferred request after the source was replaced or hidden.
+    pub(crate) fn pump_manual_downloads(&mut self, worker: &TdWorker) -> bool {
+        if self.sync.waiting.is_empty()
+            || self.sync.draining
+            || self.auth.state != "authorizationStateReady"
         {
-            return;
+            return false;
         }
-        let content = value
-            .pointer("/input_message_text/text/text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let reply = value
-            .pointer("/reply_to/message_id")
-            .and_then(Value::as_i64)
-            .filter(|id| *id > 0);
-        if self.store.active_chat != Some(chat) {
-            self.drafts.retain(|(id, saved)| {
-                *id != chat
-                    || (saved.text == content
-                        && match saved.mode {
-                            InputMode::Reply(id) => reply == Some(id),
-                            InputMode::Send => reply.is_none(),
-                            _ => true,
-                        })
-            });
-            return;
+        let mut changed = false;
+        while !self.manual_slots_full() && self.sync.media.len() < 16 {
+            let Some(job) = self.sync.waiting.pop_front() else {
+                break;
+            };
+            changed = true;
+            if job.chat == self.chat_generation
+                && job.scope == self.store.message_scope
+                && self.download_source(job.file) == Some(job.message)
+            {
+                self.control_large_file(worker, job.file, false);
+            }
         }
-        if self.store.message_scope.is_some()
-            || self.composer_focus
-            || self.sync.draft.deadline.is_some()
-            || self.suspended_input.is_some()
-            || !matches!(
-                self.input_mode,
-                InputMode::Off | InputMode::Send | InputMode::Reply(_)
-            )
-        {
-            return;
-        }
-        if !matches!(self.input_mode,InputMode::Reply(id) if Some(id)==reply) {
-            self.reply_quote = None;
-        }
-        self.draft = limited(Some(content), 65536);
-        self.draft_cursor = usize::MAX;
-        self.input_mode = reply.map_or(
-            if self.draft.is_empty() {
-                InputMode::Off
-            } else {
-                InputMode::Send
-            },
-            InputMode::Reply,
-        );
-        self.reset_draft_snapshot();
+        changed
     }
 
     pub fn control_large_file(&mut self, worker: &TdWorker, id: i32, active: bool) {
+        if let Some(i) = self.sync.waiting.iter().position(|job| job.file == id) {
+            if active {
+                self.sync.waiting.remove(i);
+            }
+            return;
+        }
+        if !active && self.requested_files.contains(&id) {
+            return;
+        }
         let previous = self
             .sync
             .media
@@ -2076,16 +2184,25 @@ impl CoreState {
         if previous.is_some_and(|index| self.sync.media[index].cancel || !active) {
             return;
         }
-        if !active
-            && self
-                .sync
-                .media
-                .iter()
-                .filter(|op| !op.cancel || op.previous_download.is_some())
-                .count()
-                >= 3
-        {
-            self.sync_error(&Value::Null, "下载任务已满，请稍后重试");
+        if !active && self.manual_slots_full() {
+            if self.sync.waiting.len() < 16
+                && let Some(message) = self.download_source(id)
+            {
+                self.sync.waiting.push_back(WaitingDownload {
+                    chat: self.chat_generation,
+                    scope: self.store.message_scope,
+                    message,
+                    file: id,
+                });
+                self.failed_files.remove(&id);
+                self.notice = Some(format!(
+                    "已加入下载队列，前面有 {} 项",
+                    self.sync.waiting.len() - 1
+                ));
+                self.notice_error = false;
+            } else {
+                self.sync_error(&Value::Null, "下载队列已满或文件已不可用");
+            }
             return;
         }
         if previous.is_none() && self.sync.media.len() >= 16 {
@@ -2098,6 +2215,8 @@ impl CoreState {
                 "@extra":format!("media-cancel:{id}:{generation}")})
         } else {
             let mut request = actions::download(id);
+            // Manual files and videos take precedence over speculative media (16).
+            request["priority"] = json!(32);
             request["@extra"] = json!(format!("media-download:{id}:{generation}"));
             request
         };
@@ -2107,6 +2226,7 @@ impl CoreState {
                 id,
                 generation,
                 cancel: active,
+                started: previous.as_ref().is_some_and(|op| op.started),
                 stopped_during_cancel: false,
 
                 previous_download: previous.map(|op| op.generation),
@@ -2173,7 +2293,7 @@ impl CoreState {
     }
 
     pub fn large_file_pending(&self, id: i32) -> bool {
-        self.sync.media.iter().any(|op| op.id == id)
+        self.sync.media.iter().any(|op| op.id == id) || self.download_queued(id)
     }
 
     pub fn cancelling_large_file(&self, id: i32) -> bool {
@@ -2193,7 +2313,13 @@ impl CoreState {
             self.failed_files.remove(&id);
             return true;
         }
-        if local["is_downloading_active"] == false || local["can_be_downloaded"] == false {
+        // TDLib may first acknowledge a queued transfer with active=false.
+        // A cancellation has its own acknowledgement and can stop a queued file.
+        let op = &mut self.sync.media[index];
+        op.started |= local["is_downloading_active"] == true;
+        if local["can_be_downloaded"] == false
+            || (local["is_downloading_active"] == false && (op.started || op.cancel))
+        {
             if self.sync.media[index].cancel {
                 self.sync.media[index].stopped_during_cancel = true;
                 return true;
@@ -2214,6 +2340,7 @@ impl CoreState {
 
     pub fn request_queue_failed(&mut self, extra: &str) {
         if extra.starts_with("draft:")
+            || extra.starts_with("catchup:")
             || extra.starts_with("history:")
             || extra.starts_with("jump:")
             || extra.starts_with("search:")
@@ -2254,6 +2381,8 @@ fn limited(value: Option<&str>, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod wake;
+
     #[test]
     fn saturated_queue_retries_batch_and_storage_without_denials() {
         let mut app = live_app();
@@ -2333,6 +2462,59 @@ mod tests {
         assert!(app.requested_files.is_empty());
     }
     #[test]
+    fn video_queues_without_failing_and_only_auto_fetches_the_poster() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        app.store.apply(&json!({"@type":"updateNewMessage","message":{"id":4,"chat_id":1,
+            "content":{"@type":"messageVideo","video":{"thumbnail":{"file":{"id":41}},"video":{"id":42,"size":8000}}}}}));
+        let video = app.store.messages.last().unwrap().media.as_ref().unwrap();
+        assert_eq!(video.timeline_id(), Some(41));
+        app.visible_media = vec![41];
+        assert_eq!(app.visible_media_download().unwrap()["file_id"], 41);
+        assert!(app.visible_media_download().is_none());
+        app.control_large_file(&worker, 42, false);
+        let download = request(&commands);
+        deliver(
+            &mut app,
+            &download,
+            json!({"@type":"file","id":42,"local":{"can_be_downloaded":true,"is_downloading_active":false}}),
+        );
+        assert!(app.large_file_pending(42));
+        assert!(!app.failed_files.contains(&42));
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateFile","file":{"id":42,"local":{"is_downloading_active":true}}}),
+        ));
+        app.apply(TdEvent::Update(json!({"@type":"updateFile","file":{"id":42,"local":{"is_downloading_completed":true,"path":"/test.mp4"}}})));
+        assert!(!app.large_file_pending(42));
+        assert_eq!(
+            app.store
+                .messages
+                .last()
+                .unwrap()
+                .media
+                .as_ref()
+                .unwrap()
+                .detail_file(),
+            (42, Some("/test.mp4"))
+        );
+        app.store.apply(
+            &json!({"@type":"updateNewMessage","message":{"id":5,"chat_id":1,
+            "content":{"@type":"messageVideo","video":{"video":{"id":43,"size":8000}}}}}),
+        );
+        assert_eq!(
+            app.store
+                .messages
+                .last()
+                .unwrap()
+                .media
+                .as_ref()
+                .unwrap()
+                .timeline_id(),
+            None
+        );
+    }
+
+    #[test]
     fn stopping_during_failed_cancel_does_not_hold_manual_quota() {
         let mut app = live_app();
         let (worker, commands) = TdWorker::test_pair();
@@ -2411,6 +2593,28 @@ mod tests {
         json!({"@type":"message", "chat_id":chat, "id":id, "content":{
             "@type":"messageText", "text":{"text":format!("消息 {id}")}
         }})
+    }
+
+    #[test]
+    fn spoiler_edits_are_hidden_in_the_timeline_pin_and_discussion() {
+        let mut app = live_app();
+        let (worker, _requests) = TdWorker::test_pair();
+        app.store.chat_mut_by_id(1).unwrap().pinned_message = Some(crate::store::PinnedBanner {
+            id: 2,
+            excerpt: "original".into(),
+        });
+        app.revealed_spoilers.insert(2);
+        let mut edit = json!({"@type":"updateMessageContent", "chat_id":2, "message_id":2,
+            "new_content":{"@type":"messageText", "text":crate::markdown::formatted_text("答案😀||秘密||。")}});
+        app.apply(TdEvent::Update(edit.clone()));
+        assert!(app.revealed_spoilers.contains(&2));
+        edit["chat_id"] = json!(1);
+        app.apply(TdEvent::Update(edit));
+        assert!(!app.revealed_spoilers.contains(&2));
+        let pin = app.store.chat(1).unwrap().pinned_message.as_ref().unwrap();
+        assert_eq!(pin.excerpt, "答案😀██。");
+        assert!(app.open_discussion(&worker, 2));
+        assert_eq!(app.active_thread.unwrap().title, "答案😀██。");
     }
 
     #[test]
@@ -2550,6 +2754,12 @@ mod tests {
         let mut app = live_app();
         let (worker, rx) = TdWorker::test_pair();
         app.store.apply(&json!({"@type":"updateMessageContent","chat_id":1,"message_id":2,"new_content":{"@type":"messageAnimation","animation":{"animation":{"id":87},"thumbnail":{"file":{"id":4}}}}}));
+        app.operation(&worker, Action::SaveGif);
+        assert!(
+            rx.try_recv().is_err(),
+            "unknown save permission must not grant access"
+        );
+        app.store.messages[1].info.extras_mut().can_save = Some(true);
         app.operation(&worker, Action::SaveGif);
         let gif = request(&rx);
         assert_eq!(gif["animation"]["id"], 87);
@@ -2841,6 +3051,331 @@ mod tests {
     }
 
     #[test]
+    fn daily_text_selection_is_independent_permission_checked_and_revoked() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        let now = Instant::now();
+        let check = |app: &mut CoreState, id| {
+            app.dispatch(&worker, crate::Command::PrepareTextSelection(id), now)
+        };
+        let permitted = |app: &CoreState| crate::menu::selectable(app, &app.store.messages[0]);
+        assert!(!permitted(&app));
+        check(&mut app, 1);
+        check(&mut app, 1);
+        let req = request(&rx);
+        assert_eq!(req["@type"], "getMessageProperties");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.selected_message, Some(2));
+        let props = json!({"@type":"messageProperties","can_be_copied":true,"can_be_saved":true});
+        deliver(&mut app, &req, props.clone());
+        assert!(permitted(&app));
+        app.apply(TdEvent::Update(json!({"@type":"updateMessageContent","chat_id":1,"message_id":1,"new_content":{"@type":"messageText","text":{"text":"edited"}}})));
+        assert!(!permitted(&app));
+        check(&mut app, 1);
+        let denied = request(&rx);
+        deliver(
+            &mut app,
+            &denied,
+            json!({"@type":"messageProperties","can_be_copied":false,"can_be_saved":true}),
+        );
+        deliver(&mut app, &req, props.clone());
+        assert!(!permitted(&app));
+        check(&mut app, 2);
+        let other = request(&rx);
+        app.apply(TdEvent::Update(json!({"@type":"updateChatHasProtectedContent","chat_id":1,"has_protected_content":true})));
+        deliver(&mut app, &other, props);
+        assert!(!crate::menu::selectable(&app, &app.store.messages[1]));
+        check(&mut app, 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn daily_forward_denial_and_queue_failure_never_navigate() {
+        for allowed in [false, true] {
+            let mut app = live_app();
+            let (worker, rx) = TdWorker::test_pair();
+            app.multi_select = vec![1];
+            interaction::perform(&mut app, &worker, Action::MultiForward);
+            let check = request(&rx);
+            deliver(
+                &mut app,
+                &check,
+                json!({"@type":"messageProperties","can_be_forwarded":allowed}),
+            );
+            drop(rx);
+            app.dispatch(&worker, crate::Command::ForwardAndOpen(2), Instant::now());
+            assert_eq!(app.store.active_chat, Some(1));
+            assert_eq!(app.multi_select, vec![1]);
+            assert!(!app.batch_submitted());
+            assert!(app.notice_error);
+        }
+    }
+    #[test]
+    fn daily_forward_explicit_source_and_protected_batch_changes() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        let mut row = message(1, 900);
+        row["forward_info"] = json!({"origin":{"@type":"messageOriginUser","sender_user_id":80},"source":{"@type":"forwardSource","chat_id":1,"message_id":1}});
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateNewMessage","message":row}),
+        ));
+        app.open_forward_origin(&worker, 900);
+        assert_eq!(app.selected_message, Some(1));
+        assert!(rx.try_recv().is_err());
+        app.multi_select = vec![1];
+        interaction::perform(&mut app, &worker, Action::MultiForward);
+        let pending = request(&rx);
+        app.apply(TdEvent::Update(json!({"@type":"updateChatHasProtectedContent","chat_id":1,"has_protected_content":true})));
+        deliver(
+            &mut app,
+            &pending,
+            json!({"@type":"messageProperties","can_be_forwarded":true}),
+        );
+        app.dispatch(&worker, crate::Command::ForwardAndOpen(2), Instant::now());
+        assert_eq!(app.store.active_chat, Some(1));
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn daily_pinned_window_reaches_past_500_and_keeps_a_fixed_budget() {
+        let mut app = live_app();
+        app.inline_search = true;
+        let (worker, rx) = TdWorker::test_pair();
+        app.search_chat(&worker, String::new(), crate::parity::MediaFilter::Pinned);
+        for page in 0..12 {
+            let req = request(&rx);
+            let high = 700 - page * 50;
+            let rows: Vec<_> = (high - 49..=high).rev().map(|id| message(1, id)).collect();
+            deliver(
+                &mut app,
+                &req,
+                json!({"@type":"foundChatMessages","messages":rows,"next_from_message_id":high-50}),
+            );
+            assert!(app.store.search_results.len() <= 500);
+            assert_eq!(app.store.search_results.last().unwrap().id, high - 49);
+            assert!(app.search_has_more());
+            app.more_search(&worker);
+        }
+        let req = request(&rx);
+        deliver(
+            &mut app,
+            &req,
+            json!({"@type":"foundChatMessages","messages":[],"next_from_message_id":0}),
+        );
+        assert!(!app.search_has_more());
+    }
+
+    #[test]
+    fn daily_global_append_keeps_chat_identity_titles_and_retry() {
+        let mut app = live_app();
+        app.inline_search = true;
+        let (worker, rx) = TdWorker::test_pair();
+        let now = Instant::now();
+        app.quick_switcher = Some(crate::QuickSwitcher {
+            query: "release".into(),
+            global_messages: true,
+            ..Default::default()
+        });
+        app.service_global_search(&worker, now);
+        assert!(app.global_search_status().is_some());
+        app.service_global_search(&worker, now + Duration::from_secs(1));
+        let first = request(&rx);
+        let page = |rows: Vec<Value>, next: &str| json!({"@type":"foundMessages","messages":rows,"next_offset":next});
+        deliver(&mut app, &first, page(vec![message(777, 9)], "cursor"));
+        app.service_global_search(&worker, now + Duration::from_secs(2));
+        let title = request(&rx);
+        assert!(app.more_global(&worker));
+        let second = request(&rx);
+        assert_eq!(second["offset"], "cursor");
+        deliver(
+            &mut app,
+            &second,
+            page(
+                vec![message(777, 9), message(1, 9), message(777, 8)],
+                "last",
+            ),
+        );
+        deliver(
+            &mut app,
+            &title,
+            json!({"@type":"chat","id":777,"title":"project"}),
+        );
+        assert_eq!(app.quick_entries().len(), 3);
+        assert_eq!(app.global_hit_key(0), Some((777, 9)));
+        assert_eq!(app.global_hit_key(1), Some((1, 9)));
+        assert_eq!(app.quick_entries()[0].1, "project");
+        assert_eq!(app.quick_entries()[2].1, "project");
+        assert!(app.more_global(&worker));
+        let last = request(&rx);
+        deliver(&mut app, &last, json!({"@type":"error","code":429}));
+        assert!(app.global_search_status().is_some() && app.more_global(&worker));
+        let retry = request(&rx);
+        assert_eq!(retry["offset"], "last");
+        deliver(&mut app, &retry, page(vec![message(1, 9)], "no-progress"));
+        assert!(!app.global_has_more());
+        assert_eq!(app.quick_entries().len(), 3);
+        assert!(app.global_search_status().is_none());
+    }
+
+    #[test]
+    fn daily_search_cancel_invalidates_unloaded_step_and_keeps_retryable_errors() {
+        let mut app = live_app();
+        app.inline_search = true;
+        let (worker, rx) = TdWorker::test_pair();
+        app.search_chat(&worker, "one".into(), crate::parity::MediaFilter::All);
+        let query = request(&rx);
+        deliver(
+            &mut app,
+            &query,
+            json!({"@type":"foundChatMessages","messages":[message(1,777)],"next_from_message_id":776}),
+        );
+        app.step_search(&worker, 777);
+        let jump = request(&rx);
+        app.more_search(&worker);
+        let more = request(&rx);
+        deliver(&mut app, &more, json!({"@type":"error","code":429}));
+        assert!(app.search_has_more() && app.search_failed());
+        app.clear_message_search();
+        deliver(
+            &mut app,
+            &jump,
+            json!({"@type":"messages","messages":[message(1,777)]}),
+        );
+        assert!(!app.store.context_window && !app.search_failed());
+        assert_ne!(app.selected_message, Some(777));
+    }
+
+    #[test]
+    fn daily_search_keeps_pages_edit_and_anchor_and_rejects_stale_results() {
+        use crate::parity::MediaFilter;
+        let mut app = live_app();
+        app.inline_search = true;
+        app.timeline_anchor = Some((2, 4));
+        app.input_mode = crate::InputMode::Edit(2);
+        app.draft = "unsaved changes".into();
+        let (worker, rx) = TdWorker::test_pair();
+        app.search_chat(&worker, "first".into(), MediaFilter::All);
+        let old = request(&rx);
+        app.search_chat(&worker, String::new(), MediaFilter::Pinned);
+        let req = request(&rx);
+        assert_eq!(req["filter"]["@type"], "searchMessagesFilterPinned");
+        let rows = |ids: Vec<i64>, next| json!({"@type":"foundChatMessages","messages":ids.into_iter().map(|i|message(1,i)).collect::<Vec<_>>(),"next_from_message_id":next});
+        deliver(&mut app, &req, rows(vec![4, 3], 3));
+        deliver(&mut app, &old, rows(vec![40], 0));
+        assert!(app.search_has_more());
+        app.more_search(&worker);
+        let page = request(&rx);
+        assert_eq!(page["from_message_id"], 3);
+        deliver(&mut app, &page, rows(vec![3, 2, 1], 0));
+        assert_eq!(
+            app.store
+                .search_results
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            vec![4, 3, 2, 1]
+        );
+        assert!(!app.search_has_more());
+        assert_eq!(app.timeline_anchor, Some((2, 4)));
+        app.step_search(&worker, 1);
+        assert_eq!(app.selected_message, Some(1));
+        assert!(app.show_search && app.reveal_message);
+        assert_eq!(app.draft, "unsaved changes");
+        assert!(matches!(app.input_mode, crate::InputMode::Edit(2)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cold_open_fills_short_pages_without_scroll_or_replacing_live_messages() {
+        let mut app = live_app();
+        let (worker, requests) = TdWorker::test_pair();
+        app.selected_chat = Some(2);
+        let first = app.open_selected().pop().unwrap();
+        let mut live = message(2, 600);
+        live["content"]["text"]["text"] = json!("live edit");
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateNewMessage","message":live}),
+        ));
+        deliver(
+            &mut app,
+            &first,
+            json!({"@type":"messages","messages":[message(2,600)]}),
+        );
+        app.service(&worker, Instant::now(), true);
+        let older = request(&requests);
+        assert_eq!(older["from_message_id"], 600);
+        assert_eq!(older["only_local"], false);
+        assert!(app.history_loading);
+        app.timeline_anchor = Some((600, 4));
+        deliver(
+            &mut app,
+            &older,
+            json!({"@type":"messages","messages":[message(2,600),message(2,580)]}),
+        );
+        app.service(&worker, Instant::now(), true);
+        let next = request(&requests);
+        assert_eq!(next["from_message_id"], 580);
+        let rows: Vec<_> = (531..=580).rev().map(|id| message(2, id)).collect();
+        deliver(&mut app, &next, json!({"@type":"messages","messages":rows}));
+        app.service(&worker, Instant::now(), true);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(app.store.messages.len(), 51);
+        assert_eq!(app.store.messages.last().unwrap().text, "live edit");
+        assert_eq!(app.timeline_anchor, Some((600, 4)));
+        assert_eq!(app.selected_message, Some(600));
+        assert!(!app.history_loading);
+    }
+
+    #[test]
+    fn cold_open_stops_on_duplicate_empty_denied_or_switched_history() {
+        for end in ["duplicate", "empty", "denied", "switch"] {
+            let mut app = live_app();
+            let (worker, requests) = TdWorker::test_pair();
+            app.selected_chat = Some(2);
+            let first = app.open_selected().pop().unwrap();
+            let page = json!({"@type":"messages","messages":[message(2,70)]});
+            deliver(&mut app, &first, page.clone());
+            app.service(&worker, Instant::now(), true);
+            let older = request(&requests);
+            match end {
+                "empty" => {
+                    deliver(&mut app, &older, json!({"@type":"messages","messages":[]}));
+                }
+                "denied" => {
+                    deliver(&mut app, &older, json!({"@type":"error","code":429}));
+                }
+                "switch" => {
+                    app.selected_chat = Some(3);
+                    app.open_selected();
+                    assert!(!deliver(&mut app, &older, page).1);
+                }
+                _ => {
+                    deliver(&mut app, &older, page);
+                }
+            }
+            app.service(&worker, Instant::now(), true);
+            assert!(requests.try_recv().is_err(), "{end}");
+        }
+    }
+
+    #[test]
+    fn cold_open_fills_topics_with_a_hard_page_budget() {
+        let mut app = live_app();
+        let (worker, requests) = TdWorker::test_pair();
+        app.open_forum_topic(&worker, 1, 7, "seven".into());
+        for id in (97..=100).rev() {
+            let req = request(&requests);
+            assert_eq!(req["@type"], "getForumTopicHistory");
+            assert_eq!(req["forum_topic_id"], 7);
+            let mut row = message(1, id);
+            row["topic_id"] = json!({"@type":"messageTopicForum","forum_topic_id":7});
+            deliver(&mut app, &req, json!({"@type":"messages","messages":[row]}));
+            app.service(&worker, Instant::now(), true);
+        }
+        assert!(requests.try_recv().is_err());
+        assert_eq!(app.load_older().unwrap()["from_message_id"], 97);
+    }
+
+    #[test]
     fn opening_with_unread_outside_latest_history_fetches_the_boundary() {
         let mut app = live_app();
         app.selected_chat = Some(2);
@@ -3005,6 +3540,286 @@ mod tests {
     }
 
     #[test]
+    fn draft_scope_roundtrip_preserves_reply_quote_cursor_and_main_preview() {
+        let mut app = live_app();
+        let (worker, _commands) = TdWorker::test_pair();
+        app.input_mode = InputMode::Send;
+        app.draft = "main".into();
+        app.open_forum_topic(&worker, 1, 11, "A".into());
+        app.input_mode = InputMode::Reply(120);
+        app.draft = "||topic A||".into();
+        app.reply_quote = Some("quote A".into());
+        app.draft_cursor = 3;
+        app.open_forum_topic(&worker, 1, 12, "B".into());
+        assert!(app.draft.is_empty());
+        assert!(app.reply_quote.is_none());
+        app.input_mode = InputMode::Send;
+        app.draft = "topic B".into();
+        app.exit_forum_topic(&worker);
+        assert_eq!(app.draft, "main");
+        app.open_forum_topic(&worker, 1, 11, "A".into());
+        assert_eq!(app.local_draft_preview(1), Some("main"));
+        assert_eq!(app.draft, "||topic A||");
+        assert_eq!(app.input_mode, InputMode::Reply(120));
+        assert_eq!(app.reply_quote.as_deref(), Some("quote A"));
+        assert_eq!(app.draft_cursor, 3);
+        app.open_forum_topic(&worker, 1, 12, "B".into());
+        assert_eq!(app.draft, "topic B");
+        assert!(app.reply_quote.is_none());
+    }
+
+    #[test]
+    fn draft_failed_write_survives_navigation_and_stale_cloud_snapshot() {
+        let mut app = live_app();
+        app.input_mode = InputMode::Send;
+        app.draft = "offline".into();
+        app.selected_chat = Some(2);
+        let req = app.open_selected().remove(0);
+        deliver(&mut app, &req, json!({"@type":"error","code":503}));
+        app.selected_chat = Some(1);
+        app.open_selected();
+        app.composer_focus = false;
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateChatDraftMessage","chat_id":1,
+            "draft_message":{"input_message_text":{"text":{"text":"other device"}}}}),
+        ));
+        assert_eq!(app.draft, "offline");
+        assert!(
+            app.flush_draft(Instant::now(), true).is_none(),
+            "conflict must not overwrite other device"
+        );
+        assert!(app.notice.as_deref().unwrap().contains("暂停同步"));
+        assert!(!app.resume_drafts());
+        app.draft.push('!');
+        let edited = app.flush_draft(Instant::now(), true).unwrap();
+        assert_eq!(
+            edited["draft_message"]["input_message_text"]["text"]["text"],
+            "offline!"
+        );
+    }
+
+    #[test]
+    fn draft_retry_preserves_new_edits_and_never_replays_permanent_errors() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        let now = Instant::now();
+        app.input_mode = InputMode::Send;
+        for code in [400, 403, 429] {
+            app.draft = format!("original {code}");
+            let req = app.flush_draft(now, true).unwrap();
+            deliver(&mut app, &req, json!({"@type":"error","code":code}));
+            assert!(!app.resume_drafts());
+            assert!(app.flush_draft(now, true).is_none());
+        }
+        app.draft = "temporary".into();
+        let old = app.flush_draft(now, true).unwrap();
+        deliver(&mut app, &old, json!({"@type":"error","code":503}));
+        app.draft = "new edit".into();
+        app.observe_draft(now);
+        assert!(app.resume_drafts());
+        app.retry_drafts(&worker);
+        assert!(commands.try_recv().is_err());
+        let new = app
+            .flush_draft(now + Duration::from_millis(1500), false)
+            .unwrap();
+        assert_eq!(
+            new["draft_message"]["input_message_text"]["text"]["text"],
+            "new edit"
+        );
+        deliver(&mut app, &old, json!({"@type":"error","code":500}));
+        assert!(app.draft_pending());
+        deliver(&mut app, &new, json!({"@type":"ok"}));
+        assert!(!app.resume_drafts());
+        assert!(!app.draft_pending());
+    }
+
+    #[test]
+    fn draft_queue_failure_retries_on_resume_and_not_again_after_send() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        for _ in 0..128 {
+            worker.request(Value::Null).unwrap();
+        }
+        let now = Instant::now();
+        app.input_mode = InputMode::Send;
+        app.draft = "unsent".into();
+        let req = app.flush_draft(now, true).unwrap();
+        assert!(!send_request(&mut app, &worker, req));
+        assert!(!app.draft_pending());
+        assert_eq!(commands.try_iter().count(), 128);
+        assert!(app.resume_drafts());
+        app.service(&worker, now, false);
+        assert!(
+            !commands
+                .try_iter()
+                .any(|c| matches!(c,TdCommand::Request(v) if v["@type"] == "setChatDraftMessage"))
+        );
+        app.retry_drafts(&worker);
+        let retry = request(&commands);
+        assert_eq!(retry["@type"], "setChatDraftMessage");
+        assert!(crate::submit_composer(&mut app, &worker));
+        assert_eq!(request(&commands)["@type"], "sendMessage");
+        deliver(&mut app, &retry, json!({"@type":"error","code":503}));
+        assert!(!app.resume_drafts());
+        assert!(app.flush_draft(now, true).is_none());
+        assert!(app.draft.is_empty());
+    }
+
+    #[test]
+    fn draft_cloud_routes_only_to_matching_typed_scope_and_ignores_unsupported_content() {
+        let mut app = live_app();
+        let (worker, _commands) = TdWorker::test_pair();
+        app.open_forum_topic(&worker, 1, 7, "topic".into());
+        let cloud = |scope: MessageScope, draft: Value| {
+            TdEvent::Update(json!({
+                "@type":"updateChatDraftMessage", "chat_id":1, "topic_id":scope.json(), "draft_message":draft
+            }))
+        };
+        let draft = actions::set_draft(1, "||secret||", Some(23))["draft_message"].clone();
+        app.apply(cloud(MessageScope::Discussion(7), draft.clone()));
+        assert!(app.draft.is_empty());
+        app.apply(cloud(MessageScope::Forum(7), draft));
+        assert_eq!(app.draft, "||secret||");
+        assert_eq!(app.input_mode, InputMode::Reply(23));
+        assert_eq!(app.local_draft_preview(1), None);
+        app.apply(cloud(
+            MessageScope::Forum(7),
+            json!({"input_message_text":{"@type":"inputMessageVoiceNote"}}),
+        ));
+        assert_eq!(app.draft, "||secret||");
+        assert!(app.notice_error);
+        app.apply(cloud(MessageScope::Forum(7), Value::Null));
+        assert!(app.draft.is_empty());
+        assert_eq!(app.input_mode, InputMode::Off);
+    }
+
+    #[test]
+    fn draft_parent_cloud_update_is_available_after_leaving_a_topic() {
+        let mut app = live_app();
+        let (worker, _commands) = TdWorker::test_pair();
+        app.open_forum_topic(&worker, 1, 7, "topic".into());
+        app.input_mode = InputMode::Send;
+        app.draft = "local topic".into();
+        let parent = actions::set_draft(1, "||private||", Some(22));
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateChatDraftMessage", "chat_id":1,
+            "draft_message":parent["draft_message"]}),
+        ));
+        assert_eq!(app.draft, "local topic");
+        assert!(!app.draft_snippet(1).unwrap().contains("private"));
+        app.exit_forum_topic(&worker);
+        assert_eq!(app.draft, "||private||");
+        assert_eq!(app.input_mode, InputMode::Reply(22));
+        assert!(app.flush_draft(Instant::now(), true).is_none());
+    }
+
+    #[test]
+    fn draft_matching_echo_settles_a_failed_clear_but_does_not_restore_old_text() {
+        let mut app = live_app();
+        app.input_mode = InputMode::Send;
+        app.draft = "old".into();
+        app.reset_draft_snapshot();
+        app.draft.clear();
+        let clear = app.flush_draft(Instant::now(), true).unwrap();
+        assert!(clear["draft_message"].is_null());
+        deliver(&mut app, &clear, json!({"@type":"error","code":503}));
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateChatDraftMessage","chat_id":1,"draft_message":null}),
+        ));
+        assert!(!app.resume_drafts());
+        assert!(app.draft.is_empty());
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateChatDraftMessage","chat_id":1,
+            "draft_message":actions::set_draft(1,"new",None)["draft_message"]}),
+        ));
+        assert_eq!(app.draft, "new");
+    }
+
+    #[test]
+    fn draft_retry_stress_forgets_evicted_sources_instead_of_clearing_the_cloud() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        app.sync_connection_changed(false, Instant::now());
+        for topic in 1..=100 {
+            app.open_forum_topic(&worker, 1, topic, "topic".into());
+            assert_eq!(request(&commands)["@type"], "getForumTopicHistory");
+            assert!(commands.try_recv().is_err());
+            app.input_mode = InputMode::Send;
+            app.draft = format!("{topic}:{}", "x".repeat(65530));
+            let req = app.flush_draft(Instant::now(), true).unwrap();
+            deliver(&mut app, &req, json!({"@type":"error","code":500}));
+        }
+        app.exit_forum_topic(&worker);
+        assert_eq!(request(&commands)["@type"], "getChatHistory");
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.drafts.len(), 8);
+        assert!(!app.resume_drafts());
+        app.sync_connection_changed(true, Instant::now());
+        app.retry_drafts(&worker);
+        let mut ids = Vec::new();
+        for cmd in commands.try_iter() {
+            let TdCommand::Request(v) = cmd else {
+                panic!("expected draft")
+            };
+            assert_eq!(v["@type"], "setChatDraftMessage");
+            let topic = v["topic_id"]["forum_topic_id"].as_i64().unwrap();
+            assert!(
+                v["draft_message"]["input_message_text"]["text"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{topic}:"))
+            );
+            ids.push(topic);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (93..=100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn draft_reconnect_retries_once_in_the_original_topic_without_resending_messages() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        let connection = |state: &str| {
+            TdEvent::Update(json!({"@type":"updateConnectionState","state":{"@type":state}}))
+        };
+        app.apply(connection("connectionStateWaitingForNetwork"));
+        app.open_forum_topic(&worker, 1, 7, "A".into());
+        app.input_mode = InputMode::Reply(19);
+        app.draft = "||offline||".into();
+        app.exit_forum_topic(&worker);
+        let write = commands
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                TdCommand::Request(v) if v["@type"] == "setChatDraftMessage" => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        deliver(&mut app, &write, json!({"@type":"error","code":503}));
+        app.apply(connection("connectionStateReady"));
+        app.service(&worker, Instant::now(), true);
+        let retry = commands
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                TdCommand::Request(v) if v["@type"] == "setChatDraftMessage" => Some(v),
+                TdCommand::Request(v) if v["@type"] == "sendMessage" => panic!("message resent"),
+                _ => None,
+            })
+            .expect("retry parked draft on reconnect");
+        assert_ne!(retry["@extra"], write["@extra"]);
+        assert_eq!(retry["topic_id"]["forum_topic_id"], 7);
+        assert_eq!(retry["draft_message"], write["draft_message"]);
+        assert!(app.draft.is_empty());
+        deliver(&mut app, &retry, json!({"@type":"error","code":503}));
+        app.apply(connection("connectionStateReady"));
+        app.service(&worker, Instant::now(), true);
+        assert!(
+            !commands.try_iter().any(
+                |cmd| matches!(cmd,TdCommand::Request(v) if v["@type"] == "setChatDraftMessage")
+            )
+        );
+    }
+
+    #[test]
     fn draft_updates_protect_edits_and_debounce_latest_text_then_clear() {
         let mut app = live_app();
         let now = Instant::now();
@@ -3138,6 +3953,87 @@ mod tests {
     }
 
     #[test]
+    fn viewport_queue_rejection_defers_a_single_retry_and_does_not_read_hidden_rows() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        for _ in 0..128 {
+            worker.request(Value::Null).unwrap();
+        }
+        let now = Instant::now();
+        app.record_viewport(vec![11], true, now);
+        let due = now + Duration::from_millis(300);
+        assert!(app.report_viewport(&worker, due));
+        assert_eq!(commands.try_iter().count(), 128);
+        let retry = app
+            .next_sync_deadline(true)
+            .expect("queue saturation must not drop the receipt");
+        assert_eq!(retry, due + Duration::from_secs(3));
+        app.report_viewport(&worker, retry);
+        let queued = request(&commands);
+        assert_eq!(queued["message_ids"], json!([11]));
+        app.hide_viewport();
+        deliver(&mut app, &queued, json!({"@type":"error","code":503}));
+        assert!(app.next_sync_deadline(true).is_none());
+        app.report_viewport(&worker, retry + Duration::from_secs(5));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn viewport_reconnect_rearms_only_failed_visible_receipts_once() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        let connection = |state: &str| {
+            TdEvent::Update(json!({"@type":"updateConnectionState","state":{"@type":state}}))
+        };
+        app.apply(connection("connectionStateWaitingForNetwork"));
+        app.record_viewport(vec![14, 15], true, Instant::now());
+        for _ in 0..2 {
+            app.report_viewport(&worker, app.next_sync_deadline(true).unwrap());
+            let attempt = request(&commands);
+            deliver(&mut app, &attempt, json!({"@type":"error","code":503}));
+        }
+        assert!(app.next_sync_deadline(true).is_none());
+        app.apply(connection("connectionStateReady"));
+        let due = app
+            .next_sync_deadline(true)
+            .expect("fresh viewport check after reconnect");
+        app.apply(connection("connectionStateReady"));
+        assert_eq!(app.next_sync_deadline(true), Some(due));
+        // Another device caught up to 14 during the outage.
+        app.store.chat_mut_by_id(1).unwrap().read_inbox = 14;
+        app.report_viewport(&worker, due - Duration::from_millis(1));
+        assert!(commands.try_recv().is_err());
+        app.report_viewport(&worker, due);
+        let attempt = request(&commands);
+        assert_eq!(attempt["message_ids"], json!([15]));
+        deliver(&mut app, &attempt, json!({"@type":"ok"}));
+        app.apply(connection("connectionStateConnecting"));
+        app.apply(connection("connectionStateReady"));
+        assert!(app.next_sync_deadline(true).is_none());
+    }
+
+    #[test]
+    fn viewport_does_not_replay_denials_or_late_hidden_failures() {
+        for (code, hide) in [(403, false), (429, false), (503, true)] {
+            let mut app = live_app();
+            let (worker, commands) = TdWorker::test_pair();
+            let now = Instant::now();
+            app.record_viewport(vec![15], true, now);
+            app.report_viewport(&worker, now + Duration::from_millis(300));
+            let first = request(&commands);
+            if hide {
+                app.hide_viewport();
+            }
+            deliver(&mut app, &first, json!({"@type":"error","code":code}));
+            app.sync_connection_changed(false, now);
+            app.sync_connection_changed(true, now);
+            assert!(app.next_sync_deadline(true).is_none());
+            app.report_viewport(&worker, now + Duration::from_secs(5));
+            assert!(commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn viewport_errors_retry_once_without_a_new_frame() {
         let mut app = live_app();
         let (worker, commands) = TdWorker::test_pair();
@@ -3155,6 +4051,233 @@ mod tests {
         assert_ne!(first["@extra"], second["@extra"]);
         deliver(&mut app, &second, json!({"@type":"error"}));
         assert!(app.next_sync_deadline(true).is_none());
+    }
+
+    #[test]
+    fn composer_rejected_attachment_preserves_selection_caption_reply_and_new_input() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.input_mode = InputMode::Reply(1);
+        interaction::open_attachments(&mut app, false);
+        let path = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let picker = app.attachments.as_mut().unwrap();
+        picker.add_paths(vec![path.clone()]).unwrap();
+        picker.set_caption("**图😀**");
+        for limit in [1, 2] {
+            app.apply(TdEvent::Update(json!({"@type":"updateOption","name":"message_caption_length_max","value":{"@type":"optionValueInteger","value":limit}})));
+            interaction::perform(&mut app, &worker, Action::Confirm);
+            if limit == 1 {
+                assert!(rx.try_recv().is_err());
+                assert!(app.attachments.as_ref().unwrap().error.is_some());
+            }
+        }
+        let request = request(&rx);
+        assert_eq!(request["input_message_content"]["caption"]["text"], "图😀");
+        assert!(app.attachments.is_none());
+        app.draft = "新的输入".into();
+        deliver(
+            &mut app,
+            &request,
+            json!({"@type":"error","message":"rejected"}),
+        );
+        assert_eq!(app.draft, "新的输入");
+        assert!(
+            app.attachments.is_none(),
+            "a late failure must not steal focus"
+        );
+        assert!(app.recover_failed_draft());
+        assert_eq!(app.draft, "新的输入");
+        let picker = app.attachments.as_ref().unwrap();
+        assert_eq!(picker.selected, [path]);
+        assert_eq!(picker.caption, "**图😀**");
+        assert_eq!(picker.reply_to, Some(1));
+        assert!(picker.error.is_some());
+    }
+
+    #[test]
+    fn composer_failed_edit_does_not_replace_suspended_draft() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.input_mode = InputMode::Send;
+        app.draft = "原草稿".into();
+        interaction::begin_input(&mut app, InputMode::Edit(2));
+        app.draft = "**新文字**".into();
+        assert!(crate::submit_composer(&mut app, &worker));
+        let sent = request(&rx);
+        assert_eq!(sent["@type"], "editMessageText");
+        deliver(&mut app, &sent, json!({"@type":"error"}));
+        assert_eq!(app.draft, "原草稿");
+        assert!(app.has_failed_draft());
+        app.draft.clear();
+        assert!(app.recover_failed_draft());
+        assert_eq!(app.input_mode, InputMode::Edit(2));
+        assert_eq!(app.draft, "**新文字**");
+    }
+
+    #[test]
+    fn composer_rejects_overlong_text_before_queue_and_recovers_rejected_replies() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        app.input_mode = InputMode::Reply(1);
+        app.reply_quote = Some("引用".into());
+        app.draft = "中".repeat(4500);
+        assert!(!crate::submit_composer(&mut app, &worker));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.draft.chars().count(), 4500);
+        app.draft = "**原稿😀**".into();
+        app.draft_cursor = 2;
+        assert!(crate::submit_composer(&mut app, &worker));
+        let r = request(&commands);
+        assert!(app.draft.is_empty());
+        deliver(
+            &mut app,
+            &r,
+            json!({"@type":"error","message":"CHAT_WRITE_FORBIDDEN"}),
+        );
+        assert_eq!(app.draft, "**原稿😀**");
+        assert_eq!(app.input_mode, InputMode::Reply(1));
+        assert_eq!(app.reply_quote.as_deref(), Some("引用"));
+        assert_eq!(app.draft_cursor, 2);
+        assert!(app.notice_error && !app.has_failed_draft());
+    }
+
+    #[test]
+    fn composer_outbox_bounds_and_topic_isolation() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.set_message_scope(Some(MessageScope::Forum(3)));
+        app.input_mode = InputMode::Send;
+        let mut requests = Vec::new();
+        for n in 0..16 {
+            app.draft = format!("draft {n}");
+            assert!(crate::submit_composer(&mut app, &worker));
+            requests.push(request(&rx));
+        }
+        app.draft = "不要丢失".into();
+        assert!(!crate::submit_composer(&mut app, &worker));
+        assert_eq!(app.draft, "不要丢失");
+        assert!(rx.try_recv().is_err());
+        app.store.set_message_scope(Some(MessageScope::Forum(4)));
+        deliver(&mut app, &requests[0], json!({"@type":"error"}));
+        assert!(!app.has_failed_draft());
+        deliver(&mut app, &requests[1], json!({"@type":"message","id":11}));
+        assert!(crate::submit_composer(&mut app, &worker));
+        assert_eq!(request(&rx)["topic_id"]["forum_topic_id"], 4);
+        app.store.set_message_scope(Some(MessageScope::Forum(3)));
+        assert!(app.recover_failed_draft());
+        assert_eq!(app.draft, "draft 0");
+    }
+
+    #[test]
+    fn composer_late_errors_are_scoped_and_never_replace_new_typing() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        app.input_mode = InputMode::Send;
+        app.draft = "first".into();
+        assert!(crate::submit_composer(&mut app, &worker));
+        let first = request(&commands);
+        app.draft = "second".into();
+        assert!(crate::submit_composer(&mut app, &worker));
+        let second = request(&commands);
+        deliver(&mut app, &second, json!({"@type":"message","id":22}));
+        app.store.open(2);
+        deliver(
+            &mut app,
+            &first,
+            json!({"@type":"error","message":"failed"}),
+        );
+        assert!(!app.has_failed_draft());
+        assert!(app.draft.is_empty());
+        app.store.open(1);
+        app.draft = "third".into();
+        assert!(app.has_failed_draft());
+        assert!(!app.recover_failed_draft());
+        assert_eq!(app.draft, "third");
+        app.draft.clear();
+        assert!(app.recover_failed_draft());
+        assert_eq!(app.draft, "first");
+        assert!(!app.has_failed_draft());
+        deliver(&mut app, &second, json!({"@type":"error"}));
+        assert!(!app.has_failed_draft());
+    }
+
+    #[test]
+    fn cloud_entities_survive_reply_restore_and_sidebar_masks_spoilers() {
+        let mut app = live_app();
+        let formatted =
+            crate::markdown::formatted_text("😀 **加粗** ||秘密|| [链接](https://example.org)");
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateChatDraftMessage","chat_id":1,
+            "draft_message":{"reply_to":{"message_id":2},"input_message_text":{"text":formatted}}}),
+        ));
+        assert_eq!(app.input_mode, InputMode::Reply(2));
+        assert!(!app.store.chat(1).unwrap().draft_preview.contains("秘密"));
+        assert!(!app.draft_snippet(1).unwrap().contains("秘密"));
+        assert_eq!(
+            app.submit_input().unwrap()["input_message_content"]["text"],
+            formatted
+        );
+        app.draft.push('!');
+        let draft = app.flush_draft(Instant::now(), true).unwrap();
+        assert_eq!(
+            draft["draft_message"]["input_message_text"]["text"]["entities"],
+            formatted["entities"]
+        );
+    }
+
+    #[test]
+    fn caption_and_media_spoilers_are_revealed_independently() {
+        let mut app = live_app();
+        let (worker, _) = TdWorker::test_pair();
+        let content = json!({"@type":"messagePhoto","has_spoiler":true,"caption":crate::markdown::formatted_text("||秘密||"),"photo":{"sizes":[{"width":80,"photo":{"id":41}}]}});
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateNewMessage","message":{"chat_id":1,"id":3,"content":content}}),
+        ));
+        app.selected_message = Some(3);
+        interaction::perform(&mut app, &worker, Action::ToggleSpoiler);
+        assert!(app.revealed_spoilers.contains(&3));
+        assert!(app.media_hidden(app.selected_message().unwrap()));
+        interaction::perform(&mut app, &worker, Action::ToggleSpoiler);
+        interaction::perform(&mut app, &worker, Action::Preview);
+        assert!(!app.revealed_spoilers.contains(&3));
+        assert!(!app.media_hidden(app.selected_message().unwrap()));
+        app.apply(TdEvent::Update(json!({"@type":"updateMessageContent","chat_id":1,"message_id":3,"new_content":content})));
+        assert!(app.media_hidden(app.selected_message().unwrap()));
+    }
+
+    #[test]
+    fn media_spoilers_block_auto_download_and_gallery_until_revealed() {
+        let mut app = live_app();
+        let (worker, _) = TdWorker::test_pair();
+        for id in 3..=5 {
+            app.store.apply(&json!({"@type":"updateNewMessage","message":{"chat_id":1,"id":id,
+              "content":{"@type":"messagePhoto","has_spoiler":id==4,"photo":{"sizes":[{"width":80,"photo":{"id":id+10}}]}}}}));
+        }
+        app.selected_message = Some(4);
+        app.dispatch(
+            &worker,
+            crate::Command::ReportVisibleMedia(vec![14]),
+            Instant::now(),
+        );
+        assert!(app.visible_media.is_empty());
+        // A stale viewport report or an already cached file must not bypass the cover.
+        app.visible_media = vec![14];
+        assert!(app.selected_message().unwrap().has_spoiler());
+        assert!(app.visible_media_download().is_none());
+        assert!(app.preview_selected().is_none());
+        assert!(app.preview_message.is_none());
+        assert!(!app.can_export_media(Some(4)));
+        app.preview_message = Some(3);
+        app.step_preview(1);
+        assert_eq!(app.preview_message, Some(5));
+        app.close_preview();
+        app.selected_message = Some(4);
+        interaction::perform(&mut app, &worker, Action::ToggleSpoiler);
+        assert_eq!(app.visible_media_download().unwrap()["file_id"], 14);
+        app.preview_selected();
+        assert_eq!(app.preview_message, Some(4));
+        interaction::perform(&mut app, &worker, Action::ToggleSpoiler);
+        assert!(app.preview_message.is_none());
     }
 
     #[test]
@@ -3213,6 +4336,88 @@ mod tests {
         assert_eq!(chat.pinned_message.as_ref().unwrap().id, 16);
         assert_eq!(app.store.chat_ids().next(), Some(2));
         assert_eq!(app.draft, "cloud");
+    }
+
+    fn download_fixture() -> (CoreState, TdWorker, Receiver<TdCommand>) {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        for id in 20..=45 {
+            let content = if id % 2 == 0 {
+                json!({"@type":"messageVideo","video":{"video":{"id":id,"size":4000}}})
+            } else {
+                json!({"@type":"messageDocument","document":{"document":{"id":id,"size":3000}}})
+            };
+            app.store.apply(&json!({"@type":"updateNewMessage","message":{"id":id,"chat_id":1,"content":content}}));
+        }
+        (app, worker, commands)
+    }
+
+    #[test]
+    fn parallel_downloads_prioritize_manual_files_and_fill_slots_once() {
+        use crate::Command::*;
+        let (mut app, worker, commands) = download_fixture();
+        let now = Instant::now();
+        for id in 20..=45 {
+            for _ in 0..2 {
+                app.dispatch(&worker, RequestFileDownload(id), now);
+            }
+        }
+        let first: Vec<_> = (0..3).map(|_| request(&commands)).collect();
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.sync.waiting.len(), 16);
+        assert!(!app.large_file_pending(39));
+        for (id, job) in (20..=22).zip(&first) {
+            assert_eq!(job["file_id"], id);
+            assert_eq!(job["priority"], 32);
+            assert_eq!(job["synchronous"], false);
+            assert_eq!(job["limit"], 0);
+            assert_eq!(job["@type"], "downloadFile");
+        }
+        app.dispatch(&worker, CancelFileDownload(23), now);
+        assert!(!app.large_file_pending(23));
+        app.dispatch(&worker, SetParallelDownloads(6), now);
+        for id in 24..27 {
+            assert_eq!(request(&commands)["file_id"], id);
+        }
+        assert!(commands.try_recv().is_err());
+        deliver(&mut app, &first[0], json!({"@type":"error","code":400}));
+        app.apply(TdEvent::Update(json!({"@type":"updateFile","file":{"id":21,"local":{"is_downloading_completed":true,"path":"/done"}}})));
+        app.dispatch(&worker, CancelFileDownload(22), now);
+        let cancel = request(&commands);
+        assert_eq!(cancel["@type"], "cancelDownloadFile");
+        deliver(&mut app, &cancel, json!({"@type":"ok"}));
+        assert!(app.pump_manual_downloads(&worker));
+        for id in 27..30 {
+            assert_eq!(request(&commands)["file_id"], id);
+        }
+        app.dispatch(&worker, SetParallelDownloads(1), now);
+        assert!(!app.pump_manual_downloads(&worker));
+        assert_eq!(app.sync.media.len(), 6);
+        assert!(commands.try_recv().is_err());
+        app.reset_chat_requests();
+        assert!(!app.large_file_pending(30));
+    }
+
+    #[test]
+    fn parallel_downloads_revalidate_spoilers_replacements_and_logout() {
+        use crate::Command::*;
+        let (mut app, worker, commands) = download_fixture();
+        let now = Instant::now();
+        app.dispatch(&worker, SetParallelDownloads(1), now);
+        for id in 20..25 {
+            app.dispatch(&worker, RequestFileDownload(id), now);
+        }
+        let first = request(&commands);
+        for (id, file, hidden) in [(21, 108, false), (22, 22, true)] {
+            app.apply(TdEvent::Update(json!({"@type":"updateMessageContent","chat_id":1,"message_id":id,"new_content":{"@type":"messageVideo","has_spoiler":hidden,"video":{"video":{"id":file}}}})));
+        }
+        deliver(&mut app, &first, json!({"@type":"error"}));
+        assert!(app.pump_manual_downloads(&worker));
+        assert_eq!(request(&commands)["file_id"], 23);
+        assert!(app.download_queued(24));
+        app.apply(TdEvent::Update(json!({"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateLoggingOut"}})));
+        assert!(!app.large_file_pending(24));
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
@@ -3520,6 +4725,43 @@ mod tests {
             Some(false)
         );
         assert_eq!(app.quick_entries()[0].1, "归档项目群");
+    }
+
+    #[test]
+    fn rich_named_mentions_resolve_by_id_and_ignore_late_responses() {
+        let mut app = live_app();
+        let (worker, commands) = TdWorker::test_pair();
+        let message =
+            crate::markdown::preview("😀 [同名](tg://user?id=71) [同名](tg://user?id=72)");
+        let requests = message
+            .links_and_mentions()
+            .into_iter()
+            .map(|item| {
+                let crate::store::LinkItem::Url(url) = item else {
+                    panic!("expected a user link")
+                };
+                crate::interaction::open_message_url(&mut app, &worker, &url);
+                request(&commands)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(requests.len(), 2);
+        for (r, id) in requests.iter().zip([71, 72]) {
+            assert_eq!(r["@type"], "createPrivateChat");
+            assert_eq!(r["user_id"], id);
+        }
+        deliver(
+            &mut app,
+            &requests[0],
+            json!({"@type":"chat","id":71,"title":"同名"}),
+        );
+        assert!(app.store.chat(71).is_none());
+        deliver(
+            &mut app,
+            &requests[1],
+            json!({"@type":"chat","id":72,"title":"同名"}),
+        );
+        assert!(app.service_navigation(&worker));
+        assert_eq!(app.store.active_chat, Some(72));
     }
 
     #[test]

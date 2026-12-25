@@ -23,7 +23,7 @@ use std::{
 };
 pub const AUTO_ANIMATION_MAX_BYTES: u64 = 6 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InputMode {
     Off,
     Send,
@@ -33,6 +33,7 @@ pub enum InputMode {
     React(i64),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct SavedDraft {
     pub quote: Option<String>,
     pub mode: InputMode,
@@ -80,6 +81,7 @@ pub struct CoreState {
     pub(crate) demo_drafts: bool,
     pub preference_dir: Option<std::path::PathBuf>,
     pub download_dir: Option<String>,
+    pub parallel_downloads: u8,
     pub status: String,
     pub tdlib_path: Option<String>,
     pub tdlib_connected: bool,
@@ -128,6 +130,7 @@ pub struct CoreState {
     pub menu_scope: menu::Scope,
     pub menu_generation: u64,
     pub message_check: Option<menu::Check>,
+    pub(crate) text_check: Option<menu::Check>,
     pub quick_message: quick_message::State,
     pub timeline_anchor: Option<(i64, usize)>,
     pub quote_back: Option<ReadingPosition>,
@@ -144,13 +147,15 @@ pub struct CoreState {
     pub draft_cursor: usize,
     pub reply_quote: Option<String>,
     pub completion: completion::State,
-    pub drafts: VecDeque<(i64, SavedDraft)>,
+    pub drafts: VecDeque<(sync::DraftKey, SavedDraft)>,
     pub suspended_input: Option<(InputMode, String, usize)>,
     pub revealed_spoilers: std::collections::HashSet<i64>,
+    pub revealed_media: std::collections::HashSet<i64>,
     pub search_query: String,
     pub show_search: bool,
     /// Hosts with a separate search-results list continue targeting timeline IDs.
     pub(crate) inline_search: bool,
+    pub(crate) video_backend: animation::VideoBackend,
     pub confirm_delete: Option<i64>,
     pub delete_revoke: bool,
     pub delete_toggle: bool,
@@ -158,6 +163,7 @@ pub struct CoreState {
     pub requested_files: HashSet<i32>,
     pub active_downloads: HashSet<i32>,
     pub failed_files: HashSet<i32>,
+    repaired_images: VecDeque<i32>,
     pub history_loading: bool,
     pub input_mode: InputMode,
     pub draft: String,
@@ -283,6 +289,7 @@ pub enum Action {
     History,
     MoreChats,
     Copy,
+    CopyCode(usize),
     Menu,
     ChatMenu,
     Submit,
@@ -308,6 +315,9 @@ pub enum Action {
     TogglePin,
     DismissPinBanner,
     ToggleSpoiler,
+    ToggleMediaSpoiler,
+    RecoverDraft,
+    DiscardRecovery,
     ToggleMultiSelect,
     MultiCopy,
     MultiForward,
@@ -389,6 +399,7 @@ impl CoreState {
             demo_drafts: false,
             preference_dir: None,
             download_dir: None,
+            parallel_downloads: 3,
             status: "正在连接 TDLib…".into(),
             tdlib_path: None,
             tdlib_connected: false,
@@ -437,6 +448,7 @@ impl CoreState {
             menu_scope: menu::Scope::default(),
             menu_generation: 0,
             message_check: None,
+            text_check: None,
             quick_message: quick_message::State::default(),
             timeline_anchor: None,
             quote_back: None,
@@ -456,9 +468,11 @@ impl CoreState {
             drafts: VecDeque::new(),
             suspended_input: None,
             revealed_spoilers: Default::default(),
+            revealed_media: Default::default(),
             search_query: String::new(),
             show_search: false,
             inline_search: false,
+            video_backend: animation::VideoBackend::Terminal,
             confirm_delete: None,
             delete_revoke: true,
             delete_toggle: false,
@@ -466,6 +480,7 @@ impl CoreState {
             requested_files: HashSet::new(),
             active_downloads: HashSet::new(),
             failed_files: HashSet::new(),
+            repaired_images: VecDeque::new(),
             history_loading: false,
             input_mode: InputMode::Off,
             draft: String::new(),
@@ -547,6 +562,40 @@ impl CoreState {
                 if let Some(changed) = menu::receive(self, &value) {
                     return (None, changed);
                 }
+                if value["chat_id"].as_i64() == self.store.active_chat
+                    && matches!(
+                        value["@type"].as_str(),
+                        Some(
+                            "updateChatPermissions"
+                                | "updateChatHasProtectedContent"
+                                | "updateChatIsProtectedContent"
+                                | "updateDeleteMessages"
+                                | "updateMessageContent"
+                        )
+                    )
+                {
+                    self.cancel_checked_copy();
+                    // A batch confirmation is only valid for the exact set
+                    // whose permissions we checked, not a later edit/delete.
+                    let removed =
+                        value["@type"] == "updateDeleteMessages" && value["from_cache"] != true;
+                    let before = self.multi_select.len();
+                    if removed && let Some(ids) = value["message_ids"].as_array() {
+                        self.multi_select
+                            .retain(|id| !ids.iter().any(|v| v.as_i64() == Some(*id)));
+                    }
+                    let stale = match value["@type"].as_str() {
+                        Some("updateDeleteMessages") => self.multi_select.len() != before,
+                        Some("updateMessageContent") => value["message_id"]
+                            .as_i64()
+                            .is_some_and(|id| self.multi_select.contains(&id)),
+                        _ => true,
+                    };
+                    if stale && (self.forward_many || self.confirm_delete_many) {
+                        self.close_overlays();
+                        self.notice = Some("所选消息或权限已变更，请重新确认".into());
+                    }
+                }
                 let mut menu_changed = menu::invalidate(self, &value);
                 if let Some((request, changed)) = self.receive_proxy(&value) {
                     return (request, changed || menu_changed);
@@ -575,7 +624,9 @@ impl CoreState {
                 );
                 if self.last_update == "updateConnectionState" {
                     let connection = value.pointer("/state/@type").and_then(Value::as_str);
-                    self.proxy_connection_state(connection.unwrap_or_default(), Instant::now());
+                    let now = Instant::now();
+                    self.proxy_connection_state(connection.unwrap_or_default(), now);
+                    self.sync_connection_changed(connection == Some("connectionStateReady"), now);
                     if connection == Some("connectionStateReady") {
                         self.failed_files.clear();
                     }
@@ -648,6 +699,19 @@ impl CoreState {
                 ) {
                     self.clear_selection();
                 }
+                // Revealing an old version must not reveal a sender's subsequent edit.
+                if self.last_update == "updateMessageContent"
+                    && value["chat_id"].as_i64() == self.store.active_chat
+                    && let Some(id) = value["message_id"].as_i64()
+                {
+                    self.revealed_spoilers.remove(&id);
+                    self.revealed_media.remove(&id);
+                    if self.preview_message == Some(id)
+                        && value["new_content"]["has_spoiler"] == true
+                    {
+                        self.close_preview();
+                    }
+                }
                 let previous_list = self.store.selected_list;
                 if matches!(
                     self.last_update.as_str(),
@@ -691,6 +755,7 @@ impl CoreState {
                 if self.last_update == "updateFile"
                     && let Some(id) = value["file"]["id"].as_i64()
                     && self.large_file_pending(id as i32)
+                    && !self.download_queued(id as i32)
                     && !self.cancelling_large_file(id as i32)
                 {
                     self.store.set_downloading(id as i32, true);
@@ -731,6 +796,15 @@ impl CoreState {
                 }
                 menu_changed |= menu::close_stale(self);
                 let auth_request = self.auth.on_update(&value);
+                let logging_out = self.auth.state == "authorizationStateLoggingOut";
+                if was_ready && self.auth.state != "authorizationStateReady" {
+                    self.clipboard.clear_sent();
+                    self.reset_downloads();
+                    self.reset_history_sync();
+                    self.close_recovery(logging_out);
+                } else if logging_out {
+                    self.close_recovery(true);
+                }
                 if value["@extra"].as_str() == Some("refresh-favorites") {
                     return (
                         Some(json!({"@type":"getFavoriteStickers","@extra":"favorite-stickers"})),
@@ -848,7 +922,9 @@ impl CoreState {
         }
         self.action_menu = None;
         self.sticker_picker = false;
-        self.attachments = None;
+        if self.attachments.take().is_some() {
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+        }
         self.confirm_delete = None;
         self.confirm_delete_many = false;
         if self.forward_message.take().is_some() {
@@ -860,6 +936,7 @@ impl CoreState {
     }
 
     pub fn toggle_multi_select_message(&mut self, id: i64) {
+        self.cancel_checked_copy();
         if let Some(pos) = self
             .multi_select
             .iter()
@@ -892,8 +969,21 @@ impl CoreState {
         }
         self.drafts
             .iter()
-            .find(|(id, saved)| *id == chat_id && !saved.text.is_empty())
+            .find(|(key, saved)| *key == (chat_id, None) && !saved.text.is_empty())
             .map(|(_, saved)| saved.text.as_str())
+    }
+
+    pub fn draft_snippet(&self, chat_id: i64) -> Option<String> {
+        if let Some(text) = self.local_draft_preview(chat_id) {
+            // Even incomplete spoiler markup should stay out of the sidebar.
+            return Some(if text.contains("||") {
+                "[含剧透的草稿]".into()
+            } else {
+                text.chars().take(160).collect()
+            });
+        }
+        let preview = &self.store.chat(chat_id)?.draft_preview;
+        (!preview.is_empty()).then(|| preview.clone())
     }
 
     pub fn open_selected(&mut self) -> Vec<Value> {
@@ -910,8 +1000,9 @@ impl CoreState {
         }
         self.clear_selection();
         let mut requests: Vec<_> = self.flush_draft(Instant::now(), true).into_iter().collect();
-        self.park_composer();
+        self.save_draft();
         self.revealed_spoilers.clear();
+        self.revealed_media.clear();
         self.clipboard.cancel();
         if previous == Some(id) {
             self.store.set_message_scope(None);
@@ -928,6 +1019,7 @@ impl CoreState {
         self.close_preview();
         self.chat_generation = self.chat_generation.wrapping_add(1);
         self.failed_files.clear();
+        self.repaired_images.clear();
         self.clear_message_search();
         self.show_topics = false;
         self.active_thread = None;
@@ -943,7 +1035,6 @@ impl CoreState {
         self.quote_back = None;
         self.pending_messages = 0;
         self.visible_media.clear();
-        self.history_loading = true;
         self.invalidate_timeline();
         if let Some(previous) = previous
             && previous != id
@@ -957,7 +1048,8 @@ impl CoreState {
 
     pub fn save_draft(&mut self) {
         if let Some(id) = self.store.active_chat {
-            self.drafts.retain(|(chat, _)| *chat != id);
+            let key = (id, self.store.message_scope);
+            self.drafts.retain(|(k, _)| *k != key);
             if let Some((mode, text, cursor)) = self.draft_source()
                 && (!text.is_empty() || matches!(mode, InputMode::Reply(_)))
             {
@@ -967,19 +1059,7 @@ impl CoreState {
                     text: text.to_owned(),
                     cursor,
                 };
-                self.drafts.push_back((id, saved));
-            }
-            while self.drafts.len() > 16
-                || self
-                    .drafts
-                    .iter()
-                    .map(|(_, saved)| {
-                        saved.text.len() + saved.quote.as_ref().map_or(0, String::len)
-                    })
-                    .sum::<usize>()
-                    > 524288
-            {
-                self.drafts.pop_front();
+                self.cache_draft(key, saved);
             }
         }
         self.suspended_input = None;
@@ -991,8 +1071,25 @@ impl CoreState {
         self.draft_cursor = usize::MAX;
     }
 
+    pub(crate) fn cache_draft(&mut self, key: sync::DraftKey, saved: SavedDraft) {
+        self.drafts.push_back((key, saved));
+        while self.drafts.len() > 16
+            || self
+                .drafts
+                .iter()
+                .map(|(_, saved)| saved.text.len() + saved.quote.as_ref().map_or(0, String::len))
+                .sum::<usize>()
+                > 524288
+        {
+            if let Some((evicted, _)) = self.drafts.pop_front() {
+                self.forget_draft_write(evicted);
+            }
+        }
+    }
+
     pub fn restore_draft(&mut self, id: i64) {
-        if let Some(index) = self.drafts.iter().position(|(chat, ..)| *chat == id) {
+        let key = (id, self.store.message_scope);
+        if let Some(index) = self.drafts.iter().position(|(k, _)| *k == key) {
             let (_, saved) = self.drafts.remove(index).expect("draft");
             self.input_mode = saved.mode;
             self.reply_quote = saved.quote;
@@ -1143,8 +1240,11 @@ impl CoreState {
     }
 
     pub fn set_window_focus(&mut self, focused: bool, now: Instant) -> bool {
-        if self.window_focused != focused && focused {
-            self.restart_viewport_stability(now);
+        if self.window_focused != focused {
+            self.history_focus(focused, now);
+            if focused {
+                self.restart_viewport_stability(now);
+            }
         }
         self.window_focused = focused;
         self.sync_notification_view();
@@ -1179,8 +1279,107 @@ impl CoreState {
         }
     }
 
+    pub fn media_hidden(&self, message: &Message) -> bool {
+        message.info.extras().media_spoiler && !self.revealed_media.contains(&message.id)
+    }
+
+    /// Revalidate the original attachment, not just the row ID: a sender can
+    /// replace the file while a native player still owns the previous one.
+    pub fn playback_path(
+        &self,
+        chat: i64,
+        id: i64,
+        file: i32,
+        kind: store::MediaKind,
+    ) -> Option<&str> {
+        if self.store.active_chat != Some(chat) || !self.window_focused || file <= 0 {
+            return None;
+        }
+        let message = self.store.messages.iter().find(|m| m.id == id)?;
+        let media = message.media.as_ref()?;
+        if self.media_hidden(message) || media.kind != kind {
+            return None;
+        }
+        let (current, path) = media.detail_file();
+        path.filter(|p| current == file && std::path::Path::new(p).is_absolute())
+    }
+
+    pub fn protected_chat(&self) -> bool {
+        self.store
+            .active_chat
+            .and_then(|id| self.store.chat(id))
+            .is_some_and(|chat| chat.has_protected_content)
+    }
+
+    // Process only failures from the current decoder epoch. A replacement
+    // with the same file ID must not inherit a failure for an older path.
+    pub fn recover_missing_image(&mut self, worker: &TdWorker, id: i32, path: &str) -> bool {
+        if self.missing_image(id, path) {
+            self.service_downloads(worker);
+            return true;
+        }
+        self.active_messages().iter().any(|m| {
+            m.media.as_ref().is_some_and(|f| {
+                (f.file_id == id && f.path.as_deref() != Some(path))
+                    || (f.detail_file().0 == id && f.detail_file().1 != Some(path))
+            })
+        })
+    }
+
+    /// A successful upload or history response may point at a file since
+    /// evicted from disk. A late decode must never invalidate a newer path.
+    /// Clear the stale location only; normal visibility, spoiler and queue
+    /// checks decide whether to request the file again.
+    fn missing_image(&mut self, id: i32, path: &str) -> bool {
+        if id <= 0 {
+            return false;
+        }
+        let mut changed = false;
+        for message in self
+            .store
+            .messages
+            .iter_mut()
+            .chain(&mut self.store.search_results)
+        {
+            if !matches!(message.info.sending, store::Sending::Sent) {
+                continue;
+            }
+            let Some(media) = &mut message.media else {
+                continue;
+            };
+            if media.file_id == id && media.path.as_deref() == Some(path) {
+                media.path = None;
+                changed = true;
+            }
+            if let Some(detail) = &mut media.detail
+                && detail.file_id == id
+                && detail.path.as_deref() == Some(path)
+            {
+                detail.path = None;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        // If TDLib reports the same missing file as complete again, stop.
+        // The viewer's Retry button explicitly grants another attempt.
+        if self.repaired_images.contains(&id) {
+            self.mark_file_failed(id);
+        } else {
+            if self.repaired_images.len() >= 128 {
+                self.repaired_images.pop_front();
+            }
+            self.repaired_images.push_back(id);
+        }
+        true
+    }
+
     pub fn preview_selected(&mut self) -> Option<Value> {
         let message = self.selected_message()?;
+        if self.media_hidden(message) {
+            return None;
+        }
         let media = message.media.as_ref()?;
         let (file_id, path) = media.detail_file();
         let missing = path.is_none();
@@ -1192,10 +1391,11 @@ impl CoreState {
         self.clear_selection();
         self.preview_view = media::View::default();
         if missing {
+            self.repaired_images.retain(|id| *id != file_id);
+            self.failed_files.remove(&file_id);
             if self.requested_files.len() >= 4 || !self.requested_files.insert(file_id) {
                 return None;
             }
-            self.failed_files.remove(&file_id);
             return Some(actions::download(file_id));
         }
         None
@@ -1206,13 +1406,10 @@ impl CoreState {
         let media = self
             .active_messages()
             .iter()
-            .find(|item| item.id == message)?
+            .find(|item| item.id == message && !self.media_hidden(item))?
             .media
             .as_ref()?;
-        if !matches!(
-            media.kind,
-            store::MediaKind::Photo | store::MediaKind::Animation
-        ) {
+        if !media.kind.is_inline_image() {
             return None;
         }
         let (id, path) = media.detail_file();
@@ -1232,51 +1429,56 @@ impl CoreState {
         if self.requested_files.len() >= 4 {
             return None;
         }
-        let id = self
-            .visible_media
-            .iter()
-            .copied()
-            .find(|id| {
-                *id > 0
-                    && !self.requested_files.contains(id)
-                    && !self.failed_files.contains(id)
-                    && self.active_messages().iter().any(|message| {
-                        message
-                            .media
-                            .as_ref()
-                            .is_some_and(|media| media.file_id == *id && media.path.is_none())
-                    })
-            })
-            .or_else(|| {
-                if self.has_overlay() || !self.window_focused {
-                    return None;
-                }
-                self.visible_animations
-                    .iter()
-                    .copied()
-                    .find(|(id, size, is_gif)| {
-                        *id > 0
-                            && *size <= AUTO_ANIMATION_MAX_BYTES
-                            && (*is_gif || animation::has_ffmpeg())
-                            && !self.requested_files.contains(id)
-                            && !self.failed_files.contains(id)
-                            && self.active_messages().iter().any(|message| {
-                                message.media.as_ref().is_some_and(|media| {
-                                    media
-                                        .detail
-                                        .as_ref()
-                                        .is_some_and(|d| d.file_id == *id && d.path.is_none())
+        let id =
+            self.visible_media
+                .iter()
+                .copied()
+                .find(|id| {
+                    *id > 0
+                        && !self.requested_files.contains(id)
+                        && !self.failed_files.contains(id)
+                        && self.active_messages().iter().any(|message| {
+                            !self.media_hidden(message)
+                                && message.media.as_ref().is_some_and(|media| {
+                                    media.file_id == *id && media.path.is_none()
                                 })
-                            })
-                    })
-                    .map(|(id, _, _)| id)
-            })?;
+                        })
+                })
+                .or_else(|| {
+                    if self.has_overlay() || !self.window_focused {
+                        return None;
+                    }
+                    self.visible_animations
+                        .iter()
+                        .copied()
+                        .find(|(id, size, builtin_animation)| {
+                            *id > 0
+                                && *size <= AUTO_ANIMATION_MAX_BYTES
+                                && self.video_backend.auto_download(*size, *builtin_animation)
+                                && !self.requested_files.contains(id)
+                                && !self.failed_files.contains(id)
+                                && self.active_messages().iter().any(|message| {
+                                    !self.media_hidden(message)
+                                        && message.media.as_ref().is_some_and(|media| {
+                                            media.detail.as_ref().is_some_and(|d| {
+                                                d.file_id == *id && d.path.is_none()
+                                            })
+                                        })
+                                })
+                        })
+                        .map(|(id, _, _)| id)
+                })?;
         self.requested_files
             .insert(id)
             .then(|| actions::download(id))
     }
 
     pub fn open_selected_external(&mut self) {
+        if !self.can_export_media(self.selected_message) {
+            self.notice_error = true;
+            self.notice = Some("该媒体受保护或尚未揭示".into());
+            return;
+        }
         let Some(path) = self
             .selected_message()
             .and_then(|message| message.media.as_ref())
@@ -1294,7 +1496,22 @@ impl CoreState {
         }
     }
 
+    pub fn can_export_media(&self, id: Option<i64>) -> bool {
+        !self.protected_chat()
+            && self.active_messages().iter().any(|m| {
+                Some(m.id) == id
+                    && m.media.is_some()
+                    && !self.media_hidden(m)
+                    && m.info.extras().can_save.unwrap_or(self.demo)
+            })
+    }
+
     pub fn save_selected_file(&mut self) {
+        if !self.can_export_media(self.selected_message) {
+            self.notice_error = true;
+            self.notice = Some("该媒体受保护或尚未揭示".into());
+            return;
+        }
         let Some(message) = self.selected_message() else {
             self.notice = Some("未选中含媒体的消息".into());
             return;
@@ -1333,6 +1550,7 @@ impl CoreState {
         let media_ids: Vec<i64> = self
             .active_messages()
             .iter()
+            .filter(|m| !self.media_hidden(m))
             .filter(|m| {
                 m.media
                     .as_ref()
@@ -1438,6 +1656,7 @@ pub fn export_file(
 
 pub fn drain_events(receiver: &Receiver<TdEvent>, app: &mut CoreState, worker: &TdWorker) -> D {
     let mut changed = D::default();
+    app.sync.draining = false;
     // A busy update stream must not starve keyboard input or drawing.
     for _ in 0..256 {
         match receiver.try_recv() {
@@ -1452,6 +1671,7 @@ pub fn drain_events(receiver: &Receiver<TdEvent>, app: &mut CoreState, worker: &
                 }
                 app.initialize_proxy_list(worker);
                 if !was_ready && app.auth.state == "authorizationStateReady" && !app.demo {
+                    app.start_recovery(worker);
                     failed |= !send_request(
                         app,
                         worker,
@@ -1495,6 +1715,7 @@ pub fn drain_events(receiver: &Receiver<TdEvent>, app: &mut CoreState, worker: &
             Err(TryRecvError::Disconnected) => return changed,
         }
     }
+    app.sync.draining = true;
     app.host.waker().wake();
     changed
 }
@@ -1607,12 +1828,10 @@ pub fn accept_clipboard(
             return Err("图片正在压缩，请稍后粘贴".into());
         }
         if let Some(image) = &image
-            && !app.clipboard.can_stage(
-                app.attachments
-                    .as_ref()
-                    .map_or(&[], |p| p.clipboard_images.as_slice()),
-                image,
-            )
+            && {
+                let (bytes, count) = app.attachment_budget();
+                count == 0 || image.bytes > bytes
+            }
         {
             return Err("本次运行的剪贴板暂存已达 256 MiB；请改用已保存的文件".into());
         }
@@ -1798,7 +2017,7 @@ pub fn submit_composer(app: &mut CoreState, worker: &TdWorker) -> bool {
         if app.input_mode == InputMode::Search {
             app.tag_search(&mut request);
         }
-        if !send_request(app, worker, request) {
+        if !app.enqueue_composer(worker, request) {
             return false;
         }
         let keep_composer = matches!(app.input_mode, InputMode::Send | InputMode::Reply(_));
@@ -1813,6 +2032,9 @@ pub fn submit_composer(app: &mut CoreState, worker: &TdWorker) -> bool {
         app.pending_messages = 0;
         interaction::finish_input(app);
         if keep_composer {
+            if let Some(chat) = app.store.active_chat {
+                app.forget_draft_write((chat, app.store.message_scope));
+            }
             app.reset_draft_snapshot();
         }
         if keep_composer && app.input_mode == InputMode::Off {
@@ -1846,7 +2068,10 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) fn fixture() -> CoreState {
-    let mut app = CoreState::new(AuthFlow::empty(), Arc::new(crate::host::TestHost));
+    let mut app = CoreState::new(
+        AuthFlow::empty(),
+        Arc::new(crate::host::TestHost::default()),
+    );
     app.demo = true;
     app.auth.state = "authorizationStateReady".into();
     app.tdlib_connected = true;
@@ -1886,7 +2111,7 @@ fn event_delta(event: &TdEvent) -> D {
             "updateAuthorizationState" => D::AUTH | D::CHAT_LIST,
             "updateConnectionState" => D::CONNECTION | D::OVERLAY,
             "updateFile" | "file" => {
-                D::CHAT_LIST | D::MEDIA_READY | D::TIMELINE | D::OVERLAY | D::NOTICE
+                D::CHAT_LIST | D::MEDIA_READY | D::FILES | D::OVERLAY | D::NOTICE
             }
             "updateNewMessage"
             | "updateDeleteMessages"
@@ -1902,7 +2127,7 @@ fn event_delta(event: &TdEvent) -> D {
                 || k.starts_with("updateUser")
                 || k == "updateNewChat" =>
             {
-                D::CHAT_LIST | D::TIMELINE | D::CHAT_INFO | D::COMPOSER | D::OVERLAY
+                D::CHAT_LIST | D::TIMELINE | D::CHAT_INFO | D::COMPOSER | D::OVERLAY | D::NOTICE
             }
             "error" => D::ALL,
             _ => {
@@ -1921,11 +2146,6 @@ impl CoreState {
     pub fn service(&mut self, worker: &TdWorker, now: Instant, foreground: bool) -> D {
         let app = self;
         let mut delta = D::default();
-        if let Some(request) = app.flush_draft(now, false)
-            && !send_request(app, worker, request)
-        {
-            delta |= D::NOTICE;
-        }
         if app.store.expire_typing(now) {
             delta |= D::CHAT_LIST | D::CHAT_INFO | D::TIMELINE;
         }
@@ -1940,7 +2160,27 @@ impl CoreState {
             delta |= D::OVERLAY | D::NOTICE | D::CONNECTION;
         }
         app.sync_notification_view();
+        app.observe_history_pause(now);
         delta |= drain_events(&worker.events, app, worker);
+        // On resume the debounce may already be overdue. A competing cloud
+        // edit can still be queued behind the first 256 updates.
+        if !app.sync.draining
+            && let Some(request) = app.flush_draft(now, false)
+            && !send_request(app, worker, request)
+        {
+            delta |= D::NOTICE;
+        }
+        if app.checkpoint_drafts(now, false) {
+            delta |= D::NOTICE;
+        }
+        if foreground && !app.sync.draining {
+            if app.retry_drafts(worker) {
+                delta |= D::NOTICE;
+            }
+            if app.resume_history(worker) || app.fill_initial_history(worker) {
+                delta |= D::TIMELINE | D::NOTICE;
+            }
+        }
         // Replies can queue title hydration or invalidate storage stats. Service
         // those before sleeping: a native host will not poll for more work.
         if app.service_quick_search(worker) | app.service_global_search(worker, now) {
@@ -1972,6 +2212,9 @@ impl CoreState {
             app.store.retry_custom_emojis(&ids);
         }
         if foreground {
+            if app.pump_manual_downloads(worker) {
+                delta |= D::FILES | D::NOTICE;
+            }
             app.service_downloads(worker);
         }
         if interaction::poll_attachments(app, worker) {
@@ -2015,6 +2258,7 @@ impl CoreState {
         if let Some(request) = self.flush_draft(now, true) {
             send_request(self, worker, request);
         }
+        self.checkpoint_drafts(now, true);
         self.finish_photo_worker();
     }
     pub fn restart_if_needed(&mut self, worker: &mut TdWorker, now: Instant) -> bool {
@@ -2025,11 +2269,13 @@ impl CoreState {
         worker.finish();
         let focused = self.window_focused;
         let inline_search = self.inline_search;
+        let video_backend = self.video_backend;
         let dir = self.preference_dir.clone();
         let auth = dir.clone().map(AuthFlow::new_at).unwrap_or_default();
         *self = Self::new(auth, self.host.clone());
         self.window_focused = focused;
         self.inline_search = inline_search;
+        self.video_backend = video_backend;
         if let Some(dir) = dir {
             self.configure_directory(dir);
         }
@@ -2040,6 +2286,7 @@ impl CoreState {
         let prefs = config::Preferences::load_at(&dir);
         self.preference_dir = Some(dir);
         self.download_dir = prefs.download_dir;
+        self.parallel_downloads = prefs.parallel_downloads.unwrap_or(3);
         self.notifications.enabled = prefs.notifications_enabled.unwrap_or(true);
         self.notifications.hide_body = prefs.hide_notification_body.unwrap_or(false);
     }

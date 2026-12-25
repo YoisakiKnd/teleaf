@@ -1,4 +1,4 @@
-//! Read the legacy Windows screenshot format on the existing clipboard worker.
+//! Shared legacy screenshot fallback for terminal and desktop clipboard workers.
 use windows_sys::Win32::{
     Foundation::HGLOBAL,
     System::{

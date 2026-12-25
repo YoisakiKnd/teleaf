@@ -32,6 +32,8 @@ use crate::{DesktopWindow, bridge::CoreBridge as Bridge, theme::*};
 use nsh_core::prelude::*;
 use teleaf_core::{Action, Command as Cmd, CoreDelta as D, CoreOverlay as Layer};
 
+use teleaf_core::animation::SYSTEM_VIDEO;
+
 // The Rust API of NSH 0.10.1 exposes reactive insets, not a separate
 // KeyboardAvoidingView. Keep the native safe edges and reserve only the
 // keyboard overlap above the home indicator, including on modal surfaces.
@@ -106,4 +108,59 @@ pub(crate) fn header_bar(inner: View) -> nsh_base::TitleBarElement {
         .bg(PANEL)
         .border_b_1()
         .border_b_color(DIVIDER)
+}
+
+pub(crate) fn startup_error(error: String, retry: impl Fn() + 'static) -> AnyElement {
+    keyboard_avoiding_view()
+        .bg(BG)
+        .text_color(INK)
+        .text_size(px(14.5))
+        .test_id("startup-error")
+        .child(header_bar(
+            view()
+                .child(chrome::mark(24.))
+                .child(heading("Teleaf").text_color(ACCENT).flex_1().truncate())
+                .child(
+                    use_context::<DesktopWindow>()
+                        .and_then(|d| d.pin)
+                        .map(window_pin),
+                ),
+        ))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .my_6()
+                    .mx_4()
+                    .p_6()
+                    .gap_3()
+                    .w_full()
+                    .max_w(px(440.))
+                    .self_center()
+                    .bg(PANEL)
+                    .border_1()
+                    .border_color(DIVIDER)
+                    .shadow_sm()
+                    .rounded_2xl()
+                    .child(
+                        row()
+                            .gap_3()
+                            .child(chrome::mark(40.))
+                            .child(heading("无法启动 Teleaf").text_size(px(19.)).flex_1()),
+                    )
+                    .child(
+                        text(error)
+                            .text_size(px(13.5))
+                            .text_color(DANGER)
+                            .selectable(true),
+                    )
+                    .child(note("如果已有另一个 Teleaf 实例正在运行，请先关闭后重试。"))
+                    .child(
+                        row()
+                            .justify_end()
+                            .mt_2()
+                            .child(btn_primary("重试", retry).test_id("startup-retry")),
+                    ),
+            ),
+        )
+        .into_element()
 }

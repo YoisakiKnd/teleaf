@@ -18,7 +18,7 @@ pub struct PinnedBanner {
     pub excerpt: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MessageScope {
     Forum(i64),
     Discussion(i64),
@@ -59,7 +59,7 @@ impl MessageScope {
 pub fn scoped_draft(update: &Value) -> bool {
     !update["topic_id"].is_null() || integer(update.get("message_thread_id")) > 0
 }
-fn message_scope(message: &Value) -> Option<MessageScope> {
+pub(crate) fn message_scope(message: &Value) -> Option<MessageScope> {
     let topic = &message["topic_id"];
     match kind(topic) {
         "messageTopicForum" => topic["forum_topic_id"].as_i64().map(MessageScope::Forum),
@@ -106,6 +106,7 @@ pub struct Chat {
     pub markup_requested: bool,
     pub bot_commands: Vec<(String, String)>,
     pub is_marked_as_unread: bool,
+    pub has_protected_content: bool,
     pub blocked: bool,
     pub id: i64,
     pub title: String,
@@ -130,6 +131,7 @@ pub struct Chat {
     pub pinned_message: Option<PinnedBanner>,
     pub is_forum: bool,
     pub is_channel: bool,
+    pub is_member: Option<bool>,
     pub topics: Vec<ForumTopic>,
     pub active_topic: Option<(i64, String)>,
     pub peer: Option<ChatPeer>,
@@ -331,7 +333,7 @@ pub struct ChatFolder {
     pub name: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Message {
     pub id: i64,
     pub text: String,
@@ -342,7 +344,7 @@ pub struct Message {
     pub info: MessageInfo,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct MessageInfo {
     pub text_message: bool,
     pub is_service: bool,
@@ -362,8 +364,12 @@ pub struct MessageInfo {
     extras: Option<Box<MessageExtras>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct MessageExtras {
+    pub media_spoiler: bool,
+    pub self_destructing: bool,
+    pub copy_denied: bool,
+    pub can_save: Option<bool>,
     pub via_bot_user_id: i64,
     pub set_id: i64,
     pub poll: Option<Box<PollInfo>>,
@@ -372,6 +378,7 @@ pub struct MessageExtras {
     pub forward_count: u32,
     pub reply: Option<Reply>,
     pub forwarded_from: Option<ForwardOrigin>,
+    pub forward_target: Option<(i64, i64)>,
     pub reactions: Vec<Reaction>,
     pub entities: Vec<TextEntity>,
     pub media_meta: Option<MediaMeta>,
@@ -386,6 +393,10 @@ impl MessageExtras {
 
     fn is_empty(&self) -> bool {
         self.poll.is_none()
+            && !self.media_spoiler
+            && !self.self_destructing
+            && !self.copy_denied
+            && self.can_save.is_none()
             && self.set_id == 0
             && self.via_bot_user_id == 0
             && self.detail.is_none()
@@ -393,6 +404,7 @@ impl MessageExtras {
             && self.forward_count == 0
             && self.reply.is_none()
             && self.forwarded_from.is_none()
+            && self.forward_target.is_none()
             && self.reactions.is_empty()
             && self.entities.is_empty()
             && self.media_meta.is_none()
@@ -404,6 +416,10 @@ impl MessageExtras {
 impl MessageInfo {
     pub fn extras(&self) -> &MessageExtras {
         static EMPTY: MessageExtras = MessageExtras {
+            media_spoiler: false,
+            self_destructing: false,
+            copy_denied: false,
+            can_save: None,
             via_bot_user_id: 0,
             set_id: 0,
             poll: None,
@@ -412,6 +428,7 @@ impl MessageInfo {
             forward_count: 0,
             reply: None,
             forwarded_from: None,
+            forward_target: None,
             reactions: Vec::new(),
             entities: Vec::new(),
             media_meta: None,
@@ -496,6 +513,10 @@ pub enum EntityKind {
     Code,
     Pre(String),
     BlockQuote,
+    ExpandableBlockQuote,
+    MentionName(i64),
+    CustomEmoji(i64),
+    MediaTimestamp(u32),
     Strike,
     Spoiler,
     Url,
@@ -515,7 +536,7 @@ pub struct TextEntity {
     pub kind: EntityKind,
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct MediaMeta {
     pub file_name: String,
     pub size_bytes: u64,
@@ -524,7 +545,7 @@ pub struct MediaMeta {
     pub downloading: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub enum Sending {
     #[default]
     Sent,
@@ -535,13 +556,13 @@ pub enum Sending {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum ForwardOrigin {
     Sender(Sender),
     Hidden(String),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Reply {
     pub chat_id: i64,
     pub message_id: i64,
@@ -680,40 +701,10 @@ impl Message {
             push(LinkItem::Url(url.to_owned()));
         };
         for entity in &self.info.extras().entities {
-            match &entity.kind {
-                EntityKind::TextUrl(url) if !url.is_empty() => add_url(url, &mut push),
-                EntityKind::Url => {
-                    if let Some(raw) = self.text.get(entity.start..entity.end).map(str::trim)
-                        && !raw.is_empty()
-                    {
-                        let url = if raw.contains("://") {
-                            raw.to_owned()
-                        } else {
-                            format!("https://{raw}")
-                        };
-                        if url.len() <= crate::text::MAX_WEB_URL_BYTES {
-                            add_url(&url, &mut push);
-                        }
-                    }
-                }
-                EntityKind::Hashtag | EntityKind::Cashtag => {
-                    if let Some(raw) = self
-                        .text
-                        .get(entity.start..entity.end)
-                        .filter(|s| s.starts_with(['#', '$']) && s.len() > 1)
-                    {
-                        push(LinkItem::Tag(raw.chars().take(256).collect()));
-                    }
-                }
-                EntityKind::Mention => {
-                    if let Some(raw) = self.text.get(entity.start..entity.end).map(str::trim)
-                        && raw.starts_with('@')
-                        && raw.len() > 1
-                    {
-                        push(LinkItem::Mention(raw.chars().take(64).collect()));
-                    }
-                }
-                _ => {}
+            match entity.link(&self.text) {
+                Some(LinkItem::Url(url)) => add_url(&url, &mut push),
+                Some(item) => push(item),
+                None => {}
             }
         }
         if let Some(lp) = preview
@@ -736,7 +727,48 @@ impl Message {
     pub fn status(&self, read_outbox: i64) -> String {
         self.status_formatted(read_outbox, false)
     }
+    /// Sidebar, search, pinned and reply previews never expose a spoiler.
+    pub fn snippet(&self, base: usize, limit: usize) -> String {
+        let Some(body) = self.text.get(base..) else {
+            return String::new();
+        };
+        if !self.has_spoiler() {
+            return body.chars().take(limit).collect();
+        }
+        let mut ranges: Vec<_> = self
+            .info
+            .extras()
+            .entities
+            .iter()
+            .filter(|e| matches!(e.kind, EntityKind::Spoiler))
+            .map(|e| (e.start, e.end))
+            .collect();
+        ranges.sort_unstable();
+        let mut result = String::new();
+        let mut until = 0;
+        let mut next = ranges.into_iter().peekable();
+        for (i, ch) in body.char_indices().take(limit) {
+            let pos = base + i;
+            while let Some((_, end)) = next.next_if(|(start, _)| *start <= pos) {
+                if pos >= until && pos < end {
+                    result.push_str("██");
+                }
+                until = until.max(end);
+            }
+            if pos >= until {
+                result.push(ch);
+            }
+        }
+        result
+    }
+    pub fn copy_restricted(&self) -> bool {
+        let extras = self.info.extras();
+        extras.copy_denied || extras.can_save == Some(false)
+    }
     pub fn has_spoiler(&self) -> bool {
+        self.info.extras().media_spoiler || self.has_text_spoiler()
+    }
+    pub fn has_text_spoiler(&self) -> bool {
         self.info
             .extras()
             .entities
@@ -835,7 +867,7 @@ impl MediaKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct MediaRef {
     pub file_id: i32,
     pub path: Option<String>,
@@ -843,15 +875,27 @@ pub struct MediaRef {
     pub detail: Option<MediaFile>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct MediaFile {
     pub file_id: i32,
     pub path: Option<String>,
     pub size: u64,
-    pub is_gif: bool,
+    pub builtin_animation: bool,
 }
 
 impl MediaRef {
+    /// A video may have a separate still. Never enqueue its full file as
+    /// a thumbnail. Animations without a poster need a unique viewport ID.
+    pub fn timeline_id(&self) -> Option<i32> {
+        match self.kind {
+            MediaKind::Animation if self.file_id <= 0 => Some(self.detail_file().0),
+            MediaKind::Video if self.detail.is_some() => Some(self.file_id),
+            kind if kind.is_inline_image() => Some(self.file_id),
+            _ => None,
+        }
+        .filter(|id| *id > 0)
+    }
+
     pub fn detail_file(&self) -> (i32, Option<&str>) {
         self.detail
             .as_ref()
@@ -860,7 +904,7 @@ impl MediaRef {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Sticker {
     pub file_id: i32,
     pub emoji: String,
@@ -903,11 +947,14 @@ pub struct Store {
     pub sticker_search_tag: String,
     pub history_exhausted: bool,
     pub context_window: bool,
+    // A live tail may already be visible past an interrupted forward page.
+    pub(crate) forward_gap: Option<i64>,
     chat_actions: VecDeque<ChatAction>,
     sender_names: HashMap<Sender, SenderMetadata>,
     recent_senders: VecDeque<Sender>,
     requested_senders: HashSet<Sender>,
     custom_emojis: HashMap<i64, String>,
+    emoji_thumbnails: HashMap<i64, AvatarFile>,
     recent_custom_emojis: VecDeque<i64>,
     requested_custom_emojis: HashSet<i64>,
 }
@@ -929,6 +976,18 @@ impl Store {
             .map(|c| c.unread.max(i64::from(c.is_marked_as_unread)))
             .sum()
     }
+    /// Unmuted unread message count in the main chat list for the OS app badge.
+    pub fn badge_unread(&self) -> u32 {
+        self.ordered
+            .get(&ChatList::Main)
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, id)| self.chat(id.0))
+            .filter(|c| !c.muted)
+            .map(|c| c.unread.max(i64::from(c.is_marked_as_unread)) as u64)
+            .sum::<u64>()
+            .min(u32::MAX as u64) as u32
+    }
     pub fn chat_avatar(&self, id: i64) -> Option<&AvatarFile> {
         self.chat(id)?.avatar.as_ref()
     }
@@ -946,6 +1005,7 @@ impl Store {
             .values()
             .filter_map(|c| c.avatar.as_ref())
             .chain(self.sender_names.values().filter_map(|m| m.avatar.as_ref()))
+            .chain(self.emoji_thumbnails.values())
             .find(|a| a.file_id == id)
     }
     pub fn chat_lists(&self) -> Vec<(ChatList, String)> {
@@ -1255,6 +1315,12 @@ impl Store {
         self.custom_emojis.get(&id).map(String::as_str)
     }
 
+    /// Inline emoji reuse the bounded small-image cache. Never download
+    /// the original video or TGS animation just to display a text run.
+    pub fn emoji_thumbnail(&self, id: i64) -> Option<i32> {
+        self.emoji_thumbnails.get(&id).map(|f| f.file_id)
+    }
+
     pub fn save_custom_emoji(&mut self, id: i64, emoji: String) {
         if id == 0 || emoji.is_empty() {
             return;
@@ -1264,6 +1330,7 @@ impl Store {
             while self.recent_custom_emojis.len() > 512 {
                 if let Some(old) = self.recent_custom_emojis.pop_front() {
                     self.custom_emojis.remove(&old);
+                    self.emoji_thumbnails.remove(&old);
                     self.requested_custom_emojis.remove(&old);
                 }
             }
@@ -1281,8 +1348,17 @@ impl Store {
             .messages
             .iter()
             .chain(&self.search_results)
-            .flat_map(|message| message.info.extras().reactions.iter())
-            .filter_map(|reaction| reaction.custom_emoji_id)
+            .flat_map(|message| {
+                let extras = message.info.extras();
+                extras
+                    .reactions
+                    .iter()
+                    .filter_map(|r| r.custom_emoji_id)
+                    .chain(extras.entities.iter().filter_map(|e| match e.kind {
+                        EntityKind::CustomEmoji(id) => Some(id),
+                        _ => None,
+                    }))
+            })
             .chain(extra_ids.iter().copied());
         for id in candidates {
             if id != 0
@@ -1458,6 +1534,7 @@ impl Store {
         self.search_results = Vec::new();
         self.history_exhausted = false;
         self.context_window = false;
+        self.forward_gap = None;
     }
 
     pub fn message_in_window(&self, value: &Value) -> bool {
@@ -1466,9 +1543,42 @@ impl Store {
             && self.message_scope.is_none_or(|scope| scope.matches(value))
     }
 
+    pub(crate) fn append_search_page(&mut self, update: &Value) -> bool {
+        let previous = self.search_results.last().map(|m| m.id);
+        let max = self.search_results.len() + 50;
+        for value in update["messages"].as_array().into_iter().flatten() {
+            if self.message_in_window(value)
+                && let Some(m) = parse_message(value)
+                && !self.search_results.iter().any(|old| old.id == m.id)
+            {
+                self.search_results.push(m);
+                if self.search_results.len() == max {
+                    break;
+                }
+            }
+        }
+        // Pages are appended in search order. At the window boundary drop
+        // the oldest page, not the page the user just requested.
+        trim_messages(
+            &mut self.search_results,
+            2 * 1024 * 1024,
+            previous.is_none(),
+        );
+        self.search_results
+            .last()
+            .is_some_and(|m| Some(m.id) != previous)
+    }
+
     pub fn merge_scoped_history(&mut self, values: &[Value]) {
         let oldest = self.oldest_message_id();
         for value in values.iter().take(50) {
+            // A page may overlap live updates or earlier pages. Don't overwrite
+            // live edits, permission updates or newer file locations.
+            if let Some(id) = value["id"].as_i64()
+                && self.messages.binary_search_by_key(&id, |m| m.id).is_ok()
+            {
+                continue;
+            }
             self.add_message(value, true);
         }
         self.history_exhausted = self.messages.is_empty()
@@ -1628,26 +1738,55 @@ impl Store {
         })
     }
 
-    pub fn extend_context(&mut self, values: &[Value], from: i64) -> bool {
-        let active = self.active_chat;
-        let mut newest = from;
-        // TDLib returns newest first. Insert in chronological order so trimming retains the newer edge.
+    pub(crate) fn newer_cursor(&self) -> Option<i64> {
+        let last = self.messages.last()?.id;
+        Some(self.forward_gap.map_or(last, |edge| edge.min(last)))
+    }
+
+    // Only fill holes beyond the pre-disconnect cursor. Never replace rows
+    // already updated through the live stream (including media permissions).
+    pub(crate) fn merge_catchup(
+        &mut self,
+        values: &[Value],
+        from: i64,
+        reading: bool,
+    ) -> (i64, usize) {
+        let mut end = from;
+        let mut added = 0;
         for value in values.iter().take(50).rev() {
             if !self.message_in_window(value) {
                 continue;
             }
-            if let Some(id) = value["id"].as_i64().filter(|id| *id > from) {
-                newest = newest.max(id);
-                self.add_message(value, false);
+            let Some(id) = value["id"].as_i64().filter(|&id| id > from) else {
+                continue;
+            };
+            end = end.max(id);
+            if let Err(index) = self.messages.binary_search_by_key(&id, |m| m.id)
+                && let Some(message) = parse_message(value)
+            {
+                self.messages.insert(index, message);
+                added += 1;
             }
         }
-        let latest = active
+        if added > 0 {
+            self.trim_window(reading);
+        }
+        (end, added)
+    }
+
+    pub fn extend_context(&mut self, values: &[Value], from: i64) -> bool {
+        let (newest, _) = self.merge_catchup(values, from, false);
+        let latest = self
+            .active_chat
             .filter(|_| self.message_scope.is_none())
             .and_then(|chat| self.chat(chat))
             .map_or(0, |chat| chat.latest_message_id);
         if (latest > 0 && newest >= latest) || values.is_empty() || newest == from {
             self.context_window = false;
         }
+        self.forward_gap = (self.context_window
+            && self.messages.last().is_some_and(|m| m.id > newest))
+        .then_some(newest);
         newest > from
     }
 
@@ -1665,6 +1804,9 @@ impl Store {
         }
         if let Some(id) = value["reply_markup_message_id"].as_i64() {
             chat.set_markup_id(id);
+        }
+        if let Some(protected) = value["has_protected_content"].as_bool() {
+            chat.has_protected_content = protected;
         }
         if let Some(marked) = value["is_marked_as_unread"].as_bool() {
             chat.is_marked_as_unread = marked
@@ -1701,10 +1843,7 @@ impl Store {
             chat.pinned_message = parse_pin_banner(pin);
         }
         if fresh_draft && value.get("draft_message").is_some() {
-            chat.draft_preview = bounded_text(
-                value.pointer("/draft_message/input_message_text/text/text"),
-                160,
-            );
+            chat.draft_preview = draft_preview(value);
         }
     }
 
@@ -1749,6 +1888,7 @@ impl Store {
         self.messages.sort_unstable_by_key(|message| message.id);
         self.messages.dedup_by_key(|message| message.id);
         self.context_window = true;
+        self.forward_gap = None;
         self.history_exhausted = false;
         true
     }
@@ -1831,6 +1971,15 @@ impl Store {
                     return true;
                 }
             }
+            "updateChatHasProtectedContent" | "updateChatIsProtectedContent" => {
+                if let Some(chat) = self.chat_mut(update) {
+                    chat.has_protected_content = update["has_protected_content"]
+                        .as_bool()
+                        .or_else(|| update["is_protected_content"].as_bool())
+                        .unwrap_or(true);
+                    return true;
+                }
+            }
             "updateChatIsMarkedAsUnread" | "updateChatBlockList" => {
                 let Some(chat) = self.chat_mut(update) else {
                     return false;
@@ -1898,6 +2047,14 @@ impl Store {
                 let count = group["member_count"]
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok());
+                let member = match kind(&group["status"]) {
+                    "chatMemberStatusCreator"
+                    | "chatMemberStatusAdministrator"
+                    | "chatMemberStatusMember" => Some(true),
+                    "chatMemberStatusLeft" | "chatMemberStatusBanned" => Some(false),
+                    "chatMemberStatusRestricted" => group["status"]["is_member"].as_bool(),
+                    _ => None,
+                };
                 let mut changed = false;
                 for chat in self
                     .chats
@@ -1907,6 +2064,10 @@ impl Store {
                     if let Some(count) = count.filter(|n| *n > 0) {
                         changed |= chat.member_count != Some(count);
                         chat.member_count = Some(count);
+                    }
+                    if let Some(is_member) = member {
+                        changed |= chat.is_member != Some(is_member);
+                        chat.is_member = Some(is_member);
                     }
                     if update_kind == "updateSupergroup" {
                         let username = chat_username(group);
@@ -2069,10 +2230,7 @@ impl Store {
                 if !scoped_draft(update)
                     && let Some(chat) = self.chat_mut(update)
                 {
-                    chat.draft_preview = bounded_text(
-                        update.pointer("/draft_message/input_message_text/text/text"),
-                        160,
-                    );
+                    chat.draft_preview = draft_preview(update);
                 }
                 if let Some(id) = update.get("chat_id").and_then(Value::as_i64)
                     && let Some(positions) = update.get("positions").and_then(Value::as_array)
@@ -2212,7 +2370,7 @@ impl Store {
                     {
                         chat.pinned_message = Some(PinnedBanner {
                             id,
-                            excerpt: message.text.chars().take(120).collect(),
+                            excerpt: message.snippet(0, 120),
                         });
                     } else if update["is_pinned"] == false
                         && chat
@@ -2231,7 +2389,7 @@ impl Store {
                     .and_then(|chat| chat.pinned_message.as_mut())
                     && banner.id == id
                 {
-                    banner.excerpt = content_text(update.get("new_content"))
+                    banner.excerpt = content_preview(update.get("new_content"))
                         .chars()
                         .take(120)
                         .collect();
@@ -2262,6 +2420,8 @@ impl Store {
                         let link_preview = new_content.and_then(parse_link_preview);
                         let media_meta = new_content.and_then(parse_media_meta);
                         if !entities.is_empty()
+                            || c["has_spoiler"] == true
+                            || c["is_secret"] == true
                             || detail.is_some()
                             || poll.is_some()
                             || c["sticker"]["set_id"].is_string()
@@ -2271,6 +2431,8 @@ impl Store {
                             || message.info.extras.is_some()
                         {
                             let extras = message.info.extras_mut();
+                            extras.media_spoiler = c["has_spoiler"] == true;
+                            extras.self_destructing |= c["is_secret"] == true;
                             extras.entities = entities;
                             extras.poll = poll;
                             extras.set_id = integer(c.pointer("/sticker/set_id"));
@@ -2279,7 +2441,9 @@ impl Store {
                             extras.media_meta = media_meta;
                             message.info.prune_extras();
                         }
-                        message.media = new_content.and_then(media_ref);
+                        message.media = new_content
+                            .filter(|_| !message.info.extras().self_destructing)
+                            .and_then(media_ref);
                     }
                     self.trim_window(false);
                     trim_messages(&mut self.search_results, 2 * 1024 * 1024, true);
@@ -2335,14 +2499,7 @@ impl Store {
                     && Some(id) == self.active_chat
                     && let Some(messages) = update.get("messages").and_then(Value::as_array)
                 {
-                    let oldest_before = self.oldest_message_id();
-                    for message in messages {
-                        self.add_message(message, true);
-                    }
-                    self.history_exhausted = messages.is_empty()
-                        || oldest_before.is_some_and(|oldest| {
-                            self.oldest_message_id().is_some_and(|new| new >= oldest)
-                        });
+                    self.merge_scoped_history(messages);
                 }
             }
             "foundChatMessages" => {
@@ -2352,16 +2509,8 @@ impl Store {
                     .and_then(|s| s.split(':').next()?.parse::<i64>().ok())
                     && Some(id) == self.active_chat
                 {
-                    self.search_results = update
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|message| self.message_in_window(message))
-                        .take(50)
-                        .filter_map(parse_message)
-                        .collect();
-                    trim_messages(&mut self.search_results, 2 * 1024 * 1024, true);
+                    self.search_results.clear();
+                    self.append_search_page(update);
                 }
             }
             "updateFile" => {
@@ -2384,6 +2533,21 @@ impl Store {
                             && let Some(emoji) = emoji
                         {
                             self.save_custom_emoji(id, emoji.chars().take(32).collect());
+                            if let Some(file) = static_thumbnail(sticker).or_else(|| {
+                                (sticker["format"]["@type"] == "stickerFormatWebp")
+                                    .then_some(&sticker["sticker"])
+                            }) && let Ok(file_id) = i32::try_from(integer(file.get("id")))
+                                && file_id > 0
+                                && file_size(file) <= 512 * 1024
+                            {
+                                self.emoji_thumbnails.insert(
+                                    id,
+                                    AvatarFile {
+                                        file_id,
+                                        path: local_path(file),
+                                    },
+                                );
+                            }
                             updated = true;
                         }
                     }
@@ -2482,6 +2646,7 @@ impl Store {
                 title: bounded_text(value.get("title"), 128),
                 unread: integer(value.get("unread_count")),
                 is_marked_as_unread: value["is_marked_as_unread"] == true,
+                has_protected_content: value["has_protected_content"] == true,
                 blocked: kind(&value["block_list"]) == "blockListMain",
                 preview: preview(value.get("last_message")),
                 read_outbox: integer(value.get("last_read_outbox_message_id")),
@@ -2498,16 +2663,14 @@ impl Store {
                 online_count: 0,
                 online_count_known: false,
                 member_count: None,
-                draft_preview: bounded_text(
-                    value.pointer("/draft_message/input_message_text/text/text"),
-                    160,
-                ),
+                draft_preview: draft_preview(value),
                 typing: bounded_text(value.get("typing"), 64),
                 subtitle: bounded_text(value.get("subtitle"), 96),
                 username: bounded_text(value.get("username"), 64),
                 bio: bounded_text(value.get("bio"), 512),
                 pinned_message: value.get("pinned_message").and_then(parse_pin_banner),
                 is_channel: value["type"]["is_channel"] == true,
+                is_member: None,
                 is_forum: value["is_forum"] == true
                     || value.pointer("/view_as_topics").and_then(Value::as_bool) == Some(true),
                 topics: value["topics"]
@@ -2706,6 +2869,7 @@ impl Store {
                     .values_mut()
                     .filter_map(|m| m.avatar.as_mut()),
             )
+            .chain(self.emoji_thumbnails.values_mut())
         {
             if avatar.file_id == id && avatar.path != path {
                 avatar.path = path.clone();
@@ -2793,6 +2957,21 @@ fn parse_pin_banner(value: &Value) -> Option<PinnedBanner> {
     })
 }
 
+fn forward_target(info: &Value) -> Option<(i64, i64)> {
+    // Do not infer links from a display name or a sender ID. Channel post
+    // origins and explicit saved-message sources carry actual message IDs.
+    let origin = &info["origin"];
+    let pair = |v: &Value| {
+        Some((v["chat_id"].as_i64()?, v["message_id"].as_i64()?)).filter(|&(c, m)| c != 0 && m > 0)
+    };
+    if kind(origin) == "messageOriginChannel"
+        && let Some(post) = pair(origin)
+    {
+        return Some(post);
+    }
+    pair(&info["source"])
+}
+
 fn parse_forward_origin(value: &Value) -> Option<ForwardOrigin> {
     Some(match kind(value) {
         "messageOriginUser" => {
@@ -2822,7 +3001,14 @@ fn parse_message(value: &Value) -> Option<Message> {
     );
     let content = value.get("content");
     let entities = parse_entities(content, &text);
-    let media = content.and_then(media_ref);
+    // Never hand a view-once or timed attachment to a replayable player,
+    // a thumbnail cache or an external app. Keep this across content edits.
+    let self_destructing = !value["self_destruct_type"].is_null() || c["is_secret"] == true;
+    let media = content.filter(|_| !self_destructing).and_then(media_ref);
+    // Plain text doesn't need a heap allocation for a positive file permission.
+    let can_save = value["can_be_saved"]
+        .as_bool()
+        .filter(|allowed| !*allowed || media.is_some());
     let media_meta = content.and_then(parse_media_meta);
     let reactions = parse_reactions(value.get("interaction_info"));
     let link_preview = content.and_then(parse_link_preview);
@@ -2876,6 +3062,10 @@ fn parse_message(value: &Value) -> Option<Message> {
             media_aspect: content.map_or(0, media_aspect),
             can_get_thread,
             extras: MessageExtras {
+                media_spoiler: c["has_spoiler"] == true,
+                self_destructing,
+                copy_denied: value["can_be_copied"] == false,
+                can_save,
                 via_bot_user_id: integer(value.get("via_bot_user_id")),
                 set_id: integer(c.pointer("/sticker/set_id")),
                 poll: PollInfo::parse(&c["poll"]),
@@ -2883,6 +3073,7 @@ fn parse_message(value: &Value) -> Option<Message> {
                 view_count: interaction_count(value, "view_count"),
                 forward_count: interaction_count(value, "forward_count"),
                 forwarded_from: parse_forward_origin(&value["forward_info"]["origin"]),
+                forward_target: forward_target(&value["forward_info"]),
                 reply: value
                     .get("reply_to")
                     .filter(|reply| kind(reply) == "messageReplyToMessage")
@@ -2893,15 +3084,10 @@ fn parse_message(value: &Value) -> Option<Message> {
                             .unwrap_or(integer(value.get("chat_id"))),
                         message_id: integer(reply.get("message_id")),
                         excerpt: reply
-                            .pointer("/quote/text/text")
-                            .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-                            .map(|text| bounded_text(Some(text), 256))
-                            .unwrap_or_else(|| {
-                                content_text(reply.get("content"))
-                                    .chars()
-                                    .take(256)
-                                    .collect()
-                            }),
+                            .pointer("/quote/text")
+                            .filter(|v| v["text"].as_str().is_some_and(|s| !s.is_empty()))
+                            .map(|v| crate::notifications::masked_formatted_text(v, 256))
+                            .unwrap_or_else(|| preview(Some(reply))),
                     }),
                 reactions,
                 entities,
@@ -3068,7 +3254,7 @@ fn parse_reactions(interaction_info: Option<&Value>) -> Vec<Reaction> {
         .collect()
 }
 
-fn utf16_to_byte(text: &str, utf16_offset: usize) -> Option<usize> {
+pub fn utf16_to_byte(text: &str, utf16_offset: usize) -> Option<usize> {
     let mut units = 0usize;
     for (byte_idx, ch) in text.char_indices() {
         if units >= utf16_offset {
@@ -3110,7 +3296,7 @@ pub(crate) fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<Te
         return Vec::new();
     };
     let mut result = Vec::new();
-    for item in list.iter().take(64) {
+    for item in list.iter().take(256) {
         let (Ok(offset), Ok(length)) = (
             usize::try_from(integer(item.get("offset"))),
             usize::try_from(integer(item.get("length"))),
@@ -3141,8 +3327,30 @@ pub(crate) fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<Te
             "textEntityTypePreCode" => {
                 EntityKind::Pre(bounded_text(entity_type.get("language"), 32))
             }
-            "textEntityTypeBlockQuote" | "textEntityTypeExpandableBlockQuote" => {
-                EntityKind::BlockQuote
+            "textEntityTypeBlockQuote" => EntityKind::BlockQuote,
+            "textEntityTypeExpandableBlockQuote" => EntityKind::ExpandableBlockQuote,
+            "textEntityTypeMediaTimestamp" => {
+                let Some(seconds) = entity_type["media_timestamp"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    continue;
+                };
+                EntityKind::MediaTimestamp(seconds)
+            }
+            "textEntityTypeCustomEmoji" => {
+                let id = integer(entity_type.get("custom_emoji_id"));
+                if id == 0 {
+                    continue;
+                }
+                EntityKind::CustomEmoji(id)
+            }
+            "textEntityTypeMentionName" => {
+                let id = integer(entity_type.get("user_id"));
+                if id <= 0 {
+                    continue;
+                }
+                EntityKind::MentionName(id)
             }
             "textEntityTypeBotCommand" => EntityKind::BotCommand,
             "textEntityTypeHashtag" => EntityKind::Hashtag,
@@ -3156,7 +3364,7 @@ pub(crate) fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<Te
                 entity_type.get("url"),
                 crate::text::MAX_WEB_URL_BYTES,
             )),
-            "textEntityTypeMention" | "textEntityTypeMentionName" => EntityKind::Mention,
+            "textEntityTypeMention" => EntityKind::Mention,
             _ => continue,
         };
         result.push(TextEntity { start, end, kind });
@@ -3261,15 +3469,18 @@ fn static_thumbnail(parent: &Value) -> Option<&Value> {
     parent.pointer("/thumbnail/file")
 }
 
-fn animation_is_gif(animation: &Value) -> bool {
-    animation
-        .get("mime_type")
-        .and_then(Value::as_str)
-        .is_some_and(|mime| mime.eq_ignore_ascii_case("image/gif"))
-        || animation
-            .get("file_name")
-            .and_then(Value::as_str)
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".gif"))
+fn has_builtin_decoder(animation: &Value) -> bool {
+    let mime = animation["mime_type"].as_str().unwrap_or_default();
+    let ext = animation["file_name"]
+        .as_str()
+        .and_then(|name| name.rsplit_once('.'))
+        .map_or("", |(_, ext)| ext);
+    ["image/gif", "image/apng", "image/png", "image/webp"]
+        .iter()
+        .any(|ty| mime.eq_ignore_ascii_case(ty))
+        || ["gif", "apng", "png", "webp"]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
 }
 
 /// Fixed-point aspect ratio `(width * 64 / height)` (`64` = `1:1`, `0` = unknown),
@@ -3279,6 +3490,7 @@ fn media_aspect(content: &Value) -> u8 {
         if w <= 0 || h <= 0 {
             0
         } else {
+            let (w, h) = (i128::from(w), i128::from(h));
             ((w * 64 + h / 2) / h).clamp(1, 255) as u8
         }
     };
@@ -3288,9 +3500,9 @@ fn media_aspect(content: &Value) -> u8 {
             .pointer("/photo/sizes")
             .and_then(Value::as_array)
             .and_then(|sizes| {
-                sizes
-                    .iter()
-                    .max_by_key(|s| integer(s.get("width")) * integer(s.get("height")).max(1))
+                sizes.iter().max_by_key(|s| {
+                    integer(s.get("width")).saturating_mul(integer(s.get("height")).max(1))
+                })
             })
             .map_or(0, |s| encode(pair(s))),
         "messageSticker" => content.get("sticker").map_or(0, |s| encode(pair(s))),
@@ -3301,33 +3513,35 @@ fn media_aspect(content: &Value) -> u8 {
     }
 }
 
-fn media_ref(content: &Value) -> Option<MediaRef> {
+pub(crate) fn media_ref(content: &Value) -> Option<MediaRef> {
+    let sticker_format = content
+        .pointer("/sticker/format/@type")
+        .and_then(Value::as_str);
     let detail_file = match kind(content) {
         "messagePhoto" => content
             .pointer("/photo/sizes")?
             .as_array()?
             .iter()
-            .max_by_key(|size| integer(size.get("width")) * integer(size.get("height")).max(1))
+            .max_by_key(|size| {
+                integer(size.get("width")).saturating_mul(integer(size.get("height")).max(1))
+            })
             .and_then(|size| size.get("photo")),
         "messageAnimation" => content.pointer("/animation/animation"),
         "messageVideo" => content.pointer("/video/video"),
-        "messageSticker"
-            if content
-                .pointer("/sticker/format/@type")
-                .and_then(Value::as_str)
-                == Some("stickerFormatWebm") =>
-        {
-            content.pointer("/sticker/sticker")
-        }
+        "messageVideoNote" => content.pointer("/video_note/video"),
+        "messageSticker" if animated_sticker(sticker_format) => content.pointer("/sticker/sticker"),
         _ => None,
     };
-    let is_gif = kind(content) == "messageAnimation"
-        && content.get("animation").is_some_and(animation_is_gif);
+    let builtin_animation = match kind(content) {
+        "messageAnimation" => content.get("animation").is_some_and(has_builtin_decoder),
+        "messageSticker" => animated_sticker(sticker_format),
+        _ => false,
+    };
     let detail = detail_file.map(|file| MediaFile {
         file_id: integer(file.get("id")) as i32,
         path: local_path(file),
         size: file_size(file),
-        is_gif,
+        builtin_animation,
     });
     let no_thumbnail = Value::Null;
     let (kind, file) = match kind(content) {
@@ -3343,7 +3557,7 @@ fn media_ref(content: &Value) -> Option<MediaRef> {
         "messageSticker" => {
             let sticker = content.get("sticker")?;
             let format = sticker.pointer("/format/@type").and_then(Value::as_str);
-            if format == Some("stickerFormatWebm") {
+            if animated_sticker(format) {
                 (
                     MediaKind::Animation,
                     static_thumbnail(sticker).unwrap_or(&no_thumbnail),
@@ -3366,7 +3580,12 @@ fn media_ref(content: &Value) -> Option<MediaRef> {
         ),
         "messageAudio" => (MediaKind::Document, content.pointer("/audio/audio")?),
         "messageDocument" => (MediaKind::Document, content.pointer("/document/document")?),
-        "messageVideoNote" => (MediaKind::Video, content.pointer("/video_note/video")?),
+        "messageVideoNote" => (
+            MediaKind::Video,
+            static_thumbnail(&content["video_note"])
+                .filter(|f| integer(f.get("id")) > 0)
+                .unwrap_or(content.pointer("/video_note/video")?),
+        ),
         "messageVideo" => (
             MediaKind::Video,
             static_thumbnail(&content["video"])
@@ -3384,6 +3603,10 @@ fn media_ref(content: &Value) -> Option<MediaRef> {
     })
 }
 
+fn animated_sticker(format: Option<&str>) -> bool {
+    matches!(format, Some("stickerFormatWebm" | "stickerFormatTgs"))
+}
+
 fn parse_sticker(value: &Value) -> Option<Sticker> {
     let file = value.get("sticker")?;
     let file_id = integer(file.get("id")) as i32;
@@ -3392,7 +3615,7 @@ fn parse_sticker(value: &Value) -> Option<Sticker> {
     }
     let format = value.pointer("/format/@type").and_then(Value::as_str);
     let no_thumbnail = Value::Null;
-    let (preview_kind, preview_file, detail) = if format == Some("stickerFormatWebm") {
+    let (preview_kind, preview_file, detail) = if animated_sticker(format) {
         let thumb = static_thumbnail(value).unwrap_or(&no_thumbnail);
         let thumb_id = integer(thumb.get("id")) as i32;
         (
@@ -3402,7 +3625,7 @@ fn parse_sticker(value: &Value) -> Option<Sticker> {
                 file_id,
                 path: local_path(file),
                 size: file_size(file),
-                is_gif: false,
+                builtin_animation: animated_sticker(format),
             }),
         )
     } else if format == Some("stickerFormatWebp") {
@@ -3460,7 +3683,7 @@ fn parse_saved_animation(value: &Value) -> Option<Sticker> {
                 file_id,
                 path: local_path(file),
                 size: file_size(file),
-                is_gif: animation_is_gif(value),
+                builtin_animation: has_builtin_decoder(value),
             }),
         },
     })
@@ -3496,15 +3719,39 @@ pub fn integer(value: Option<&Value>) -> i64 {
         .unwrap_or(0)
 }
 
+fn draft_preview(value: &Value) -> String {
+    crate::notifications::masked_formatted_text(
+        &value["draft_message"]["input_message_text"]["text"],
+        160,
+    )
+}
+
 fn preview(message: Option<&Value>) -> String {
-    message
-        .map(|message| {
-            content_text(message.get("content"))
-                .chars()
-                .take(256)
-                .collect()
-        })
-        .unwrap_or_default()
+    content_preview(message.and_then(|m| m.get("content")))
+}
+
+fn content_preview(content: Option<&Value>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    let prefix = caption_prefix(kind(content));
+    let formatted = if prefix.is_some() {
+        &content["caption"]
+    } else {
+        &content["text"]
+    };
+    if formatted["entities"].as_array().is_some_and(|entities| {
+        entities
+            .iter()
+            .any(|e| e["type"]["@type"] == "textEntityTypeSpoiler")
+    }) {
+        return format!(
+            "{}{}",
+            prefix.unwrap_or_default(),
+            crate::notifications::masked_formatted_text(formatted, 256)
+        );
+    }
+    content_text(Some(content)).chars().take(256).collect()
 }
 
 fn media_placeholder(content: &Value) -> bool {
@@ -3645,6 +3892,29 @@ mod tests {
         assert_eq!(store.messages[0].id, 4);
     }
     #[test]
+    fn view_once_media_stays_out_of_replayable_players_after_edits() {
+        let mut store = Store {
+            active_chat: Some(1),
+            ..Default::default()
+        };
+        let voice =
+            json!({"@type":"messageVoiceNote","voice_note":{"duration":4,"voice":{"id":45}}});
+        let mut message = row(1);
+        message["content"] = voice.clone();
+        message["self_destruct_type"] = json!({"@type":"messageSelfDestructTypeImmediately"});
+        store.add_message(&message, false);
+        assert!(store.messages[0].media.is_none());
+        store.apply(
+            &json!({"@type":"updateMessageContent","chat_id":1,"message_id":1,"new_content":voice}),
+        );
+        assert!(store.messages[0].media.is_none());
+        message["self_destruct_type"] = Value::Null;
+        assert!(parse_message(&message).unwrap().media.unwrap().kind == MediaKind::Voice);
+        message["content"]["is_secret"] = json!(true);
+        assert!(parse_message(&message).unwrap().media.is_none());
+    }
+
+    #[test]
     fn audio_has_download_and_post_metadata() {
         let mut m = row(1);
         m["content"] = json!({"@type":"messageAudio","audio":{"performer":"a","title":"b","duration":12,"audio":{"id":4,"size":0,"expected_size":200}}});
@@ -3728,7 +3998,10 @@ mod tests {
     fn retains_block_languages_and_semantic_entity_kinds() {
         let types = [
             ("textEntityTypeBlockQuote", EntityKind::BlockQuote),
-            ("textEntityTypeExpandableBlockQuote", EntityKind::BlockQuote),
+            (
+                "textEntityTypeExpandableBlockQuote",
+                EntityKind::ExpandableBlockQuote,
+            ),
             ("textEntityTypePre", EntityKind::Pre(String::new())),
             ("textEntityTypePreCode", EntityKind::Pre("rust".into())),
             ("textEntityTypeBotCommand", EntityKind::BotCommand),
@@ -3855,6 +4128,13 @@ mod tests {
         assert!(sticker.kind == MediaKind::Animation);
         assert_eq!(sticker.file_id, 0);
         assert_eq!(sticker.detail_file(), (53, None));
+        assert!(sticker.detail.as_ref().unwrap().builtin_animation);
+        // Large untrusted TDLib dimensions must never overflow i64 arithmetic.
+        let huge = json!({"@type":"messagePhoto","photo":{"sizes":[
+            {"width": i64::MAX / 2, "height": i64::MAX / 2, "photo": {"id": 90}}
+        ]}});
+        assert_eq!(media_aspect(&huge), 64);
+        assert_eq!(media_ref(&huge).unwrap().file_id, 90);
 
         // MPEG4 thumbnails must not be handed to the static image decoder.
         let mpeg4_thumb = media_ref(&json!({"@type":"messageAnimation","animation":{
@@ -3867,7 +4147,42 @@ mod tests {
         assert!(mpeg4_thumb.path.is_none());
         assert_eq!(mpeg4_thumb.detail.as_ref().unwrap().file_id, 61);
         assert_eq!(mpeg4_thumb.detail.as_ref().unwrap().size, 2048);
-        assert!(mpeg4_thumb.detail.as_ref().unwrap().is_gif);
+        assert!(mpeg4_thumb.detail.as_ref().unwrap().builtin_animation);
+    }
+
+    #[test]
+    fn tgs_detail_is_builtin_with_or_without_static_thumbnail() {
+        for poster in [true, false] {
+            let mut item =
+                json!({"format":{"@type":"stickerFormatTgs"},"sticker":{"id":37,"size":5000}});
+            if poster {
+                item["thumbnail"] =
+                    json!({"format":{"@type":"thumbnailFormatWebp"},"file":{"id":16}});
+            }
+            let sticker = parse_sticker(&item).unwrap();
+            assert!(!sticker.is_animation, "send as sticker, not as saved GIF");
+            let inline = media_ref(&json!({"@type":"messageSticker","sticker":item})).unwrap();
+            assert!(inline == sticker.preview);
+            assert!(inline.kind == MediaKind::Animation);
+            assert_eq!(inline.timeline_id(), Some(if poster { 16 } else { 37 }));
+            assert_eq!(inline.detail_file(), (37, None));
+            assert!(inline.detail.unwrap().builtin_animation);
+        }
+    }
+
+    #[test]
+    fn animation_hints_only_enable_available_auto_download_formats() {
+        for name in ["GIF", "apng", "WebP"] {
+            assert!(has_builtin_decoder(
+                &json!({"file_name":format!("asset.{name}")})
+            ));
+            assert!(has_builtin_decoder(
+                &json!({"mime_type":format!("image/{name}")})
+            ));
+        }
+        assert!(!has_builtin_decoder(
+            &json!({"file_name":"clip.gif.mp4","mime_type":"video/mp4"})
+        ));
     }
 
     #[test]
@@ -4279,5 +4594,72 @@ mod tests {
         assert!(!store.history_exhausted);
         store.apply(&json!({"@type": "messages", "@extra": "history:7", "messages": []}));
         assert!(store.history_exhausted);
+    }
+
+    #[test]
+    fn badge_unread_excludes_muted_and_archived_chats() {
+        let mut store = Store::default();
+        store.apply(&json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "id": 1, "title": "Main Unmuted", "unread_count": 3,
+                "notification_settings": {"mute_for": 0},
+                "positions": [{"list": {"@type": "chatListMain"}, "order": "30"}]
+            }
+        }));
+        store.apply(&json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "id": 2, "title": "Main Muted", "unread_count": 10,
+                "notification_settings": {"mute_for": 99999},
+                "positions": [{"list": {"@type": "chatListMain"}, "order": "20"}]
+            }
+        }));
+        store.apply(&json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "id": 3, "title": "Main Marked Unread", "unread_count": 0,
+                "is_marked_as_unread": true,
+                "notification_settings": {"mute_for": 0},
+                "positions": [{"list": {"@type": "chatListMain"}, "order": "10"}]
+            }
+        }));
+        store.apply(&json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "id": 4, "title": "Archived Unmuted", "unread_count": 7,
+                "notification_settings": {"mute_for": 0},
+                "positions": [{"list": {"@type": "chatListArchive"}, "order": "10"}]
+            }
+        }));
+        assert_eq!(store.badge_unread(), 4);
+    }
+
+    #[test]
+    fn group_membership_status_tracks_member_state() {
+        let mut store = Store::default();
+        store.apply(&json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "id": 10, "title": "Group",
+                "type": {"@type": "chatTypeSupergroup", "supergroup_id": 500, "is_channel": false}
+            }
+        }));
+        assert_eq!(store.chat(10).unwrap().is_member, None);
+        store.apply(&json!({
+            "@type": "updateSupergroup",
+            "supergroup": {"id": 500, "status": {"@type": "chatMemberStatusMember"}}
+        }));
+        assert_eq!(store.chat(10).unwrap().is_member, Some(true));
+        store.apply(&json!({
+            "@type": "updateSupergroup",
+            "supergroup": {"id": 500, "status": {"@type": "chatMemberStatusLeft"}}
+        }));
+        assert_eq!(store.chat(10).unwrap().is_member, Some(false));
+        store.apply(&json!({
+            "@type": "updateSupergroup",
+            "supergroup": {"id": 500, "status": {"@type": "chatMemberStatusRestricted", "is_member": true}}
+        }));
+        assert_eq!(store.chat(10).unwrap().is_member, Some(true));
     }
 }

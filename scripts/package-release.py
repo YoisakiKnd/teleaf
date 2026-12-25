@@ -62,13 +62,46 @@ def linux_dependencies(folder):
         subprocess.run(['patchelf', '--set-rpath', '$ORIGIN', str(library)], check=True)
 
 
-def windows_crt(staging):
+def desktop_crt(executable, runtime, crt, imports):
+    # The EXE's imports must resolve before main(). TDLib is loaded later
+    # with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR and can use its own directory.
+    available = {dll.name.lower(): dll for dll in crt.glob('*.dll')}
+    copied = set()
+    for pending, destination in [([executable], executable.parent), (list(runtime.glob('*.dll')), runtime)]:
+        while pending:
+            for dependency in imports(pending.pop()):
+                name = dependency.lower()
+                if name in available and name not in copied:
+                    shutil.copyfile(available[name], destination / name)
+                    copied.add(name)
+                    pending.append(available[name])
+
+
+def windows_crt(staging, executable=None):
     base = Path(os.environ.get('ProgramFiles', 'C:/Program Files'))
     directories = sorted(base.glob('Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT'))
     if not directories:
         raise RuntimeError('未找到 MSVC x64 可再分发运行库；请在安装了 Visual Studio C++ 的构建机打包')
-    for library in directories[-1].glob('*.dll'):
-        shutil.copyfile(library, staging / library.name)
+    crt = directories[-1]
+    if executable is None:
+        for library in crt.glob('*.dll'):
+            shutil.copyfile(library, staging / library.name)
+        return
+
+    # GitHub's MSVC runner does not necessarily put dumpbin on PATH.
+    tools = sorted(crt.parents[4].glob('Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe'))
+    if not tools:
+        raise RuntimeError('未找到 MSVC dumpbin，无法检查桌面版运行库依赖')
+
+    def imports(path):
+        data = subprocess.check_output([tools[-1], '/nologo', '/dependents', path])
+        names = [line.strip().decode('ascii') for line in data.splitlines()
+                 if line.strip().lower().endswith(b'.dll') and len(line.split()) == 1]
+        if not names:
+            raise RuntimeError(f'无法读取 DLL 依赖：{path.name}')
+        return names
+
+    desktop_crt(executable, staging / 'tdlib', crt, imports)
 
 
 def write_archive(staging, archive):
@@ -132,17 +165,18 @@ def package(binary, name, version, output, archive=None, *, native=False):
         elif name.startswith('linux-'):
             linux_dependencies(runtime)
         else:
-            windows_crt(staging)
-        if native:
+            windows_crt(staging, executable if native else None)
+        compact = native and name.startswith('windows-')
+        if native and not compact:
             for document in ('README.md', 'FRONTEND_REVIEW.md'):
                 shutil.copyfile(ROOT / 'crates/teleaf-nsh' / document, staging / document)
-        else:
+        elif not native:
             shutil.copytree(ROOT / 'docs', staging / 'docs')
             for document in ('README.md', 'CHANGELOG.md', 'RELEASING.md', 'MEMORY_BUDGET.md', 'PLAN.md', 'FRONTEND_REVIEW.md'):
                 shutil.copyfile(ROOT / document, staging / document)
-        shutil.copytree(ROOT / 'packaging/licenses', staging / 'LICENSES')
-        if (ROOT / 'LICENSE').exists():
-            shutil.copyfile(ROOT / 'LICENSE', staging / 'LICENSE')
+        licenses = (runtime if compact else staging) / 'LICENSES'
+        shutil.copytree(ROOT / 'packaging/licenses', licenses)
+        shutil.copyfile(ROOT / 'LICENSE', licenses / 'Teleaf-LICENSE.txt' if compact else staging / 'LICENSE')
         # Verify outside the project cwd, with no override pointing at developer libraries.
         environment = dict(os.environ)
         for key in ('TDLIB_PATH', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH'):

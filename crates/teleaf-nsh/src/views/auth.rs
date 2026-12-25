@@ -91,6 +91,7 @@ pub fn login(b: Bridge) -> AnyElement {
                                         .max_length(4096)
                                         .masked(i != 0)
                                         .auto_correct(false)
+                                        .auto_focus(if recovering { i == 2 } else { i == 0 })
                                         .value(move || {
                                             b.read(D::AUTH, |s| {
                                                 s.auth
@@ -105,7 +106,8 @@ pub fn login(b: Bridge) -> AnyElement {
                                                 index: i,
                                                 value: v.into(),
                                             })
-                                        }),
+                                        })
+                                        .on_submit(move |_: &str| b.dispatch(Cmd::AuthSubmit)),
                                 );
                             }
                             if recovering && !new {
@@ -207,11 +209,34 @@ fn qr_code(link: &str) -> View {
                 .child(
                     image(ImageSrc::rgba(side as u32, side as u32, pixels))
                         .w(px(side as f32))
-                        .h(px(side as f32)),
+                        .h(px(side as f32))
+                        .max_w(percentage(1.)),
                 ),
         );
     }
+    let copied = signal(false);
+    let link_text = link.to_owned();
     result
         .child(note("打开手机 Telegram → 设置 → 设备 → 扫描二维码"))
-        .child(note(link).truncate())
+        .child(
+            row()
+                .w_full()
+                .justify_center()
+                .child(note(link).flex_1().truncate())
+                .child(dynamic(move || {
+                    let link_text = link_text.clone();
+                    button(
+                        if copied.get() {
+                            "已复制"
+                        } else {
+                            "复制链接"
+                        },
+                        move || {
+                            drop(set_clipboard_text(link_text.clone()));
+                            copied.set(true);
+                        },
+                    )
+                    .test_id("qr-copy-link")
+                })),
+        )
 }

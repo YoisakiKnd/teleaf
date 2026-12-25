@@ -42,12 +42,10 @@ fn demo_body() -> impl IntoElement {
         timeline_updates.with(|n| *n += 1);
     });
     let snapshot = signal(String::new());
-    let probe = view()
-        .test_id("snapshot")
-        .on_press(move || {
-            let state = b.media(|e| {
+    let inspect = move || {
+        let state = b.media(|e| {
                 format!(
-                    "ticks={} timeline={} deadline={} frames={} previews={} visible={} focused={} draft={} history={} search={} selected={:?} multi={} overlay={:?} avatars={}",
+                    "ticks={} timeline={} deadline={} frames={} previews={} visible={} focused={} draft={} history={} search={} selected={:?} multi={} overlay={:?} avatars={} local={:?}",
                     b.ticks.get(),
                     timeline_updates.get(),
                     e.next_deadline().is_some(),
@@ -60,11 +58,16 @@ fn demo_body() -> impl IntoElement {
                     e.state().store.search_results.len(),
                     e.state().selected_message,
                     e.state().multi_select.len(),
-                    e.state().active_overlay(),e.avatar_count()
+                    e.state().active_overlay(),e.avatar_count(),
+                    e.decoded_images().find(|(k,_)|k.3.preview && k.0<0).map(|(_,img)|img.get_pixel(0,0)[0])
                 )
             });
-            snapshot.set(state);
-        })
+        snapshot.set(state);
+    };
+    on_host_event("snapshot", move |_| inspect());
+    let probe = view()
+        .test_id("snapshot")
+        .on_press(inspect)
         .child(text("Inspect"));
     view()
         .flex_1()
@@ -97,7 +100,7 @@ fn demo_at(
     test(&mut app)
 }
 fn snapshot(app: &mut Headless) -> Result<String, String> {
-    app.press("snapshot")?;
+    app.send_host_event("snapshot", serde_json::Value::Null)?;
     app.settle();
     Ok(app
         .screen()
@@ -245,6 +248,69 @@ fn preview_decodes_zooms_navigates_and_releases() -> Result<(), String> {
     })
 }
 #[test]
+fn repeated_media_session_returns_to_a_bounded_idle_view() -> Result<(), String> {
+    // One owner, engine and worker throughout. Recreating the surface each
+    // iteration would hide leaks in the timeline, modal and lifecycle hooks.
+    let cycles = std::env::var("TELEAF_SOAK_CYCLES")
+        .map(|s| {
+            s.parse::<usize>()
+                .expect("TELEAF_SOAK_CYCLES must be a count")
+        })
+        .unwrap_or(3);
+    assert!(cycles >= 3);
+    demo(1120., |app| {
+        let mut baseline = None;
+        for n in 1..=cycles {
+            app.press("chat-1")?;
+            app.wait_for("thumbnail-4")?;
+            app.press("preview-2")?;
+            app.wait_for_within("preview-pixels", Duration::from_secs(10))?;
+            app.press("zoom-in")?;
+            app.wait_for("150%")?;
+            app.wait_for_within("preview-pixels", Duration::from_secs(10))?;
+            app.press("close-preview")?;
+            app.wait_for_gone("viewer", Duration::from_secs(2))?;
+            app.press("chat-2")?;
+            app.wait_for("转发自 项目公告")?;
+            app.set_environment("background", |e| e.lifecycle = Lifecycle::Background)?;
+            let background = snapshot(app)?;
+            assert!(
+                background.contains("deadline=false frames=0 previews=0")
+                    && background.contains("avatars=0"),
+                "cycle {n}: {background}"
+            );
+            app.set_environment("active", |e| e.lifecycle = Lifecycle::Active)?;
+            app.wait_for("转发自 项目公告")?;
+            app.settle();
+            let nodes = app.screen().layout_nodes().len();
+            let initial = *baseline.get_or_insert(nodes);
+            assert!(
+                nodes <= initial + 8,
+                "cycle {n}: mounted {nodes} nodes, initially {initial}"
+            );
+            if n == 1 || n % 10 == 0 || n == cycles {
+                eprintln!("media cycle={n} nodes={nodes} {background}");
+            }
+        }
+        // The private peer in chat-2 has a legitimate one-hour presence
+        // expiry. Return to the group to check idle and decoder reactivation.
+        app.press("chat-1")?;
+        app.wait_for("thumbnail-4")?;
+        app.wait(Duration::from_millis(750))?;
+        let settled = snapshot(app)?;
+        assert!(
+            settled.contains("deadline=false")
+                && settled.contains("previews=0")
+                && settled.contains("focused=true"),
+            "{settled}"
+        );
+        app.wait(Duration::from_millis(350))?;
+        assert_eq!(snapshot(app)?, settled);
+        Ok(())
+    })
+}
+
+#[test]
 fn background_flushes_draft_and_releases_pixels() -> Result<(), String> {
     demo(1100., |app| {
         app.press("chat-1")?;
@@ -348,8 +414,8 @@ fn native_file_picker_and_silent_send() -> Result<(), String> {
         app.wait_for("sticker-0")?;
         app.press("sticker-0")?;
         app.wait_for("[演示贴纸] 👋")?;
-        app.press("取消")?;
-        app.wait_for_gone("取消", Duration::from_secs(2))
+        app.press("close-picker")?;
+        app.wait_for_gone("picker", Duration::from_secs(2))
     })
 }
 
@@ -629,6 +695,140 @@ fn avatar_files_fallback_and_eviction() -> Result<(), String> {
     })
 }
 #[test]
+fn screenshot_staged_while_hidden_gets_a_preview_on_return() -> Result<(), String> {
+    demo(940., |app| {
+        app.press("chat-1")?;
+        app.wait_for("composer")?;
+        app.press("attach")?;
+        app.press("queue")?;
+        app.set_environment("hidden during paste", |e| {
+            e.lifecycle = Lifecycle::Background
+        })?;
+        app.send_host_event("paste", serde_json::json!("image"))?;
+        app.press("paste-attachment")?;
+        app.wait_for("剪贴板图片")?;
+        assert!(!app.shows("attachment-preview-0"));
+        app.set_environment("back", |e| e.lifecycle = Lifecycle::Active)?;
+        app.wait_for("attachment-preview-0")?;
+        app.set_environment("hidden", |e| e.lifecycle = Lifecycle::Background)?;
+        app.wait_for_gone("attachment-preview-0", Duration::from_secs(2))?;
+        app.set_environment("back", |e| e.lifecycle = Lifecycle::Active)?;
+        app.wait_for("attachment-preview-0")
+    })
+}
+
+#[test]
+fn attachment_previews_follow_selection_and_replaced_paths() -> Result<(), String> {
+    let temp = tempfile::tempdir().unwrap();
+    let one = temp.path().join("one.png");
+    let two = temp.path().join("two.png");
+    let make = |path: &std::path::Path, r: u8| {
+        ::image::RgbaImage::from_pixel(4, 2, ::image::Rgba([r, 0, 0, 255]))
+            .save(path)
+            .unwrap()
+    };
+    make(&one, 42);
+    make(&two, 128);
+    demo(960., |a| {
+        a.press("chat-1")?;
+        a.wait_for("composer")?;
+        let add = |a: &mut Headless, paths| -> Result<(), String> {
+            a.on_pick_paths(paths)?;
+            a.press("add-file")?;
+            a.wait_for("attachment-preview-0")
+        };
+        a.press("attach")?;
+        a.press("queue")?;
+        add(a, vec![one.clone(), two.clone()])?;
+        a.wait_for("attachment-preview-1")?;
+        a.press("remove-0")?;
+        a.wait_for("1 / 10 项")?;
+        a.wait_for("attachment-preview-0")?;
+        assert!(snapshot(a)?.contains("local=Some(128)"));
+        a.press("remove-0")?;
+        a.wait_for("0 / 10 项")?;
+        make(&two, 221);
+        add(a, vec![two.clone()])?;
+        assert!(snapshot(a)?.contains("local=Some(221)"));
+        a.press("dismiss")?;
+        assert!(snapshot(a)?.contains("previews=0"));
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a generated CF_DIB fixture on a disposable Windows CI runner"]
+fn windows_system_clipboard_to_photo() -> Result<(), String> {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    demo(980., |a| {
+        a.press("chat-1")?;
+        a.wait_for("composer")?;
+        a.press("attach")?;
+        a.press("queue")?;
+        a.press("paste-attachment")?;
+        a.wait_for("attachment-preview-0")?;
+        a.wait_for("剪贴板图片")?;
+        a.press("照片压缩")?;
+        a.type_text("caption", "CF_DIB")?;
+        a.press("send-queue")?;
+        a.wait_for_within("message-101", Duration::from_secs(10))?;
+        assert!(
+            a.screen()
+                .texts()
+                .iter()
+                .any(|line| line.ends_with(".jpg CF_DIB"))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn windows_bitmap_screenshot_pastes_previews_and_sends() -> Result<(), String> {
+    // NSH wraps a clipboard CF_DIB in a BMP header. BI_RGB uses padding,
+    // not transparent alpha, and negative height means top-down rows.
+    let mut bmp = vec![0u8; 62];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&62_u32.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54_u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&1_i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&(-2_i32).to_le_bytes());
+    bmp[26..28].copy_from_slice(&1_u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&32_u16.to_le_bytes());
+    bmp[54..].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+    let file = host::stage(&bmp)?;
+    assert_eq!(file.path.extension().unwrap(), "png");
+    assert_eq!(
+        ::image::open(&file.path).unwrap().to_rgba8().as_raw(),
+        &[255, 0, 0, 255, 0, 0, 255, 255]
+    );
+    assert!(host::stage(&bmp[..55]).is_err());
+    demo(980., |a| {
+        a.press("chat-1")?;
+        a.wait_for("composer")?;
+        let mut event = nsh_core::PasteEvent::default();
+        event
+            .files
+            .push(nsh_core::PastedFile::new("shot.bmp", "image/bmp", bmp));
+        a.paste("composer", &event)?;
+        a.wait_for("attachment-preview-0")?;
+        for id in ["attachment-preview-0", "remove-0", "caption", "send-queue"] {
+            let layout = a.screen().layout(id)?.unwrap();
+            assert!(!layout.hidden && !layout.clipped, "{id}: {layout:?}");
+        }
+        a.type_text("caption", "Windows screenshot")?;
+        a.press("send-queue")?;
+        a.wait_for_within("message-101", Duration::from_secs(10))?;
+        assert!(a.screen().texts().iter().any(
+            |line| line.starts_with("[演示附件] ") && line.ends_with(".jpg Windows screenshot")
+        ));
+        assert!(!a.shows("attachments"));
+        Ok(())
+    })
+}
+
+#[test]
 fn native_paste_files_and_screenshot() -> Result<(), String> {
     demo(1024., |a| {
         a.press("chat-1")?;
@@ -645,6 +845,9 @@ fn native_paste_files_and_screenshot() -> Result<(), String> {
         ));
         a.paste("composer", &event)?;
         a.wait_for("1 / 10 项")?;
+        a.paste("caption", &event)?;
+        a.wait_for("2 / 10 项")?;
+        a.wait_for("attachment-preview-1")?;
         a.press("dismiss")?;
         event.files.clear();
         // Match the native clipboard's file:///C:/... URI, not file://C:\...

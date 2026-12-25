@@ -169,6 +169,11 @@ const MESSAGE: &[Item] = &[
         action: Action::ToggleSpoiler,
     },
     Item {
+        label: "显示/隐藏剧透媒体",
+        key: '\0',
+        action: Action::ToggleMediaSpoiler,
+    },
+    Item {
         label: "回复消息",
         key: 'r',
         action: Action::Reply,
@@ -356,7 +361,8 @@ pub fn items(app: &CoreState) -> impl Iterator<Item = Item> + '_ {
             match item.action {
                 Action::Saved => true,
                 Action::SaveGif => message.is_some_and(|m| {
-                    m.info.extras().set_id == 0
+                    app.can_export_media(Some(m.id))
+                        && m.info.extras().set_id == 0
                         && m.media.as_ref().is_some_and(|media| {
                             media.kind == crate::store::MediaKind::Animation
                                 && media.detail_file().0 > 0
@@ -392,6 +398,9 @@ pub fn items(app: &CoreState) -> impl Iterator<Item = Item> + '_ {
                         && message.is_some_and(|m| m.info.media_album_id != 0)
                 }
                 Action::ToggleSpoiler => message.is_some_and(crate::store::Message::has_spoiler),
+                Action::ToggleMediaSpoiler => {
+                    message.is_some_and(|m| m.info.extras().media_spoiler && m.has_text_spoiler())
+                }
                 Action::JumpToPinned => app.pinned_target().is_some(),
                 Action::JumpToQuote => app.quote_target().is_some(),
                 Action::CommentThread => {
@@ -405,12 +414,17 @@ pub fn items(app: &CoreState) -> impl Iterator<Item = Item> + '_ {
                     .is_some_and(|chat| chat.mention_count > 0),
                 Action::Copy => {
                     matches!(app.menu_scope, Scope::Selection)
-                        || message.is_some_and(|m| !m.text.is_empty())
+                        || (!app.protected_chat()
+                            && permissions(app).is_none_or(|p| p.copy)
+                            && message.is_some_and(|m| !m.text.is_empty() && !m.copy_restricted()))
                 }
-                Action::Preview | Action::OpenExternal => {
-                    message.is_some_and(|m| m.media.is_some())
+                Action::OpenExternal => {
+                    app.can_export_media(app.selected_message)
+                        && message.is_some_and(|m| m.media.is_some())
                 }
+                Action::Preview => message.is_some_and(|m| m.media.is_some()),
                 Action::SaveFileAs => message
+                    .filter(|_| app.can_export_media(app.selected_message))
                     .and_then(|m| m.media.as_ref())
                     .and_then(|media| media.detail_file().1)
                     .is_some(),
@@ -506,8 +520,81 @@ pub fn open_message(app: &mut CoreState, worker: &TdWorker) {
     }
 }
 
+/// The pointer can arrive before a click. Keep one independent permission
+/// probe so dragging text never changes the keyboard target or a pending menu.
+pub fn prepare_text(app: &mut CoreState, worker: &TdWorker, id: i64) {
+    let Some(chat) = app.store.active_chat else {
+        return;
+    };
+    if app.demo
+        || app.protected_chat()
+        || !app.multi_select.is_empty()
+        || app
+            .message_check
+            .as_ref()
+            .is_some_and(|c| c.chat == chat && c.message == id)
+        || app
+            .text_check
+            .as_ref()
+            .is_some_and(|c| c.chat == chat && c.message == id)
+        || !app.store.messages.iter().any(|m| {
+            m.id == id
+                && !m.text.is_empty()
+                && !m.copy_restricted()
+                && !m.info.extras().self_destructing
+        })
+    {
+        return;
+    }
+    let generation = app.next_sync_generation();
+    if send_request(
+        app,
+        worker,
+        json!({"@type":"getMessageProperties","chat_id":chat,"message_id":id,
+        "@extra":{"kind":"text-selection","generation":generation}}),
+    ) {
+        app.text_check = Some(Check {
+            chat,
+            message: id,
+            generation,
+            value: None,
+            pending: None,
+        });
+    }
+}
+
+pub fn selectable(app: &CoreState, m: &crate::store::Message) -> bool {
+    if app.protected_chat() || m.copy_restricted() || m.info.extras().self_destructing {
+        return false;
+    }
+    app.demo
+        || [app.message_check.as_ref(), app.text_check.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|c| {
+                Some(c.chat) == app.store.active_chat && c.message == m.id && c.value.is_some()
+            })
+            .is_some_and(|c| c.value.is_some_and(|p| p.copy))
+}
+
 pub fn receive(app: &mut CoreState, value: &Value) -> Option<bool> {
     let extra = &value["@extra"];
+    if extra["kind"] == "text-selection" {
+        if let Some(check) = &mut app.text_check
+            && extra["generation"] == check.generation
+            && Some(check.chat) == app.store.active_chat
+            && check.value.is_none()
+        {
+            check.value = Some(Permissions {
+                copy: value["@type"] == "messageProperties"
+                    && value["can_be_copied"] == true
+                    && value["can_be_saved"] != false,
+                ..Default::default()
+            });
+            return Some(true);
+        }
+        return Some(false);
+    }
     if extra["kind"].as_str() != Some("message-properties") {
         return None;
     }
@@ -530,6 +617,39 @@ pub fn receive(app: &mut CoreState, value: &Value) -> Option<bool> {
         return Some(false);
     }
     if value["@type"] == "messageProperties" {
+        if app
+            .text_check
+            .as_ref()
+            .is_some_and(|c| c.message == check.message)
+        {
+            app.text_check = None;
+        }
+        // Keep file permission on media, but don't allocate extras for a plain
+        // text message when the current copy check already grants access.
+        for m in app
+            .store
+            .messages
+            .iter_mut()
+            .chain(&mut app.store.search_results)
+            .filter(|m| m.id == check.message)
+        {
+            let save = value["can_be_saved"].as_bool();
+            if value["can_be_copied"] == false
+                || m.copy_restricted()
+                || (save.is_some() && m.media.is_some())
+                || save == Some(false)
+            {
+                let media = m.media.is_some();
+                let extras = m.info.extras_mut();
+                if let Some(can_copy) = value["can_be_copied"].as_bool() {
+                    extras.copy_denied = !can_copy;
+                }
+                if let Some(can_save) = save {
+                    extras.can_save = (media || !can_save).then_some(can_save);
+                }
+                m.info.prune_extras();
+            }
+        }
         check.value = Some(Permissions {
             pin: value["can_be_pinned"] == true,
             edit: value["can_be_edited"].as_bool().unwrap_or(false),
@@ -538,7 +658,7 @@ pub fn receive(app: &mut CoreState, value: &Value) -> Option<bool> {
                 .as_bool()
                 .unwrap_or(false),
             forward: value["can_be_forwarded"].as_bool().unwrap_or(false),
-            copy: value["can_be_copied"].as_bool().unwrap_or(false),
+            copy: value["can_be_copied"] == true && value["can_be_saved"] != false,
         });
     } else {
         app.message_check = None;
@@ -564,15 +684,9 @@ pub fn close_stale(app: &mut CoreState) -> bool {
     false
 }
 
-pub fn invalidate(app: &mut CoreState, value: &Value) -> bool {
-    if close_stale(app) {
-        return true;
-    }
-    let Some(check) = &app.message_check else {
-        return false;
-    };
+fn affected(app: &CoreState, check: &Check, value: &Value) -> bool {
     let same_chat = value["chat_id"].as_i64() == Some(check.chat);
-    let affected = match value["@type"].as_str().unwrap_or("") {
+    match value["@type"].as_str().unwrap_or("") {
         "updateMessageContent" | "updateMessageEdited" => {
             same_chat && value["message_id"].as_i64() == Some(check.message)
         }
@@ -582,7 +696,9 @@ pub fn invalidate(app: &mut CoreState, value: &Value) -> bool {
                     .as_array()
                     .is_some_and(|ids| ids.iter().any(|id| id.as_i64() == Some(check.message)))
         }
-        "updateChatPermissions" | "updateChatIsProtectedContent" => same_chat,
+        "updateChatPermissions"
+        | "updateChatHasProtectedContent"
+        | "updateChatIsProtectedContent" => same_chat,
         "updateMessageSendSucceeded" | "updateMessageSendFailed" => {
             value["message"]["chat_id"].as_i64() == Some(check.chat)
                 && value["old_message_id"].as_i64() == Some(check.message)
@@ -591,10 +707,27 @@ pub fn invalidate(app: &mut CoreState, value: &Value) -> bool {
             matches!(app.store.chat(check.chat).and_then(|chat|chat.peer),Some(crate::store::ChatPeer::Supergroup(id)) if Some(id)==value["supergroup"]["id"].as_i64().or_else(||value["supergroup_id"].as_i64()))
         }
         _ => false,
-    };
-    if !affected {
-        return false;
     }
+}
+
+pub fn invalidate(app: &mut CoreState, value: &Value) -> bool {
+    let revoked = app
+        .text_check
+        .as_ref()
+        .is_some_and(|c| affected(app, c, value));
+    if revoked {
+        app.text_check = None;
+    }
+    if close_stale(app) {
+        return true;
+    }
+    let Some(check) = app
+        .message_check
+        .as_ref()
+        .filter(|c| affected(app, c, value))
+    else {
+        return revoked;
+    };
     app.quick_message.cancel_preparation();
     let pending = check.pending.is_some();
     app.message_check = None;
@@ -603,19 +736,19 @@ pub fn invalidate(app: &mut CoreState, value: &Value) -> bool {
         app.action_menu = None;
         app.notice = Some("消息状态已变化，请重新打开菜单".into());
     }
-    visible || pending
+    visible || pending || revoked
 }
 
 pub fn complete_pending(app: &mut CoreState, worker: &TdWorker) -> bool {
-    // The native +1 button can be used with an active draft. A server
-    // copy never consumes the composer. Keep all other pending actions
-    // subject to the existing input guard.
-    let repeat_with_draft = matches!(
+    // Neither repeating a message nor copying code consumes the draft.
+    let preserve_draft = matches!(
         app.input_mode,
         crate::InputMode::Send | crate::InputMode::Reply(_) | crate::InputMode::Edit(_)
-    ) && app.message_check.as_ref().and_then(|c| c.pending)
-        == Some(Action::Repeat);
-    if app.has_overlay() || (app.input_mode != crate::InputMode::Off && !repeat_with_draft) {
+    ) && matches!(
+        app.message_check.as_ref().and_then(|c| c.pending),
+        Some(Action::Repeat | Action::Copy | Action::CopyCode(_))
+    );
+    if app.has_overlay() || (app.input_mode != crate::InputMode::Off && !preserve_draft) {
         if let Some(check) = &mut app.message_check {
             check.cancel_pending();
         }
@@ -632,6 +765,24 @@ pub fn complete_pending(app: &mut CoreState, worker: &TdWorker) -> bool {
 }
 
 pub fn authorize(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
+    if app.protected_chat()
+        && matches!(
+            action,
+            Action::Copy
+                | Action::MultiCopy
+                | Action::AlbumSave
+                | Action::CopyCode(_)
+                | Action::SaveFileAs
+                | Action::AlbumExport
+                | Action::SaveGif
+                | Action::OpenExternal
+                | Action::Repeat
+        )
+    {
+        app.notice = Some("该会话禁止复制或保存内容".into());
+        app.notice_error = true;
+        return false;
+    }
     if !matches!(
         action,
         Action::PinMessage
@@ -641,6 +792,8 @@ pub fn authorize(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool
             | Action::Forward
             | Action::SaveMessage
             | Action::Repeat
+            | Action::Copy
+            | Action::CopyCode(_)
     ) {
         return true;
     }
@@ -656,12 +809,15 @@ pub fn authorize(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool
             Action::PinMessage | Action::UnpinMessage => permissions.pin,
             Action::Delete => permissions.delete_for_self || permissions.delete_for_all,
             Action::Forward | Action::SaveMessage => permissions.forward,
-            Action::Repeat => permissions.copy,
+            Action::Repeat | Action::Copy | Action::CopyCode(_) => {
+                permissions.copy && app.selected_message().is_some_and(|m| !m.copy_restricted())
+            }
             _ => false,
         } {
             return true;
         }
         app.notice = Some("这条消息当前不允许此操作".into());
+        app.notice_error = true;
     } else if app.selected_message().is_some() {
         query(app, worker, Some(action));
         app.notice = Some("正在读取消息权限…".into());
@@ -744,6 +900,132 @@ mod tests {
     fn response(request: &Value, edit: bool, delete: bool, forward: bool) -> Value {
         json!({"@type":"messageProperties", "@extra":request["@extra"],
             "can_be_edited":edit, "can_be_deleted_for_all_users":delete, "can_be_forwarded":forward})
+    }
+
+    #[test]
+    fn copy_is_cancelled_on_protection_change_selection_change_or_failed_queue() {
+        let mut app = crate::fixture();
+        app.demo = false;
+        let (worker, rx) = TdWorker::test_pair();
+        app.multi_select = vec![1];
+        interaction::perform(&mut app, &worker, Action::MultiCopy);
+        let first = request(&rx);
+        app.toggle_multi_select_message(2);
+        app.apply(TdEvent::Update(
+            json!({"@type":"messageProperties","@extra":first["@extra"],"can_be_copied":true}),
+        ));
+        assert!(app.host.read_clipboard().is_err());
+        interaction::perform(&mut app, &worker, Action::MultiCopy);
+        let pending = [request(&rx), request(&rx)];
+        for protected in [true, false] {
+            app.apply(TdEvent::Update(json!({"@type":"updateChatHasProtectedContent","chat_id":1,"has_protected_content":protected})));
+        }
+        for check in pending {
+            app.apply(TdEvent::Update(
+                json!({"@type":"messageProperties","@extra":check["@extra"],"can_be_copied":true}),
+            ));
+        }
+        assert!(app.host.read_clipboard().is_err());
+        drop(rx);
+        interaction::perform(&mut app, &worker, Action::MultiCopy);
+        assert!(app.notice_error && !app.batch_checking());
+    }
+
+    #[test]
+    fn message_save_denial_covers_album_gif_and_external_open() {
+        let mut app = crate::fixture();
+        let (worker, rx) = TdWorker::test_pair();
+        for id in 3..=4 {
+            app.apply(TdEvent::Update(json!({"@type":"updateNewMessage","message":{"id":id,"chat_id":1,"media_album_id":"120","can_be_saved":id==3,"content":{"@type":"messageAnimation","animation":{"animation":{"id":77},"thumbnail":{"file":{"id":33}}}}}})));
+        }
+        assert!(app.can_export_media(Some(3)));
+        assert!(!app.can_export_media(Some(4)));
+        app.selected_message = Some(3);
+        interaction::perform(&mut app, &worker, Action::AlbumExport);
+        assert!(app.notice_error && app.notice.as_ref().unwrap().contains("未导出"));
+        app.selected_message = Some(4);
+        for action in [
+            Action::SaveGif,
+            Action::OpenExternal,
+            Action::SaveFileAs,
+            Action::Copy,
+        ] {
+            app.notice_error = false;
+            interaction::perform(&mut app, &worker, action);
+            assert!(app.notice_error);
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(app.host.read_clipboard().is_err());
+    }
+
+    #[test]
+    fn copy_and_multi_copy_require_explicit_permission_for_every_message() {
+        let mut app = crate::fixture();
+        app.demo = false;
+        let (worker, requests) = TdWorker::test_pair();
+        for allowed in [false, true] {
+            app.message_check = None;
+            interaction::perform(&mut app, &worker, Action::Copy);
+            let check = request(&requests);
+            let mut props = response(&check, false, false, true);
+            props["can_be_copied"] = json!(allowed);
+            receive(&mut app, &props);
+            complete_pending(&mut app, &worker);
+            assert_eq!(app.host.read_clipboard().is_ok(), allowed);
+        }
+        for allowed in [false, true] {
+            app.host.write_clipboard_text("unchanged").unwrap();
+            app.multi_select = vec![1, 2];
+            interaction::perform(&mut app, &worker, Action::MultiCopy);
+            let checks = [request(&requests), request(&requests)];
+            for (i, check) in checks.iter().rev().enumerate() {
+                let mut props = response(check, false, false, true);
+                props["can_be_copied"] = json!(i == 0 || allowed);
+                app.apply(TdEvent::Update(props));
+                assert!(
+                    matches!(app.host.read_clipboard(), Ok(crate::host::ClipboardPayload::Text(s)) if (s!="unchanged")== (i==1 && allowed))
+                );
+            }
+            assert_eq!(app.multi_select.is_empty(), allowed);
+        }
+        app.apply(TdEvent::Update(json!({"@type":"updateChatHasProtectedContent","chat_id":1,"has_protected_content":true})));
+        assert!(app.protected_chat());
+        assert!(!app.can_export_media(Some(2)));
+        assert!(!authorize(&mut app, &worker, Action::Copy));
+    }
+
+    #[test]
+    fn rich_code_copy_checks_permission_and_preserves_the_reply_draft() {
+        for allowed in [false, true] {
+            let mut app = crate::fixture();
+            app.demo = false;
+            let (worker, requests) = TdWorker::test_pair();
+            let caption =
+                crate::markdown::formatted_text("图😀\n```rust\nlet x = 1;\nlet y = 2;\n```");
+            app.apply(TdEvent::Update(
+                json!({"@type":"updateMessageContent","chat_id":1,"message_id":2,
+                "new_content":{"@type":"messagePhoto","caption":caption}}),
+            ));
+            app.input_mode = InputMode::Reply(1);
+            app.draft = "未发完的回复".into();
+            interaction::perform(&mut app, &worker, Action::CopyCode(0));
+            let check = request(&requests);
+            assert_eq!(check["@type"], "getMessageProperties");
+            assert!(app.host.read_clipboard().is_err());
+            let mut props = response(&check, false, false, true);
+            props["can_be_copied"] = json!(allowed);
+            receive(&mut app, &props);
+            assert!(complete_pending(&mut app, &worker));
+            if allowed {
+                assert!(
+                    matches!(app.host.read_clipboard(), Ok(crate::host::ClipboardPayload::Text(s)) if s == "let x = 1;\nlet y = 2;")
+                );
+            } else {
+                assert!(app.host.read_clipboard().is_err());
+            }
+            assert_eq!(app.draft, "未发完的回复");
+            assert!(matches!(app.input_mode, InputMode::Reply(1)));
+        }
     }
 
     #[test]
