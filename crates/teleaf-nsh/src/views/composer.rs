@@ -3,6 +3,108 @@ use teleaf_core::InputMode;
 
 pub(super) const MAX_WIDTH: f32 = 760.;
 
+fn failure_row(
+    b: Bridge,
+    i: usize,
+    item: teleaf_core::sync::FailedSubmission,
+    confirm: Signal<Option<usize>>,
+) -> View {
+    let id = item.id;
+    view()
+        .bg(FIELD)
+        .p_2()
+        .rounded_lg()
+        .gap_1()
+        .child(note(format!("{} · {}", i + 1, item.label)).truncate())
+        .child(dynamic(move || {
+            let mut actions = row().gap_1().flex_wrap();
+            if confirm.get() == Some(id) {
+                actions = actions
+                    .child(
+                        btn_danger("确认丢弃", move || {
+                            confirm.set(None);
+                            b.action(Action::DiscardFailed(id));
+                        })
+                        .test_id("outbox-confirm"),
+                    )
+                    .child(button("取消", move || confirm.set(None)));
+            } else {
+                actions = actions.child(
+                    button(
+                        if item.here {
+                            "恢复编辑"
+                        } else {
+                            "前往会话"
+                        },
+                        move || {
+                            confirm.set(None);
+                            b.action(Action::ReviewFailed(id));
+                        },
+                    )
+                    .test_id(&format!("outbox-review-{i}")),
+                );
+                if item.can_copy {
+                    actions = actions.child(button("复制文字", move || {
+                        b.action(Action::CopyFailed(id))
+                    }));
+                }
+                actions = actions.child(
+                    button("丢弃", move || confirm.set(Some(id)))
+                        .test_id(&format!("outbox-discard-{i}")),
+                );
+            }
+            actions
+        }))
+}
+
+fn failure_manager(b: Bridge) -> AnyElement {
+    let expanded = signal(false);
+    let confirm = signal(None::<usize>);
+    let failures = computed(move || {
+        b.read(D::COMPOSER | D::ACTIVE_CHAT | D::CHAT_LIST, |s| {
+            s.failed_submissions().collect::<Vec<_>>()
+        })
+    });
+    dynamic(move || {
+        let items = failures.get();
+        if items.is_empty() {
+            return None;
+        }
+        let count = items.len();
+        let show = expanded.get();
+        let header = button(
+            if show {
+                "收起失败记录".into()
+            } else {
+                format!("发送失败 · {count}")
+            },
+            move || {
+                confirm.set(None);
+                expanded.set(!show);
+            },
+        )
+        .test_id("outbox-toggle")
+        .self_start();
+        let pane = view().gap_1().child(header);
+        if !show {
+            return Some(pane);
+        }
+        Some(
+            pane.child(
+                scroll().max_h(px(176.)).test_id("outbox-list").child(
+                    view().gap_2().children(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(move |(i, item)| failure_row(b, i, item, confirm)),
+                    ),
+                ),
+            ),
+        )
+    })
+    .into_element()
+}
+
 pub fn composer(b: Bridge, picker: picker::Picker) -> View {
     let desktop = use_context::<DesktopWindow>().is_some();
     let compact = move || touch_compact(desktop);
@@ -209,6 +311,7 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                 .self_center()
                 .gap_2()
                 .child(context)
+                .child(failure_manager(b))
                 .child(dynamic(move || {
                     let (label, backup) = b.read(D::COMPOSER | D::ACTIVE_CHAT, |s| {
                         s.has_failed_draft()

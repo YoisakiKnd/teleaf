@@ -192,7 +192,7 @@ fn header(b: Bridge, position: Position) -> impl IntoElement {
             .child(dynamic(move || {
                 b.read(D::OVERLAY | D::TIMELINE, |s| {
                     let id = s.preview_message?;
-                    let m = s.active_messages().iter().find(|m| m.id == id)?;
+                    let m = s.preview_messages().iter().find(|m| m.id == id)?;
                     let author = s.store.sender_label(m);
                     let avatar_file = m
                         .sender
@@ -420,7 +420,7 @@ fn contents(b: Bridge) -> View {
                 let (file, path) = e.native_animation_video()?;
                 let s = e.state();
                 let m = s
-                    .active_messages()
+                    .preview_messages()
                     .iter()
                     .find(|m| m.id == current.id && !s.media_hidden(m))?;
                 (s.window_focused
@@ -507,7 +507,8 @@ fn contents(b: Bridge) -> View {
             .media(|engine| {
                 engine
                     .decoded_images()
-                    .find(|(key, _)| key.0 == file && key.3.preview && key.3.zoom == 100)
+                    .filter(|(key, _)| key.0 == file && key.3.preview && key.3.zoom == 100)
+                    .max_by_key(|(key, _)| key.1)
                     .map(|(_, image)| image.dimensions())
             })
             .or_else(|| {
@@ -559,7 +560,7 @@ fn contents(b: Bridge) -> View {
         b.read(D::OVERLAY | D::TIMELINE, |s| {
             let mut index = 0;
             let mut count = 0;
-            for m in s.active_messages() {
+            for m in s.preview_messages() {
                 if !s.media_hidden(m)
                     && m.media
                         .as_ref()
@@ -778,7 +779,7 @@ fn contents(b: Bridge) -> View {
         .child(dynamic(move || {
             b.read(D::OVERLAY | D::TIMELINE, |s| {
                 let id = s.preview_message?;
-                let m = s.active_messages().iter().find(|m| m.id == id)?;
+                let m = s.preview_messages().iter().find(|m| m.id == id)?;
                 let (caption, start) = timeline::clean_body(m)?;
                 let caption = if s.revealed_spoilers.contains(&id) {
                     caption.to_owned()
@@ -836,7 +837,7 @@ fn current(b: Bridge) -> Option<PreviewItem> {
     b.read(D::OVERLAY | D::MEDIA_READY | D::TIMELINE, |s| {
         let id = s.preview_message?;
         let media = s
-            .active_messages()
+            .preview_messages()
             .iter()
             .find(|m| m.id == id && !s.media_hidden(m))?
             .media
@@ -863,7 +864,7 @@ fn display_frame(b: Bridge, item: PreviewItem) -> Option<ImageKey> {
             .filter(|key| {
                 (key.3.preview && key.0 == item.file) || (key.3.inline && key.0 == item.thumbnail)
             })
-            .max_by_key(|key| (key.3 == target, key.3.preview))
+            .max_by_key(|key| (key.3 == target, key.3.preview, key.1))
     })
 }
 pub fn save_selected(b: Bridge) {
@@ -887,7 +888,7 @@ fn save(b: Bridge, saved: Option<Signal<bool>>) {
     let Some((chat, id, file, source)) = b.read(D::default(), |s| {
         let id = s.preview_message.or(s.selected_message)?;
         let media = s
-            .active_messages()
+            .preview_messages()
             .iter()
             .find(|m| m.id == id)?
             .media
@@ -911,7 +912,7 @@ fn save(b: Bridge, saved: Option<Signal<bool>>) {
                 if !b.read(D::default(), |s| {
                     s.store.active_chat == Some(chat)
                         && s.can_export_media(Some(id))
-                        && s.active_messages()
+                        && s.preview_messages()
                             .iter()
                             .find(|m| m.id == id)
                             .and_then(|m| m.media.as_ref())

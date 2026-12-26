@@ -211,7 +211,14 @@ impl State {
                     if message["is_outgoing"].as_bool() != Some(false) {
                         continue;
                     }
-                    latest = Some((id, is_silent, NotificationPayload::Message(message)));
+                    latest = Some((
+                        id,
+                        is_silent,
+                        NotificationPayload::Message {
+                            message,
+                            hide: notif_type["show_preview"] == false,
+                        },
+                    ));
                 }
                 Some("notificationTypeNewPushMessage") => {
                     if notif_type["is_outgoing"] == true {
@@ -238,7 +245,7 @@ impl State {
             let chat_info = store.chat(chat);
             let base_title = store.notification_chat_title(chat).unwrap_or("Telegram");
             let topic_title = match payload {
-                NotificationPayload::Message(message) => {
+                NotificationPayload::Message { message, .. } => {
                     chat_info.filter(|c| c.is_forum).and_then(|c| {
                         let topic_id = message
                             .pointer("/topic_id/forum_topic_id")
@@ -253,8 +260,11 @@ impl State {
                 NotificationPayload::Push(_) => None,
             };
             let title = format_title(base_title, topic_title, is_mention, total_count);
-            let preview_hidden =
-                self.hide_body || chat_info.is_some_and(|c| c.notifications.preview_hidden());
+            // TDLib resolves inherited and topic-specific settings per notification.
+            // A local override can only suppress more, never undo its decision.
+            let preview_hidden = self.hide_body
+                || matches!(payload, NotificationPayload::Message { hide: true, .. })
+                || chat_info.is_some_and(|c| c.notifications.preview_hidden());
             let body = if preview_hidden {
                 if total_count > 1 {
                     format!("收到 {total_count} 条新消息")
@@ -263,7 +273,7 @@ impl State {
                 }
             } else {
                 match payload {
-                    NotificationPayload::Message(message) => {
+                    NotificationPayload::Message { message, .. } => {
                         let content = message_body(message);
                         let sender = store.notification_sender(chat, message);
                         format_body(sender.as_deref(), &content)
@@ -301,7 +311,7 @@ pub const fn supported() -> bool {
 }
 
 enum NotificationPayload<'a> {
-    Message(&'a Value),
+    Message { message: &'a Value, hide: bool },
     Push(&'a Value),
 }
 
@@ -659,6 +669,36 @@ mod tests {
                 "@type":"notificationTypeNewMessage", "message":{"is_outgoing":false,
                     "content":{"@type":"messageText","text":{"text":"你好 <&>"}}}}}]});
         (state, store, update)
+    }
+
+    #[test]
+    fn notification_preview_requires_both_server_and_local_consent() {
+        for (server, local, chat, hidden) in [
+            (false, false, true, true),
+            (true, true, true, true),
+            (true, false, false, true),
+            (true, false, true, false),
+        ] {
+            let (mut state, mut store, mut update) = fixture();
+            state.hide_body = local;
+            store.apply(
+                &json!({"@type":"updateChatNotificationSettings","chat_id":7,
+                "notification_settings":{"show_preview":chat,"use_default_show_preview":false}}),
+            );
+            update["added_notifications"][0]["type"]["show_preview"] = json!(server);
+            let commands = state.commands(&update, &store, 110);
+            let [Command::Show { body, .. }] = &commands[..] else {
+                panic!("missing notification")
+            };
+            assert_eq!(
+                body,
+                if hidden {
+                    "收到一条新消息"
+                } else {
+                    "你好 <&>"
+                }
+            );
+        }
     }
 
     #[test]

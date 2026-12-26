@@ -103,6 +103,7 @@ pub struct CoreState {
     pub selected_message: Option<i64>,
     pub focus_messages: bool,
     pub preview_message: Option<i64>,
+    pub(crate) shared_preview: bool,
     pub sticker_picker: bool,
     pub sticker_cursor: usize,
     pub sticker_panel: stickers::Panel,
@@ -317,6 +318,9 @@ pub enum Action {
     ToggleSpoiler,
     ToggleMediaSpoiler,
     RecoverDraft,
+    ReviewFailed(usize),
+    CopyFailed(usize),
+    DiscardFailed(usize),
     DiscardRecovery,
     ToggleMultiSelect,
     MultiCopy,
@@ -421,6 +425,7 @@ impl CoreState {
             selected_message: None,
             focus_messages: false,
             preview_message: None,
+            shared_preview: false,
             sticker_picker: false,
             sticker_cursor: 0,
             sticker_panel: stickers::Panel::default(),
@@ -746,6 +751,18 @@ impl CoreState {
                     self.close_preview();
                 }
                 let store_changed = self.store.apply(&value) || media_changed || deleted_preview;
+                if store_changed
+                    && self.shared_preview
+                    && !self.preview_messages().iter().any(|m| {
+                        Some(m.id) == self.preview_message
+                            && !self.media_hidden(m)
+                            && m.media
+                                .as_ref()
+                                .is_some_and(|f| f.kind == store::MediaKind::Photo)
+                    })
+                {
+                    self.close_preview();
+                }
                 if self.last_update == "updateNewMessage"
                     && self.store.message_in_window(&value["message"])
                     && value["message"]["reply_markup"]["@type"] == "replyMarkupForceReply"
@@ -873,7 +890,9 @@ impl CoreState {
     }
 
     pub fn dismiss_overlay(&mut self) {
-        if self.active_overlay() == Some(CoreOverlay::Proxy) && self.show_settings {
+        if self.active_overlay() == Some(CoreOverlay::Preview) && self.shared_preview {
+            self.close_preview();
+        } else if self.active_overlay() == Some(CoreOverlay::Proxy) && self.show_settings {
             self.proxy.open = false;
             self.proxy.form = None;
             self.invalidate_overlay();
@@ -1081,8 +1100,18 @@ impl CoreState {
                 .sum::<usize>()
                 > 524288
         {
-            if let Some((evicted, _)) = self.drafts.pop_front() {
-                self.forget_draft_write(evicted);
+            let (index, rank) = self
+                .drafts
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| (i, self.draft_retention(*k)))
+                .min_by_key(|&(_, rank)| rank)
+                .expect("over-budget draft cache");
+            let (evicted, _) = self.drafts.remove(index).expect("draft index");
+            self.forget_draft_write(evicted);
+            if rank != 0 {
+                self.notice_error = true;
+                self.notice = Some("草稿缓存已满，已移除一份未确认同步的本地草稿".into());
             }
         }
     }
@@ -1253,7 +1282,7 @@ impl CoreState {
         }
         self.preview_message
             .and_then(|id| {
-                self.active_messages()
+                self.preview_messages()
                     .iter()
                     .find(|message| message.id == id)
             })
@@ -1274,6 +1303,7 @@ impl CoreState {
     }
 
     pub fn close_preview(&mut self) {
+        self.shared_preview = false;
         if self.preview_message.take().is_some() {
             self.preview_generation = self.preview_generation.wrapping_add(1);
         }
@@ -1375,18 +1405,72 @@ impl CoreState {
         true
     }
 
+    /// Viewer navigation must not replace the timeline selection or its anchor.
+    pub fn preview_messages(&self) -> &[Message] {
+        if self.shared_preview {
+            &self.store.search_results
+        } else {
+            self.active_messages()
+        }
+    }
+
+    /// Never hand a hidden attachment or a mismatched (thumbnail id, detail path)
+    /// pair to a view, even when the original has already been downloaded.
+    pub fn shared_photo_source<'a>(&self, message: &'a Message) -> Option<(i32, &'a str)> {
+        let media = message.media.as_ref()?;
+        if self.media_hidden(message) || media.kind != store::MediaKind::Photo {
+            return None;
+        }
+        let (file, path) = if media.path.is_some() {
+            (media.file_id, media.path.as_deref())
+        } else {
+            media.detail_file()
+        };
+        Some((file, path?)).filter(|(id, _)| *id > 0)
+    }
+
+    pub(crate) fn open_shared_photo(&mut self, id: i64) -> Option<Value> {
+        if !self.show_search
+            || !self.inline_search
+            || self.parity.filter != crate::parity::MediaFilter::Photo
+        {
+            return None;
+        }
+        let message = self.store.search_results.iter().find(|m| m.id == id)?;
+        if message.media.as_ref()?.kind != store::MediaKind::Photo {
+            return None;
+        }
+        if self.media_hidden(message) {
+            if self.revealed_media.len() >= 128 {
+                self.revealed_media.clear();
+            }
+            self.revealed_media.insert(id);
+            return None;
+        }
+        self.preview_from(id, true)
+    }
+
     pub fn preview_selected(&mut self) -> Option<Value> {
-        let message = self.selected_message()?;
+        self.preview_from(self.selected_message?, false)
+    }
+
+    fn preview_from(&mut self, id: i64, shared: bool) -> Option<Value> {
+        let messages = if shared {
+            &self.store.search_results[..]
+        } else {
+            self.active_messages()
+        };
+        let message = messages.iter().find(|m| m.id == id)?;
         if self.media_hidden(message) {
             return None;
         }
         let media = message.media.as_ref()?;
         let (file_id, path) = media.detail_file();
         let missing = path.is_none();
-        let id = message.id;
-        if self.preview_message != Some(id) {
+        if self.preview_message != Some(id) || shared != self.shared_preview {
             self.close_preview();
         }
+        self.shared_preview = shared;
         self.preview_message = Some(id);
         self.clear_selection();
         self.preview_view = media::View::default();
@@ -1401,10 +1485,18 @@ impl CoreState {
         None
     }
 
+    pub(crate) fn submit_preview_download(&mut self, worker: &TdWorker, request: Value) {
+        let file = request["file_id"].as_i64().unwrap_or_default() as i32;
+        if !send_request(self, worker, request) {
+            self.requested_files.remove(&file);
+            self.mark_file_failed(file);
+        }
+    }
+
     pub fn pending_preview_download(&mut self) -> Option<Value> {
         let message = self.preview_message?;
         let media = self
-            .active_messages()
+            .preview_messages()
             .iter()
             .find(|item| item.id == message && !self.media_hidden(item))?
             .media
@@ -1474,13 +1566,16 @@ impl CoreState {
     }
 
     pub fn open_selected_external(&mut self) {
-        if !self.can_export_media(self.selected_message) {
+        let id = self.preview_message.or(self.selected_message);
+        if !self.can_export_media(id) {
             self.notice_error = true;
             self.notice = Some("该媒体受保护或尚未揭示".into());
             return;
         }
         let Some(path) = self
-            .selected_message()
+            .preview_messages()
+            .iter()
+            .find(|m| Some(m.id) == id)
             .and_then(|message| message.media.as_ref())
             .and_then(|media| media.detail_file().1)
         else {
@@ -1498,7 +1593,7 @@ impl CoreState {
 
     pub fn can_export_media(&self, id: Option<i64>) -> bool {
         !self.protected_chat()
-            && self.active_messages().iter().any(|m| {
+            && self.preview_messages().iter().any(|m| {
                 Some(m.id) == id
                     && m.media.is_some()
                     && !self.media_hidden(m)
@@ -1507,12 +1602,13 @@ impl CoreState {
     }
 
     pub fn save_selected_file(&mut self) {
-        if !self.can_export_media(self.selected_message) {
+        let id = self.preview_message.or(self.selected_message);
+        if !self.can_export_media(id) {
             self.notice_error = true;
             self.notice = Some("该媒体受保护或尚未揭示".into());
             return;
         }
-        let Some(message) = self.selected_message() else {
+        let Some(message) = self.preview_messages().iter().find(|m| Some(m.id) == id) else {
             self.notice = Some("未选中含媒体的消息".into());
             return;
         };
@@ -1548,7 +1644,7 @@ impl CoreState {
     pub fn step_preview(&mut self, delta: isize) -> Option<Value> {
         let current = self.preview_message?;
         let media_ids: Vec<i64> = self
-            .active_messages()
+            .preview_messages()
             .iter()
             .filter(|m| !self.media_hidden(m))
             .filter(|m| {
@@ -1561,6 +1657,9 @@ impl CoreState {
         let pos = media_ids.iter().position(|id| *id == current)?;
         let next = pos.checked_add_signed(delta)?;
         let target = *media_ids.get(next)?;
+        if self.shared_preview {
+            return self.open_shared_photo(target);
+        }
         self.selected_message = Some(target);
         self.reveal_message = true;
         self.preview_selected()

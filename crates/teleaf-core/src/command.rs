@@ -130,6 +130,7 @@ pub enum Command {
     RequestFileDownload(i32),
     CancelFileDownload(i32),
     OpenMediaPreview(i64),
+    OpenSharedPhoto(i64),
     CloseMediaPreview,
     PreviewZoom(isize),
     PreviewPan {
@@ -224,6 +225,12 @@ impl CoreState {
             | D::COMPOSER
             | D::OVERLAY
             | D::MEDIA_READY;
+        // A viewer retry stays in the same gallery, even for an ID absent
+        // from the timeline. It must not select a timeline row as a side effect.
+        let cmd = match cmd {
+            OpenMediaPreview(id) if self.shared_preview => OpenSharedPhoto(id),
+            other => other,
+        };
         let delta = match cmd {
             RegisterPushDevice(token) => {
                 self.dispatch_push(worker, actions::register_device(&token))
@@ -234,6 +241,22 @@ impl CoreState {
             #[cfg(feature = "test-support")]
             DemoFixture(value) => {
                 if self.demo {
+                    if value["@type"] == "failedDraft" {
+                        if let (Some(chat), Some(text)) =
+                            (value["chat_id"].as_i64(), value["text"].as_str())
+                        {
+                            self.demo_rejection(chat, text);
+                        }
+                        return D::COMPOSER;
+                    }
+                    if value["@type"] == "foundChatMessages"
+                        && self.show_search
+                        && !self.search_pending()
+                    {
+                        self.store.search_results.clear();
+                        self.store.append_search_page(&value);
+                        return D::TIMELINE;
+                    }
                     if value["@type"] == "updateFile" {
                         self.apply(crate::tdlib::TdEvent::Update(value));
                         return D::FILES | D::MEDIA_READY | D::OVERLAY;
@@ -606,6 +629,12 @@ impl CoreState {
                 submit_composer(self, worker);
                 timeline | D::COMPOSER | D::CHAT_LIST | D::OVERLAY
             }
+            OpenSharedPhoto(id) => {
+                if let Some(request) = self.open_shared_photo(id) {
+                    self.submit_preview_download(worker, request);
+                }
+                timeline | D::OVERLAY | D::MEDIA_READY
+            }
             RetryMessage(id)
             | SaveMessage(id)
             | RepeatMessage(id)
@@ -716,8 +745,13 @@ impl CoreState {
                 timeline
             }
             ClearSearch => {
+                let close_viewer = self.shared_preview;
                 self.clear_message_search();
-                timeline
+                if close_viewer {
+                    timeline | D::OVERLAY | D::MEDIA_READY
+                } else {
+                    timeline
+                }
             }
             ToggleUnread(id) => {
                 self.toggle_unread(worker, id);

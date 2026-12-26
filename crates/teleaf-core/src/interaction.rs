@@ -77,7 +77,7 @@ pub fn finish_input(app: &mut CoreState) {
 
 pub fn zoomable(app: &CoreState) -> bool {
     app.preview_message
-        .and_then(|id| app.active_messages().iter().find(|m| m.id == id))
+        .and_then(|id| app.preview_messages().iter().find(|m| m.id == id))
         .and_then(|m| m.media.as_ref())
         .is_some_and(|m| {
             matches!(
@@ -254,6 +254,9 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
         return false;
     }
     match action {
+        Action::ReviewFailed(id) => app.review_failed(worker, id),
+        Action::CopyFailed(id) => app.copy_failed(id),
+        Action::DiscardFailed(id) => app.discard_failed(id),
         Action::RecoverDraft => {
             app.recover_failed_draft();
         }
@@ -613,14 +616,10 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
             }
         }
         Action::SaveFileAs => app.save_selected_file(),
-        Action::PreviewPrev => {
-            if let Some(req) = app.step_preview(-1) {
-                send_request(app, worker, req);
-            }
-        }
-        Action::PreviewNext => {
-            if let Some(req) = app.step_preview(1) {
-                send_request(app, worker, req);
+        Action::PreviewPrev | Action::PreviewNext => {
+            let direction = if action == Action::PreviewNext { 1 } else { -1 };
+            if let Some(request) = app.step_preview(direction) {
+                app.submit_preview_download(worker, request);
             }
         }
         Action::ProxySettings => app.open_proxy_modal(worker),
@@ -790,11 +789,7 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
             }) {
                 app.control_large_file(worker, id, active);
             } else if let Some(request) = app.preview_selected() {
-                let id = request["file_id"].as_i64().unwrap_or(0) as i32;
-                if !send_request(app, worker, request) {
-                    app.requested_files.remove(&id);
-                    app.mark_file_failed(id);
-                }
+                app.submit_preview_download(worker, request);
             }
         }
         _ => {

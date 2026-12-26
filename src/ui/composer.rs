@@ -262,6 +262,8 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
             "F12 恢复上次输入 · Ctrl+F12 丢弃备份"
         } else if app.has_failed_draft() {
             "F12 恢复未发送的草稿"
+        } else if app.has_failed_submissions() {
+            "Shift+F12 查看发送失败记录"
         } else if area.width >= 32 {
             "点击写消息（或按 i）"
         } else {
@@ -292,6 +294,8 @@ pub(super) fn composer(frame: &mut Frame, app: &mut App, area: Rect) {
             " · F12 恢复 · Ctrl+F12 丢弃备份".to_owned()
         } else if app.has_failed_draft() {
             " · F12 恢复失败草稿".to_owned()
+        } else if app.has_failed_submissions() {
+            " · Shift+F12 查看发送失败记录".to_owned()
         } else if rows.len() > 1 {
             format!(" · 第 {current}/{} 行", rows.len())
         } else {

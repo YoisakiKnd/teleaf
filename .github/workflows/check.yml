@@ -48,6 +48,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked
       - run: python -m pip install pywinpty==3.0.5 pyte==0.8.2
-      - run: python -X utf8 scripts/test-windows-terminal.py
+      - name: Windows native UI regressions
+        shell: bash
+        run: |
+          cargo test --locked -p teleaf-nsh --lib -- --nocapture 2>&1 | tee native-tests.log
+          if grep -Fq 'panicked at' native-tests.log; then exit 1; fi
+      - name: Windows terminal and native CF_DIB clipboard
+        env:
+          TELEAF_TEST_NATIVE_CLIPBOARD: '1'
+        run: python -X utf8 scripts/test-windows-terminal.py
       - name: Fresh Windows notification identity and API regression
         run: cargo test --locked notifications::native::tests::fresh_notification_identity -- --nocapture

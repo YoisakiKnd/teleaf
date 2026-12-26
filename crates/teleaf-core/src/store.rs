@@ -1548,9 +1548,32 @@ impl Store {
         let max = self.search_results.len() + 50;
         for value in update["messages"].as_array().into_iter().flatten() {
             if self.message_in_window(value)
-                && let Some(m) = parse_message(value)
+                && let Some(mut m) = parse_message(value)
                 && !self.search_results.iter().any(|old| old.id == m.id)
             {
+                // A search page can race an edit or a properties response. It
+                // must not re-expose the old file or relax known restrictions.
+                if m.media.is_some()
+                    && let Ok(i) = self.messages.binary_search_by_key(&m.id, |msg| msg.id)
+                {
+                    let live = &self.messages[i];
+                    let flags = live.info.extras();
+                    if flags.self_destructing
+                        || live.media.as_ref().map(MediaRef::detail_file).map(|f| f.0)
+                            != m.media.as_ref().map(MediaRef::detail_file).map(|f| f.0)
+                    {
+                        m.media = None;
+                    }
+                    if flags.media_spoiler {
+                        m.info.extras_mut().media_spoiler = true;
+                    }
+                    if flags.can_save == Some(false) {
+                        m.info.extras_mut().can_save = Some(false);
+                    }
+                    if flags.copy_denied {
+                        m.info.extras_mut().copy_denied = true;
+                    }
+                }
                 self.search_results.push(m);
                 if self.search_results.len() == max {
                     break;

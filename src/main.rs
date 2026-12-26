@@ -1364,6 +1364,87 @@ fn handle_editor_shortcut(app: &mut App, code: KeyCode, modifiers: KeyModifiers)
     true
 }
 
+/// Shift+F12 inspects one rejected submission at a time, never a live send.
+/// A destructive operation needs two independent presses against the same ID.
+#[derive(Default)]
+struct FailureReview {
+    selected: Option<usize>,
+    confirm: bool,
+}
+
+impl FailureReview {
+    fn handle(&mut self, app: &mut App, worker: &TdWorker, key: event::KeyEvent) -> bool {
+        if key.code != KeyCode::F(12)
+            || app.has_overlay()
+            || app.auth.state != "authorizationStateReady"
+        {
+            *self = Self::default();
+            return false;
+        }
+        if key.kind != KeyEventKind::Press {
+            return true;
+        }
+        if key.modifiers == KeyModifiers::SHIFT {
+            let items: Vec<_> = app.failed_submissions().collect();
+            self.confirm = false;
+            if items.is_empty() {
+                self.selected = None;
+                app.notice = Some("没有待处理的失败记录".into());
+            } else {
+                let i = items
+                    .iter()
+                    .position(|e| Some(e.id) == self.selected)
+                    .map_or(0, |i| (i + 1) % items.len());
+                let item = &items[i];
+                self.selected = Some(item.id);
+                let action = if item.here { "恢复" } else { "前往" };
+                app.notice = Some(format!(
+                    "失败 {}/{} · {} · F12 {action} · Ctrl+Shift+F12 丢弃",
+                    i + 1,
+                    items.len(),
+                    item.label
+                ));
+            }
+            app.notice_error = false;
+            return true;
+        }
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let Some(item) = app.failed_submissions().find(|e| e.id == id) else {
+            *self = Self::default();
+            return true;
+        };
+        if key.modifiers == KeyModifiers::ALT {
+            *self = Self::default();
+            if item.can_copy {
+                interaction::perform(app, worker, ui::Action::CopyFailed(id));
+            } else {
+                app.notice = Some("这条失败记录没有可复制的自写文字".into());
+                app.notice_error = true;
+            }
+            return true;
+        }
+        if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT {
+            if !self.confirm {
+                self.confirm = true;
+                app.notice = Some("再次按 Ctrl+Shift+F12 丢弃该失败记录，其他按键取消".into());
+                app.notice_error = true;
+            } else {
+                *self = Self::default();
+                interaction::perform(app, worker, ui::Action::DiscardFailed(id));
+            }
+            return true;
+        }
+        *self = Self::default();
+        if key.modifiers.is_empty() {
+            interaction::perform(app, worker, ui::Action::ReviewFailed(id));
+            return true;
+        }
+        false
+    }
+}
+
 fn plain(modifiers: KeyModifiers) -> bool {
     (modifiers - KeyModifiers::SHIFT).is_empty()
 }
@@ -1547,6 +1628,7 @@ fn run(demo: bool) -> io::Result<()> {
     let mut last_draw = None::<Instant>;
     let mut burst = PathBurst::default();
 
+    let mut failure_review = FailureReview::default();
     'running: loop {
         waker.clear();
         if dirty {
@@ -1629,6 +1711,11 @@ fn run(demo: bool) -> io::Result<()> {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
+                    if failure_review.handle(&mut app, &worker, key) {
+                        dirty = true;
+                        last_draw = None;
+                        break;
+                    }
                     let bare = plain(key.modifiers);
                     let modifiers = key.modifiers - KeyModifiers::SHIFT;
                     if !bare
@@ -1914,6 +2001,42 @@ fn main() {
 
 #[cfg(test)]
 mod interaction_tests {
+
+    #[test]
+    fn failed_outbox_terminal_review_never_discards_on_repeat_or_stale_choice() {
+        let mut app = ui::tests::fixture();
+        app.demo = false;
+        let (worker, rx) = TdWorker::test_pair();
+        app.input_mode = InputMode::Send;
+        app.draft = "keep this".into();
+        assert!(submit_composer(&mut app, &worker));
+        let TdCommand::Request(sent) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        app.draft = "newer".into();
+        app.apply(TdEvent::Update(
+            json!({"@type":"error","@extra": sent["@extra"]}),
+        ));
+        let mut review = FailureReview::default();
+        let show = event::KeyEvent::new(KeyCode::F(12), KeyModifiers::SHIFT);
+        let discard =
+            event::KeyEvent::new(KeyCode::F(12), KeyModifiers::SHIFT | KeyModifiers::CONTROL);
+        assert!(review.handle(&mut app, &worker, show));
+        assert!(review.handle(&mut app, &worker, discard));
+        assert!(review.handle(
+            &mut app,
+            &worker,
+            event::KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..discard
+            }
+        ));
+        assert!(app.has_failed_submissions());
+        assert!(review.handle(&mut app, &worker, discard));
+        assert!(!app.has_failed_submissions());
+        assert_eq!(app.draft, "newer");
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn stage5b_export_and_settings_reset_use_configured_directory() {

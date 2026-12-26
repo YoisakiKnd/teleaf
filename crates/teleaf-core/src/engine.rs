@@ -237,7 +237,9 @@ impl CoreEngine {
                     }
                     delta |= D::MEDIA_READY;
                 }
-                DecodeOutcome::Superseded | DecodeOutcome::Cancelled => {}
+                // Even a cancelled job frees a queue slot. A visible tile denied
+                // by the bounded queue needs this edge to retry, without polling.
+                DecodeOutcome::Superseded | DecodeOutcome::Cancelled => delta |= D::MEDIA_READY,
             }
         }
         self.update_media();
@@ -355,7 +357,7 @@ impl CoreEngine {
             .preview_message
             .and_then(|id| {
                 state
-                    .active_messages()
+                    .preview_messages()
                     .iter()
                     .find(|m| m.id == id && !state.media_hidden(m))
             })

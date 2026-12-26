@@ -132,6 +132,7 @@ impl CoreBridge {
                     | Command::SelectStickerTab(_)
                     | Command::SelectChat(_)
                     | Command::OpenMediaPreview(_)
+                    | Command::OpenSharedPhoto(_)
                     | Command::LoadOlderHistory
                     | Command::LoadNewerHistory
                     | Command::JumpToMessage(_)

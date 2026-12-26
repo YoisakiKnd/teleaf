@@ -53,6 +53,21 @@ impl CoreState {
         Some((self.store.active_chat?, self.store.message_scope))
     }
 
+    // Lower ranks are safe to evict first. VecDeque iteration breaks ties by age.
+    pub(crate) fn draft_retention(&self, key: DraftKey) -> u8 {
+        if let Some(write) = self.sync.draft.failed.iter().find(|w| w.key == key) {
+            if write.submitted {
+                3
+            } else if !write.retryable {
+                2
+            } else {
+                1
+            }
+        } else {
+            u8::from(self.unsynced(key))
+        }
+    }
+
     pub(super) fn unsynced(&self, key: DraftKey) -> bool {
         let sync = &self.sync.draft;
         (self.current_draft_key() == Some(key) && sync.deadline.is_some())

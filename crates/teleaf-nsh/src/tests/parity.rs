@@ -1467,6 +1467,100 @@ fn forward_modal_keyboard_nav_and_empty_state_and_startup_error_retry() -> Resul
 }
 
 #[test]
+fn failed_outbox_navigates_and_requires_explicit_restore_or_discard() -> Result<(), String> {
+    demo(1100., |app| {
+        click(app, "chat-1")?;
+        app.wait_for("message-5")?;
+        for text in ["do not show", "recover this"] {
+            app.send_host_event(
+                "fixture",
+                json!({"@type":"failedDraft","chat_id":2,"text":text}),
+            )?;
+        }
+        click(app, "outbox-toggle")?;
+        app.wait_for("outbox-review-1")?;
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("do not show"))
+        );
+        click(app, "outbox-discard-0")?;
+        click(app, "outbox-confirm")?;
+        gone(app, "outbox-review-1")?;
+        click(app, "outbox-review-0")?;
+        app.wait_for("recover-draft")?;
+        assert!(snapshot(app)?.contains("draft=0 "));
+        click(app, "recover-draft")?;
+        gone(app, "outbox-toggle")?;
+        assert!(snapshot(app)?.contains("draft=12 "));
+        Ok(())
+    })
+}
+
+#[test]
+fn shared_grid_only_mounts_visible_revealed_photos_and_opens_history() -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.png");
+    ::image::RgbaImage::from_pixel(32, 20, ::image::Rgba([40, 105, 207, 255]))
+        .save(&path)
+        .unwrap();
+    demo_at(1150., 1150., |app| {
+        click(app, "chat-1")?;
+        app.wait_for("message-5")?;
+        click(app, "details-open")?;
+        click(app, "info-media-Photo")?;
+        app.wait_for("info-photo-2")?;
+        let messages: Vec<_> = (800..850)
+            .map(|id| {
+                json!({"id":id,"chat_id":1,"content":{
+            "@type":"messagePhoto","has_spoiler":id==800,"photo":{"sizes":[{"width":32,"height":20,
+            "photo":{"id":id,"local":{"path":path,"is_downloading_completed":true}}}]}}})
+            })
+            .collect();
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"foundChatMessages","messages":messages}),
+        )?;
+        app.wait_for("info-hidden-800")?;
+        app.wait_for("info-pixels-801")?;
+        assert!(!app.shows("info-pixels-800") && !app.shows("info-photo-849"));
+        click(app, "info-photo-801")?;
+        app.wait_for("close-preview")?;
+        assert!(snapshot(app)?.contains("selected=Some(5)"));
+        click(app, "close-preview")?;
+        click(app, "info-photo-800")?;
+        gone(app, "info-hidden-800")?;
+        app.wait_for("info-pixels-800")?;
+        assert!(!app.shows("close-preview"));
+        app.scroll("info-media-grid", px(1700.))?;
+        app.wait_for("info-pixels-849")?;
+        gone(app, "info-pixels-800")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn shared_file_list_scrolls_past_twenty_four() -> Result<(), String> {
+    demo_at(1150., 1150., |app| {
+        click(app, "chat-1")?;
+        app.wait_for("message-5")?;
+        click(app, "details-open")?;
+        click(app, "info-media-Document")?;
+        app.wait_for("暂无内容")?;
+        let messages:Vec<_>=(1..=30).map(|id|json!({"id":id+1000,"chat_id":1,"content":{
+            "@type":"messageDocument","document":{"file_name":format!("file{id}.pdf"),"document":{"id":id+1000}}}})).collect();
+        app.send_host_event(
+            "fixture",
+            json!({"@type":"foundChatMessages","messages":messages}),
+        )?;
+        app.wait_for("info-hit-1001")?;
+        app.scroll("info-media-list", px(1800.))?;
+        app.wait_for("info-hit-1030")
+    })
+}
+
+#[test]
 fn gui_polish_voice_bar_date_picker_inline_mute_and_info_media_tabs() -> Result<(), String> {
     demo_at(1150., 1150., |app| {
         // 1. Chat context menu timed mute uses inline submenu, not a modal dialog.

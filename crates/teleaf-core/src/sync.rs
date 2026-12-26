@@ -11,6 +11,7 @@ type Response = (Option<Value>, bool);
 mod drafts;
 use drafts::DraftSync;
 mod outbox;
+pub use outbox::FailedSubmission;
 mod recovery;
 mod resume;
 pub fn internal_link(url: &str) -> bool {
@@ -900,6 +901,15 @@ impl CoreState {
         send_request(self, worker, r);
     }
     pub fn clear_message_search(&mut self) {
+        if self.shared_preview {
+            self.close_preview();
+        }
+        if self.show_search
+            && self.inline_search
+            && self.sync.search_filter == crate::parity::MediaFilter::Photo
+        {
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+        }
         self.sync.search_failed = false;
         self.sync.search_next = 0;
         if matches!(self.sync.navigation, Some(Navigation::Date(..))) {
@@ -3136,6 +3146,63 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
     #[test]
+    fn shared_photo_permissions_navigation_and_edits_are_scoped_to_search() {
+        let mut app = live_app();
+        app.inline_search = true;
+        let (worker, rx) = TdWorker::test_pair();
+        let selected = app.selected_message;
+        app.search_chat(&worker, String::new(), crate::parity::MediaFilter::Photo);
+        let req = request(&rx);
+        let photo = |id, hidden| {
+            json!({"id":id,"chat_id":1,"content":{"@type":"messagePhoto",
+            "has_spoiler":hidden, "photo":{"sizes":[
+                {"width":60,"photo":{"id":id}},
+                {"width":1500,"photo":{"id":id+100,"local":{"is_downloading_completed":true,"path":"/images/large"}}}
+            ]}}})
+        };
+        let mut live = photo(93, true);
+        live["can_be_saved"] = json!(false);
+        app.apply(TdEvent::Update(
+            json!({"@type":"updateNewMessage","message":live}),
+        ));
+        let mut stale = photo(93, false);
+        stale["can_be_saved"] = json!(true);
+        let mut ephemeral = photo(91, false);
+        ephemeral["self_destruct_type"] = json!({"@type":"messageSelfDestructTypeImmediately"});
+        deliver(
+            &mut app,
+            &req,
+            json!({"@type":"foundChatMessages","messages":[photo(94,false),stale,photo(92,false),ephemeral]}),
+        );
+        let rows = &app.store.search_results;
+        assert_eq!(
+            app.shared_photo_source(&rows[0]),
+            Some((194, "/images/large"))
+        );
+        assert_eq!(app.shared_photo_source(&rows[1]), None);
+        assert_eq!(app.shared_photo_source(&rows[3]), None);
+        app.open_shared_photo(91);
+        assert!(app.preview_message.is_none());
+        app.open_shared_photo(94);
+        assert_eq!(app.preview_message, Some(94));
+        assert!(!app.can_export_media(Some(94)));
+        app.step_preview(1);
+        assert_eq!(app.preview_message, Some(92));
+        assert_eq!(app.selected_message, selected);
+        app.apply(TdEvent::Update(json!({"@type":"updateMessageContent","chat_id":1,"message_id":92,"new_content":photo(92,true)["content"]})));
+        assert!(app.preview_message.is_none());
+        app.open_shared_photo(93);
+        assert!(app.preview_message.is_none() && app.revealed_media.contains(&93));
+        app.open_shared_photo(93);
+        assert_eq!(app.preview_message, Some(93));
+        assert!(!app.can_export_media(Some(93)));
+        app.clear_message_search();
+        assert!(!app.shared_preview && app.preview_message.is_none());
+        assert_eq!(app.active_messages().len(), app.store.messages.len());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn daily_pinned_window_reaches_past_500_and_keeps_a_fixed_budget() {
         let mut app = live_app();
         app.inline_search = true;
@@ -4139,6 +4206,175 @@ mod tests {
         assert_eq!(app.reply_quote.as_deref(), Some("引用"));
         assert_eq!(app.draft_cursor, 2);
         assert!(app.notice_error && !app.has_failed_draft());
+    }
+
+    #[test]
+    fn failed_outbox_keeps_one_bounded_lane_for_other_chats_and_stable_ids() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.input_mode = InputMode::Send;
+        let mut outstanding = vec![];
+        for n in 0..16 {
+            app.draft = format!("old draft {n}");
+            assert!(crate::submit_composer(&mut app, &worker));
+            outstanding.push(request(&rx));
+        }
+        app.select_chat(&worker, 2);
+        rx.try_iter().for_each(drop);
+        for req in outstanding {
+            deliver(
+                &mut app,
+                &req,
+                json!({"@type":"error","code":400,"message":"CHAT_WRITE_FORBIDDEN"}),
+            );
+        }
+        assert!(!app.has_failed_draft());
+        let failed: Vec<_> = app.failed_submissions().collect();
+        assert_eq!(failed.len(), 16);
+        assert!(
+            failed
+                .iter()
+                .all(|f| !f.here && !f.label.contains("old draft"))
+        );
+        app.input_mode = InputMode::Send;
+        for _ in 0..3 {
+            app.draft = "different chat".into();
+            assert!(crate::submit_composer(&mut app, &worker));
+            let req = request(&rx);
+            assert_eq!(req["chat_id"], 2);
+            app.draft = "must stay".into();
+            assert!(!crate::submit_composer(&mut app, &worker));
+            assert_eq!(app.draft, "must stay");
+            deliver(&mut app, &req, json!({"@type":"message","id":27}));
+        }
+        app.copy_failed(failed[2].id);
+        assert!(
+            matches!(app.host.read_clipboard(),Ok(crate::host::ClipboardPayload::Text(t)) if t=="old draft 2")
+        );
+        app.discard_failed(failed[0].id);
+        app.discard_failed(failed[0].id);
+        assert_eq!(app.failed_submissions().count(), 15);
+        assert_eq!(app.draft, "must stay");
+        app.review_failed(&worker, failed[2].id);
+        assert_eq!(app.store.active_chat, Some(1));
+        assert!(app.draft.is_empty());
+        app.review_failed(&worker, failed[2].id);
+        assert_eq!(app.draft, "old draft 2");
+        assert!(
+            app.failed_submissions()
+                .all(|f| f.here && f.id != failed[2].id)
+        );
+        assert!(
+            rx.try_iter()
+                .all(|v| !matches!(v,TdCommand::Request(req) if req["@type"]=="sendMessage"))
+        );
+        app.close_recovery(true);
+        assert!(!app.has_failed_submissions());
+    }
+
+    #[test]
+    fn failed_outbox_topic_navigation_never_overwrites_input_or_auto_sends() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.set_message_scope(Some(MessageScope::Forum(42)));
+        app.input_mode = InputMode::Send;
+        app.draft = "topic body".into();
+        assert!(crate::submit_composer(&mut app, &worker));
+        let req = request(&rx);
+        app.select_chat(&worker, 2);
+        deliver(&mut app, &req, json!({"@type":"error"}));
+        let id = app.failed_submissions().next().unwrap().id;
+        app.review_failed(&worker, id);
+        assert_eq!(app.store.message_scope, Some(MessageScope::Forum(42)));
+        app.draft = "different text".into();
+        app.review_failed(&worker, id);
+        assert!(app.has_failed_draft());
+        assert_eq!(app.draft, "different text");
+        app.draft.clear();
+        app.review_failed(&worker, id);
+        assert_eq!(app.draft, "topic body");
+        assert!(!app.has_failed_submissions());
+        assert!(
+            rx.try_iter()
+                .all(|v| !matches!(v,TdCommand::Request(req) if req["@type"]=="sendMessage"))
+        );
+    }
+
+    #[test]
+    fn failed_outbox_discard_releases_only_its_attachment_source() {
+        let mut app = live_app();
+        let staged =
+            std::sync::Arc::new(crate::staging::stage_image(1, 1, &[1, 2, 3, 255]).unwrap());
+        let path = staged.path.clone();
+        let mut picker = crate::attachments::Picker::new(true, None);
+        picker.selected.push(path.clone());
+        picker.clipboard_images.push(staged);
+        app.retain_attachment(1, "attachment:7".into(), picker);
+        app.store.open(2);
+        app.receive_sync(&json!({"@type":"error","@extra":"attachment:7"}));
+        let item = app.failed_submissions().next().unwrap();
+        assert!(!item.here && !item.can_copy && path.exists());
+        app.discard_failed(item.id);
+        assert!(!path.exists());
+        assert!(!app.has_failed_submissions());
+    }
+
+    #[test]
+    fn failed_outbox_recovers_in_original_discussion_not_parent() {
+        let mut app = live_app();
+        let (worker, rx) = TdWorker::test_pair();
+        app.store.open(2);
+        app.store
+            .set_message_scope(Some(MessageScope::Discussion(900)));
+        app.active_thread = Some(crate::ThreadView {
+            source_chat: 1,
+            post_id: 2,
+            thread_id: 900,
+            discussion_chat: Some(2),
+            title: "thread".into(),
+        });
+        app.input_mode = InputMode::Send;
+        app.draft = "comment".into();
+        assert!(crate::submit_composer(&mut app, &worker));
+        let req = request(&rx);
+        app.select_chat(&worker, 3);
+        deliver(&mut app, &req, json!({"@type":"error"}));
+        let id = app.failed_submissions().next().unwrap().id;
+        app.review_failed(&worker, id);
+        assert_eq!(app.store.active_chat, Some(2));
+        assert_eq!(app.store.message_scope, Some(MessageScope::Discussion(900)));
+        assert!(app.draft.is_empty());
+        app.review_failed(&worker, id);
+        assert_eq!(app.draft, "comment");
+        assert!(
+            rx.try_iter()
+                .all(|v| !matches!(v,TdCommand::Request(r) if r["@type"]=="sendMessage"))
+        );
+    }
+
+    #[test]
+    fn draft_retention_evicts_synced_before_uncertain_or_failed_drafts() {
+        let mut app = live_app();
+        app.input_mode = InputMode::Send;
+        app.draft = "uncertain".into();
+        app.hold_local_draft((1, None), true);
+        app.save_draft();
+        for id in 2..=17 {
+            app.cache_draft(
+                (id, None),
+                crate::SavedDraft {
+                    mode: InputMode::Send,
+                    text: format!("synced {id}"),
+                    cursor: 0,
+                    quote: None,
+                },
+            );
+        }
+        assert_eq!(app.drafts.len(), 16);
+        assert!(!app.drafts.iter().any(|(k, _)| k.0 == 2));
+        app.restore_draft(1);
+        assert_eq!(app.draft, "uncertain");
+        assert!(app.submission_unknown((1, None)));
     }
 
     #[test]

@@ -23,6 +23,135 @@ fn profile_action(icon: Icon, label: &'static str, f: impl Fn() + 'static) -> Vi
         )
 }
 
+fn photo_tile(
+    b: Bridge,
+    index: impl Fn() -> usize + 'static,
+    column: usize,
+    visible: Signal<Option<(usize, usize)>>,
+) -> AnyElement {
+    let cell = computed(move || {
+        let index = index();
+        if !visible
+            .get()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&index))
+        {
+            return None;
+        }
+        b.read(D::TIMELINE | D::FILES | D::OVERLAY, |s| {
+            if s.preview_message.is_some() {
+                return None;
+            }
+            let m = s.store.search_results.get(index * 3 + column)?;
+            let source = s
+                .shared_photo_source(m)
+                .map(|(file, path)| (file, path.to_owned()));
+            Some((m.id, s.media_hidden(m), source))
+        })
+    });
+    dynamic(move || {
+        let tile = view()
+            .flex_1()
+            .h(px(86.))
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(PANEL)
+            .items_center()
+            .justify_center();
+        let Some((id, hidden, source)) = cell.get() else {
+            return tile;
+        };
+        let tile = tile
+            .test_id(&format!("info-photo-{id}"))
+            .on_press(move || b.dispatch(Cmd::OpenSharedPhoto(id)));
+        if hidden {
+            return tile.child(note("点击揭示").test_id(&format!("info-hidden-{id}")));
+        }
+        let Some((file, path)) = source else {
+            return tile.child(icon_sized(Icon::File, 18., MUTED));
+        };
+        let key = (
+            file,
+            160,
+            160,
+            teleaf_core::media::View {
+                preview: true,
+                ..Default::default()
+            },
+        );
+        let src = b.tile_source(key, path);
+        tile.child(dynamic(move || match src.get() {
+            Some(pixels) => image(pixels)
+                .w_full()
+                .h_full()
+                .object_fit(nsh_core::ResizeMode::Cover)
+                .test_id(&format!("info-pixels-{id}"))
+                .into_element(),
+            None => icon_sized(Icon::File, 18., MUTED).into_element(),
+        }))
+    })
+    .into_element()
+}
+
+fn media_result(
+    b: Bridge,
+    tab: Signal<Option<MediaFilter>>,
+    filter: MediaFilter,
+    m: &teleaf_core::store::Message,
+) -> View {
+    use MediaFilter::*;
+    let id = m.id;
+    let glyph = match m.media.as_ref().map(|med| med.kind) {
+        Some(MediaKind::Voice) => Icon::Mic,
+        Some(MediaKind::Video) => Icon::Play,
+        Some(MediaKind::Document) => Icon::File,
+        _ if filter == Link => Icon::Link,
+        _ if filter == Pinned => Icon::Pin,
+        _ => Icon::Details,
+    };
+    let title = if let Some(meta) = &m.info.extras().media_meta
+        && !meta.file_name.is_empty()
+    {
+        meta.file_name.clone()
+    } else if let Some((_, base)) = timeline::clean_body(m) {
+        m.snippet(base, 80)
+    } else {
+        m.snippet(0, 80)
+    };
+    let sub = m
+        .info
+        .stamp
+        .map(|st| format!("{} {}", st.date(), st.time()))
+        .unwrap_or_default();
+    row()
+        .px_2()
+        .py_2()
+        .gap_2()
+        .rounded_xl()
+        .bg(PANEL)
+        .hover(|s| s.bg(SURFACE_HOVER))
+        .test_id(&format!("info-hit-{id}"))
+        .on_press(move || {
+            batch(|| {
+                tab.set(None);
+                b.dispatch(Cmd::JumpToMessage(id));
+            })
+        })
+        .child(icon_sized(glyph, 16., ACCENT))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(1.))
+                .child(
+                    text(title)
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate(),
+                )
+                .child(note(sub).truncate()),
+        )
+}
+
 fn shared_media_pane(b: Bridge, tab: Signal<Option<MediaFilter>>) -> View {
     use MediaFilter::*;
     let active_tab = tab.get();
@@ -75,133 +204,92 @@ fn shared_media_pane(b: Bridge, tab: Signal<Option<MediaFilter>>) -> View {
         )
         .child(header);
     if let Some(filter) = active_tab {
-        section = section.child(dynamic(move || {
+        let columns = if filter == Photo { 3 } else { 1 };
+        let height = if filter == Photo { 90. } else { 56. };
+        let visible = signal(None::<(usize, usize)>);
+        let count = computed(move || {
             b.read(D::TIMELINE, |s| {
-                if s.search_pending() {
-                    return note("正在加载…").self_center().py_3().into_element();
+                if s.show_search && s.parity.filter == filter {
+                    s.store.search_results.len().div_ceil(columns)
+                } else {
+                    0
                 }
-                if s.store.search_results.is_empty() {
-                    return note("暂无内容").self_center().py_3().into_element();
+            })
+        });
+        let rows =
+            list(
+                move || count.get(),
+                move |at| {
+                    if filter == Photo {
+                        return row()
+                            .h(px(height))
+                            .gap_1()
+                            .children((0..3).map(move |column| {
+                                photo_tile(b, move || at.index(), column, visible)
+                            }))
+                            .into_element();
+                    }
+                    dynamic(move || {
+                        b.read(D::TIMELINE, |s| {
+                            let m = s.store.search_results.get(at.index())?;
+                            Some(media_result(b, tab, filter, m))
+                        })
+                    })
+                    .into_element()
+                },
+            )
+            .estimated_item_size(px(height))
+            .key_at(move |i| {
+                b.read(D::TIMELINE, |s| {
+                    s.store.search_results.get(i * columns).map(|m| m.id)
+                })
+            })
+            .on_viewable_items_change(move |v: &ViewableItems| visible.set(v.viewable))
+            .test_id(if filter == Photo {
+                "info-media-grid"
+            } else {
+                "info-media-list"
+            })
+            .flex_1();
+        section = section
+            .child(
+                view()
+                    .flex_none()
+                    .h(move || px(height * count.get().min(4) as f32))
+                    .child(rows),
+            )
+            .child(dynamic(move || {
+                let (loading, failed, more) = b.read(D::TIMELINE, |s| {
+                    (s.search_pending(), s.search_failed(), s.search_has_more())
+                });
+                if loading {
+                    return Some(note("正在加载…").self_center().py_3().into_element());
                 }
-                if filter == Photo {
-                    let mut grid = view().gap_1().test_id("info-media-grid");
-                    for chunk in s.store.search_results.chunks(3) {
-                        let mut line = row().gap_1();
-                        for m in chunk {
-                            let id = m.id;
-                            let thumb_path = m.media.as_ref().and_then(|med| {
-                                med.path
-                                    .clone()
-                                    .or_else(|| med.detail_file().1.map(str::to_owned))
-                            });
-                            let file_id = m.media.as_ref().map_or(0, |med| med.file_id);
-                            let tile = view()
-                                .flex_1()
-                                .h(px(86.))
-                                .rounded_lg()
-                                .overflow_hidden()
-                                .bg(PANEL)
-                                .items_center()
-                                .justify_center()
-                                .test_id(&format!("info-photo-{id}"))
-                                .on_press(move || b.dispatch(Cmd::OpenMediaPreview(id)));
-                            let tile = if let Some(path) = thumb_path {
-                                let key = (
-                                    file_id,
-                                    160,
-                                    160,
-                                    teleaf_core::media::View {
-                                        preview: true,
-                                        ..Default::default()
-                                    },
-                                );
-                                let src = b.tile_source(key, path);
-                                tile.child(dynamic(move || match src.get() {
-                                    Some(pixels) => image(pixels)
-                                        .w_full()
-                                        .h_full()
-                                        .object_fit(nsh_core::ResizeMode::Cover)
-                                        .into_element(),
-                                    None => icon_sized(Icon::File, 18., MUTED).into_element(),
-                                }))
+                if more || failed {
+                    return Some(
+                        button(
+                            if failed {
+                                "重新加载"
                             } else {
-                                tile.child(icon_sized(Icon::File, 18., MUTED))
-                            };
-                            line = line.child(tile);
-                        }
-                        for _ in chunk.len()..3 {
-                            line = line.child(view().flex_1());
-                        }
-                        grid = grid.child(line);
-                    }
-                    if s.search_has_more() {
-                        grid =
-                            grid.child(button("加载更多", move || b.dispatch(Cmd::MoreSearch)));
-                    }
-                    return grid.into_element();
-                }
-                let mut rows = view().gap_1().test_id("info-media-list");
-                for m in s.store.search_results.iter().take(24) {
-                    let id = m.id;
-                    let glyph = match m.media.as_ref().map(|med| med.kind) {
-                        Some(MediaKind::Voice) => Icon::Mic,
-                        Some(MediaKind::Video) => Icon::Play,
-                        Some(MediaKind::Document) => Icon::File,
-                        _ if filter == Link => Icon::Link,
-                        _ if filter == Pinned => Icon::Pin,
-                        _ => Icon::Details,
-                    };
-                    let title = if let Some(meta) = &m.info.extras().media_meta
-                        && !meta.file_name.is_empty()
-                    {
-                        meta.file_name.clone()
-                    } else if let Some((_, base)) = timeline::clean_body(m) {
-                        m.snippet(base, 80)
-                    } else {
-                        m.snippet(0, 80)
-                    };
-                    let sub = m
-                        .info
-                        .stamp
-                        .map(|st| format!("{} {}", st.date(), st.time()))
-                        .unwrap_or_default();
-                    rows = rows.child(
-                        row()
-                            .px_2()
-                            .py_2()
-                            .gap_2()
-                            .rounded_xl()
-                            .bg(PANEL)
-                            .hover(|s| s.bg(SURFACE_HOVER))
-                            .test_id(&format!("info-hit-{id}"))
-                            .on_press(move || {
-                                batch(|| {
-                                    tab.set(None);
-                                    b.dispatch(Cmd::JumpToMessage(id));
-                                })
-                            })
-                            .child(icon_sized(glyph, 16., ACCENT))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .gap(px(1.))
-                                    .child(
-                                        text(title)
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate(),
-                                    )
-                                    .child(note(sub).truncate()),
-                            ),
+                                "加载更多"
+                            },
+                            move || {
+                                if more {
+                                    b.dispatch(Cmd::MoreSearch)
+                                } else {
+                                    b.dispatch(Cmd::SearchChat {
+                                        query: String::new(),
+                                        filter,
+                                    })
+                                }
+                            },
+                        )
+                        .test_id("info-media-more")
+                        .into_element(),
                     );
                 }
-                if s.search_has_more() {
-                    rows = rows.child(button("加载更多", move || b.dispatch(Cmd::MoreSearch)));
-                }
-                rows.into_element()
-            })
-        }));
+                (count.get() == 0).then(|| note("暂无内容").self_center().py_3().into_element())
+            }));
     }
     section
 }
@@ -214,27 +302,9 @@ pub fn details(
     let confirm = signal(None::<(i64, &'static str)>);
     let copied = signal(None::<i64>);
     let mute_options = signal(None::<i64>);
-    view()
-        .flex_1()
-        .bg(PANEL)
-        .test_id("details")
-        .child(header_bar(
-            view()
-                .child(
-                    heading("会话详情")
-                        .text_size(px(15.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                )
-                .child(
-                    icon_btn(Icon::Close, "关闭详情", move || {
-                        b.dispatch(Cmd::ToggleChatInfo)
-                    })
-                    .test_id("back-details"),
-                ),
-        ))
-        .child(scroll().flex_1().p_3().child(dynamic(move || {
+    let content = view()
+        .gap_3()
+        .child(dynamic(move || {
             b.read(D::CHAT_INFO | D::CHAT_LIST, |s| {
                 let c = s.store.chat(s.store.active_chat?)?;
                 let id = c.id;
@@ -319,6 +389,16 @@ pub fn details(
                             .child(text(c.bio.clone()).text_size(px(13.5)).selectable(true)),
                     );
                 }
+                Some(info)
+            })
+        }))
+        // Keep the list mounted while notifications, file progress and pagination
+        // refresh the profile or its action buttons.
+        .child(dynamic(move || shared_media_pane(b, media_tab)))
+        .child(dynamic(move || {
+            b.read(D::CHAT_INFO | D::CHAT_LIST, |s| {
+                let c = s.store.chat(s.store.active_chat?)?;
+                let id = c.id;
                 let options = view()
                     .border_t_1()
                     .border_t_color(DIVIDER)
@@ -382,9 +462,7 @@ pub fn details(
                         false,
                         move || b.action(Action::MarkUnread),
                     ));
-                info = info
-                    .child(dynamic(move || shared_media_pane(b, media_tab)))
-                    .child(options);
+                let mut info = view().gap_3().child(options);
                 if c.mention_count > 0 {
                     info = info.child(action(b, "清除未读提及", Action::ClearMentions));
                 }
@@ -512,6 +590,27 @@ pub fn details(
                 }
                 Some(info)
             })
-        })))
+        }));
+    view()
+        .flex_1()
+        .bg(PANEL)
+        .test_id("details")
+        .child(header_bar(
+            view()
+                .child(
+                    heading("会话详情")
+                        .text_size(px(15.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                )
+                .child(
+                    icon_btn(Icon::Close, "关闭详情", move || {
+                        b.dispatch(Cmd::ToggleChatInfo)
+                    })
+                    .test_id("back-details"),
+                ),
+        ))
+        .child(scroll().flex_1().p_3().child(content))
         .into_element()
 }
