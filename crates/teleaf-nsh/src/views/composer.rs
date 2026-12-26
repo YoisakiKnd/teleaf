@@ -15,7 +15,25 @@ fn failure_row(
         .p_2()
         .rounded_lg()
         .gap_1()
-        .child(note(format!("{} · {}", i + 1, item.label)).truncate())
+        // Only the core's privacy-safe summary belongs here, never the draft.
+        .child(
+            row()
+                .child(
+                    note((i + 1).to_string())
+                        .text_color(DANGER)
+                        .bg(PANEL)
+                        .rounded_full()
+                        .px_2()
+                        .py_1(),
+                )
+                .child(
+                    text(item.label)
+                        .text_color(INK)
+                        .text_size(px(13.))
+                        .flex_1()
+                        .min_w(px(0.)),
+                ),
+        )
         .child(dynamic(move || {
             let mut actions = row().gap_1().flex_wrap();
             if confirm.get() == Some(id) {
@@ -49,7 +67,7 @@ fn failure_row(
                     }));
                 }
                 actions = actions.child(
-                    button("丢弃", move || confirm.set(Some(id)))
+                    btn_danger("丢弃", move || confirm.set(Some(id)))
                         .test_id(&format!("outbox-discard-{i}")),
                 );
             }
@@ -538,6 +556,49 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
         )
 }
 
+fn completion_row(
+    b: Bridge,
+    index: usize,
+    token: String,
+    label: String,
+    selected: Signal<usize>,
+    scroller: ElementRef,
+) -> View {
+    let active = move || selected.get() == index;
+    // Descriptions and names can wrap. Track the measured row, not a fixed
+    // stride, so keyboard navigation always reveals the selected token.
+    let top = signal(None);
+    effect(move || {
+        if active()
+            && let Some(y) = top.get()
+        {
+            scroller.scroll_to(Point::new(px(0.), y), false);
+        }
+    });
+    view()
+        .min_h(px(44.))
+        .justify_center()
+        .px_3()
+        .py_1()
+        .rounded_lg()
+        .role(AccessibilityRole::Option)
+        .accessibility_state(move || nsh_core::AccessibilityState {
+            selected: active(),
+            ..Default::default()
+        })
+        .bg(move || if active() { ACTIVE } else { PANEL })
+        .hover(|s| s.bg(SURFACE_HOVER))
+        .on_layout(move |bounds: &Bounds<Points>| top.set(Some(bounds.origin.y)))
+        .on_press(move || b.action(Action::Complete(index)))
+        .test_id(&format!("complete-{index}"))
+        .child(
+            text(token)
+                .text_color(ACCENT)
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child((!label.is_empty()).then(|| note(label)))
+}
+
 fn extras(
     b: Bridge,
     selected: Signal<usize>,
@@ -548,7 +609,7 @@ fn extras(
         let completions = suggestions.get();
         b.read(D::CHAT_INFO | D::OVERLAY, |s| {
             if !completions.is_empty() {
-                let len = completions.len();
+                let scroller = element_ref();
                 return Some(
                     view()
                         .absolute()
@@ -561,21 +622,17 @@ fn extras(
                         .shadow_md()
                         .rounded_xl()
                         .p_1()
-                        .child(scroll().max_h(px(220.)).child(
-                            view().children(completions.into_iter().enumerate().map(
-                                |(i, (token, label))| {
-                                    action(b, &format!("{token} {label}"), Action::Complete(i))
-                                        .bg(move || {
-                                            if i == selected.get().min(len - 1) {
-                                                ACTIVE
-                                            } else {
-                                                PANEL
-                                            }
-                                        })
-                                        .test_id(&format!("complete-{i}"))
-                                },
-                            )),
-                        ))
+                        .child(
+                            scroll()
+                                .element_ref(&scroller)
+                                .role(AccessibilityRole::Listbox)
+                                .max_h(px(220.))
+                                .child(view().children(completions.into_iter().enumerate().map(
+                                    |(i, (token, label))| {
+                                        completion_row(b, i, token, label, selected, scroller)
+                                    },
+                                ))),
+                        )
                         .into_element(),
                 );
             }

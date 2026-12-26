@@ -910,6 +910,9 @@ impl CoreState {
 
     pub fn close_overlays(&mut self) {
         self.sticker_panel.preview_request = None;
+        if self.sticker_pack().is_some() {
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+        }
         self.choice = None;
         if self.forward.album {
             self.multi_select.clear()
@@ -1288,7 +1291,7 @@ impl CoreState {
             })
             .and_then(|message| message.media.as_ref())
             .is_some_and(|media| media.kind == store::MediaKind::Animation)
-            || (self.sticker_picker
+            || (self.sticker_grid_open()
                 && self
                     .sticker_items()
                     .get(self.sticker_cursor)

@@ -14,6 +14,53 @@ use bubble::{message, select};
 pub(crate) use media::fit_media_box;
 pub(crate) use rich::{clean_body, preview};
 
+/// Search displays the kind as a badge; shared media uses it as a fallback
+/// title. Never infer a kind by trimming brackets from user-authored text.
+pub(super) fn result_preview(m: &Message, limit: usize) -> (Option<&'static str>, Option<String>) {
+    use teleaf_core::store::Detail;
+    let extras = m.info.extras();
+    let kind = m.media.as_ref().map(|med| match med.kind {
+        MediaKind::Photo => "图片",
+        MediaKind::Sticker => "贴纸",
+        MediaKind::Animation if media::is_sticker(m, med) => "贴纸",
+        MediaKind::Animation => "GIF",
+        MediaKind::Voice => "语音",
+        MediaKind::Video => "视频",
+        MediaKind::Document => "文件",
+    });
+    // Uncaptioned round videos also have a synthetic body, but no caption offset.
+    if let Some((_, base)) = clean_body(m)
+        && (m.media.is_none() || m.info.caption_start.is_some() || m.info.text_message)
+    {
+        return (kind, Some(m.snippet(base, limit)));
+    }
+    if extras.self_destructing || extras.media_spoiler {
+        return (kind.or(Some("媒体")), None);
+    }
+    if let Some(poll) = m.poll() {
+        return (
+            Some(if poll.is_quiz { "测验" } else { "投票" }),
+            Some(poll.question.chars().take(limit).collect()),
+        );
+    }
+    match extras.detail.as_deref() {
+        Some(Detail::Contact { name, .. }) => (Some("联系人"), Some(name.clone())),
+        Some(Detail::Location { title, .. }) => (Some("位置"), Some(title.clone())),
+        Some(Detail::Call { reason, .. }) => (
+            Some(if m.outgoing { "去电" } else { "来电" }),
+            Some((*reason).into()),
+        ),
+        Some(Detail::Dice { .. }) => (None, Some(m.snippet(0, limit))),
+        _ => (
+            kind,
+            extras
+                .media_meta
+                .as_ref()
+                .map(|meta| meta.file_name.clone()),
+        ),
+    }
+}
+
 // Indices only. Consecutive album members share one virtual list cell.
 fn groups(messages: &[Message]) -> Vec<(usize, usize)> {
     let mut rows = Vec::new();
@@ -352,16 +399,19 @@ pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>)
         .child(when(
             move || b.read(D::TIMELINE, |s| s.quote_back.is_some()),
             move || {
-                button("↩ 返回原位置", move || {
-                    b.dispatch(Cmd::ReturnFromQuote)
-                })
-                .shadow_sm()
-                .border_1()
-                .border_color(DIVIDER)
-                .bg(PANEL)
-                .absolute()
-                .right(px(16.))
-                .bottom(px(64.))
+                button("返回原位置", move || b.dispatch(Cmd::ReturnFromQuote))
+                    .role(AccessibilityRole::Button)
+                    .test_id("return-from-quote")
+                    .flex_row_reverse()
+                    .gap_1()
+                    .child(icon_sized(Icon::Reply, 16., ACCENT))
+                    .shadow_sm()
+                    .border_1()
+                    .border_color(DIVIDER)
+                    .bg(PANEL)
+                    .absolute()
+                    .right(px(16.))
+                    .bottom(px(64.))
             },
         ))
         .child(when(

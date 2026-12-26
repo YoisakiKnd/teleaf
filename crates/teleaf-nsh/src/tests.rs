@@ -1,12 +1,16 @@
 use super::*;
-use nsh_core::platform::Lifecycle;
+use nsh_core::{Checked, platform::Lifecycle};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, windowed_root};
 use std::{sync::Mutex, time::Duration};
 use teleaf_core::CoreDelta as D;
 
+mod dialogs;
 mod mobile;
 mod parity;
+mod prefs;
+mod sharing;
+mod timeline_ui;
 
 // The core demo worker creates its fixture files under a per-process name.
 static DEMO: Mutex<()> = Mutex::new(());
@@ -99,6 +103,24 @@ fn demo_at(
     app.wait_for("chat-3")?;
     test(&mut app)
 }
+fn assert_checked(app: &Headless, id: &str, expected: Checked) -> Result<(), String> {
+    assert_eq!(
+        app.screen().accessibility_state(id)?.checked,
+        Some(expected),
+        "{id}"
+    );
+    Ok(())
+}
+
+fn assert_pressed(app: &Headless, id: &str, expected: Checked) -> Result<(), String> {
+    assert_eq!(
+        app.screen().accessibility_state(id)?.pressed,
+        Some(expected),
+        "{id}"
+    );
+    Ok(())
+}
+
 fn snapshot(app: &mut Headless) -> Result<String, String> {
     app.send_host_event("snapshot", serde_json::Value::Null)?;
     app.settle();
@@ -164,9 +186,10 @@ fn compose_multiline_reply_and_react() -> Result<(), String> {
         app.hover("bubble-101")?;
         app.wait_for("react-101")?;
         app.press("react-101")?;
-        app.wait_for("❤️ 1 ✓")?;
-        app.press("❤️ 1 ✓")?;
-        app.wait_for_gone("❤️ 1 ✓", Duration::from_secs(2))?;
+        app.wait_for("id:reaction-101-0 >> ❤️ 1")?;
+        assert_pressed(app, "reaction-101-0", Checked::True)?;
+        app.press("reaction-101-0")?;
+        app.wait_for_gone("reaction-101-0", Duration::from_secs(2))?;
         app.type_text("composer", "submitted")?;
         app.press_key("enter")?;
         app.wait_for("message-102")
@@ -1254,7 +1277,7 @@ fn settings_resizes_and_controls_the_live_workspace() -> Result<(), String> {
             > sample.size.width
     );
     app.press("theme-dark")?;
-    app.wait_for("✓ 深色")?;
+    assert_checked(&app, "theme-dark", Checked::True)?;
     app.press("storage")?;
     app.wait_for("清理缓存")?;
     app.set_viewport(Size::new(px(490.), px(700.)))?;
@@ -1280,7 +1303,8 @@ fn settings_resizes_and_controls_the_live_workspace() -> Result<(), String> {
     app.wait_for("sidebar")?;
     app.wait_for("room")?;
     app.press("settings-open")?;
-    app.wait_for("✓ 深色")?;
+    app.wait_for("theme-dark")?;
+    assert_checked(&app, "theme-dark", Checked::True)?;
     app.wait_for("120%")?;
     app.press("text-reset")?;
     app.wait_for("100%")?;

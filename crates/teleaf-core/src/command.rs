@@ -272,6 +272,7 @@ impl CoreState {
                                 | "updateNewChat"
                                 | "updateChatFolders"
                                 | "stickers"
+                                | "stickerSet"
                         )
                     ) {
                         self.apply(crate::tdlib::TdEvent::Update(value));
@@ -918,7 +919,7 @@ impl CoreState {
                 overlay
             }
             PreviewSticker { index, file } => {
-                if self.sticker_picker
+                if self.sticker_grid_open()
                     && self
                         .sticker_items()
                         .get(index)

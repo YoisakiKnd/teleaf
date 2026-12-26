@@ -144,7 +144,8 @@ fn action_sheet_tap_and_long_press() -> Result<(), String> {
         app.press("menu-React")?;
         app.wait_for("reactions")?;
         app.press("🔥")?;
-        app.wait_for("🔥 1 ✓")?;
+        app.wait_for("id:reaction-4-0 >> 🔥 1")?;
+        assert_pressed(app, "reaction-4-0", Checked::True)?;
         app.press("bubble-5")?;
         app.press("menu-ToggleMultiSelect")?;
         app.wait_for("已选 1")?;

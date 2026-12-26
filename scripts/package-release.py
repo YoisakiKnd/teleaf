@@ -104,6 +104,25 @@ def windows_crt(staging, executable=None):
     desktop_crt(executable, staging / 'tdlib', crt, imports)
 
 
+def verify_windows_icon(executable):
+    """NSH looks up RT_GROUP_ICON 1, not a loose .ico beside the EXE."""
+    import ctypes as ct
+    kernel, user = ct.windll.kernel32, ct.windll.user32
+    kernel.LoadLibraryExW.restype = user.LoadImageW.restype = ct.c_void_p
+    # Map the resources without running the executable or resolving any DLLs.
+    module = kernel.LoadLibraryExW(str(executable), None, 0x22)
+    if not module:
+        raise ct.WinError()
+    try:
+        for size in (16, 32, 256):
+            icon = user.LoadImageW(ct.c_void_p(module), ct.c_void_p(1), 1, size, size, 0)
+            if not icon:
+                raise RuntimeError(f'无法读取 Windows 应用图标（{size}px）')
+            user.DestroyIcon(ct.c_void_p(icon))
+    finally:
+        kernel.FreeLibrary(ct.c_void_p(module))
+
+
 def write_archive(staging, archive):
     paths = sorted(p for p in staging.rglob('*') if p.is_file())
     if archive.name.endswith('.zip'):
@@ -131,13 +150,30 @@ def macos_app(staging, version):
     app = staging / 'Teleaf.app'
     contents = app / 'Contents'
     (contents / 'MacOS').mkdir(parents=True)
+    (contents / 'Resources').mkdir()
+    shutil.copyfile(ROOT / 'crates/teleaf-nsh/icons/Teleaf.icns', contents / 'Resources/Teleaf.icns')
     (contents / 'Info.plist').write_bytes(plistlib.dumps({
         'CFBundleName': metadata['name'], 'CFBundleIdentifier': metadata['id'],
         'CFBundleExecutable': 'teleaf-nsh', 'CFBundlePackageType': 'APPL',
+        'CFBundleIconFile': 'Teleaf.icns',
         'CFBundleShortVersionString': version.split('-')[0],
         'CFBundleVersion': str(metadata['build']), 'NSHighResolutionCapable': True,
     }))
     return app
+
+
+def linux_desktop(staging):
+    # Match the GTK application ID and X11 WM_CLASS. Installing these files
+    # is opt-in; extracting a portable archive must not modify the desktop.
+    app_id = json.loads((ROOT / 'crates/teleaf-nsh/nsh.json').read_text(encoding='utf-8'))['id']
+    apps = staging / 'share/applications'
+    icons = staging / 'share/icons/hicolor/scalable/apps'
+    for folder in (apps, icons):
+        folder.mkdir(parents=True)
+    shutil.copyfile(ROOT / 'crates/teleaf-nsh/icons/teleaf.svg', icons / f'{app_id}.svg')
+    (apps / f'{app_id}.desktop').write_text(
+        '[Desktop Entry]\nType=Application\nName=Teleaf\nExec=teleaf-nsh\nTerminal=false\n'
+        f'Icon={app_id}\nStartupWMClass={app_id}\nCategories=Network;InstantMessaging;\n', encoding='utf-8')
 
 
 def package(binary, name, version, output, archive=None, *, native=False):
@@ -164,8 +200,12 @@ def package(binary, name, version, output, archive=None, *, native=False):
                 subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
         elif name.startswith('linux-'):
             linux_dependencies(runtime)
+            if native:
+                linux_desktop(staging)
         else:
             windows_crt(staging, executable if native else None)
+            if native:
+                verify_windows_icon(executable)
         compact = native and name.startswith('windows-')
         if native and not compact:
             for document in ('README.md', 'FRONTEND_REVIEW.md'):

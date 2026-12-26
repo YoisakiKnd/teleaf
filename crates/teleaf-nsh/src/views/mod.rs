@@ -66,16 +66,23 @@ fn action(b: Bridge, label: &str, intent: Action) -> View {
     button(label, move || b.action(intent))
 }
 
+fn toggle_state(on: bool) -> nsh_core::AccessibilityState {
+    use nsh_core::Checked;
+    nsh_core::AccessibilityState {
+        pressed: Some(if on { Checked::True } else { Checked::False }),
+        ..Default::default()
+    }
+}
+
 fn chip(label: &str, on: bool, f: impl Fn() + 'static) -> View {
-    button(
-        if on {
-            format!("✓ {label}")
-        } else {
-            label.into()
-        },
-        f,
-    )
-    .bg(if on { ACTIVE } else { FIELD })
+    button(label, f)
+        .role(AccessibilityRole::Button)
+        .label(label.to_owned())
+        .accessibility_state(toggle_state(on))
+        .flex_row()
+        .gap_1()
+        .bg(if on { ACTIVE } else { FIELD })
+        .child(on.then(|| icon_sized(Icon::Check, 14., ACCENT)))
 }
 
 fn cancel(b: Bridge) -> View {

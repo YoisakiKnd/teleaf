@@ -96,6 +96,191 @@ fn animation_tile(b: Bridge, index: usize, file: i32, cell: View, poster: View) 
         }))
 }
 
+// A pack sheet is read-only until the user presses the install/remove button.
+// In particular, tapping a sticker must never invoke the picker's send action.
+fn pack_cell(
+    b: Bridge,
+    index: impl Fn() -> usize + Copy + 'static,
+    zoom: Signal<Option<usize>>,
+    large: bool,
+) -> AnyElement {
+    let cell = computed(move || {
+        let i = index();
+        b.read(D::OVERLAY, |s| {
+            s.sticker_pack()?;
+            let item = s.sticker_items().get(i)?;
+            let preview = &item.preview;
+            let animated = preview.kind == teleaf_core::store::MediaKind::Animation;
+            let render = animated
+                && (preview.file_id <= 0
+                    || (preview.path.is_none()
+                        && preview
+                            .detail
+                            .as_ref()
+                            .is_some_and(|d| d.builtin_animation && d.path.is_some())));
+            let (file, path) = if render {
+                preview.detail_file()
+            } else {
+                (preview.file_id, preview.path.as_deref())
+            };
+            Some((
+                i,
+                item.file_id,
+                animated,
+                render,
+                file,
+                path.map(str::to_owned),
+                item.emoji.clone(),
+            ))
+        })
+    });
+    dynamic(move || {
+        let (i, id, animated, render, file, path, emoji) = cell.get()?;
+        let name = if large {
+            "pack-expanded".to_owned()
+        } else {
+            format!("pack-sticker-{i}")
+        };
+        let tile = view()
+            .label(format!("贴纸 {} {emoji}", i + 1))
+            .w_full()
+            .h_full()
+            .rounded_xl()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(SURFACE_HOVER))
+            .on_press(move || {
+                if large {
+                    zoom.set(None);
+                } else {
+                    b.dispatch(Cmd::PreviewSticker { index: i, file: id });
+                    zoom.set(Some(i));
+                }
+            })
+            .test_id(&name);
+        let mut poster = view()
+            .w_full()
+            .h_full()
+            .p_1()
+            .items_center()
+            .justify_center()
+            .pointer_events(PointerEvents::None);
+        if let Some(path) = path.filter(|_| file > 0) {
+            let side = if large && !render { 320 } else { 160 };
+            let key = (
+                file,
+                side,
+                side,
+                teleaf_core::media::View {
+                    preview: true,
+                    sticker_poster: render,
+                    ..Default::default()
+                },
+            );
+            let source = b.tile_source(key, path);
+            poster = poster.child(dynamic(move || {
+                source.get().map(|src| {
+                    image(src)
+                        .object_fit(nsh_core::ResizeMode::Contain)
+                        .w_full()
+                        .h_full()
+                        .test_id(&format!(
+                            "{}-{id}",
+                            if large { "pack-zoom" } else { "pack-pixels" }
+                        ))
+                })
+            }));
+        } else {
+            poster = poster
+                .opacity(0.4)
+                .child(icon_sized(Icon::Smile, 28., MUTED));
+        }
+        Some(if animated {
+            animation_tile(b, i, id, tile, poster)
+        } else {
+            tile.child(poster)
+        })
+    })
+    .into_element()
+}
+
+pub fn pack(b: Bridge, set: i64, installed: bool) -> View {
+    let visible = signal(None::<(usize, usize)>);
+    let zoom = signal(None::<usize>);
+    let columns = if available_width() < 460. { 4 } else { 5 };
+    let count = computed(move || b.read(D::OVERLAY, |s| s.sticker_items().len()));
+    let grid = list(
+        move || count.get().div_ceil(columns),
+        move |at| {
+            row().h(px(92.)).children((0..columns).map(move |col| {
+                view().flex_1().min_w(px(0.)).h_full().child(when(
+                    move || {
+                        visible
+                            .get()
+                            .is_some_and(|(first, last)| (first..=last).contains(&at.index()))
+                    },
+                    move || pack_cell(b, move || at.index() * columns + col, zoom, false),
+                ))
+            }))
+        },
+    )
+    .estimated_item_size(px(92.))
+    .flex_1()
+    .test_id("pack-grid")
+    .empty(note("暂无可预览的贴纸").py_6().self_center())
+    .on_viewable_items_change(move |v: &ViewableItems| {
+        visible.set(v.viewable);
+        let (top, rows) = v.viewable.map_or((0, 0), |(a, z)| (a, z - a + 1));
+        b.dispatch(Cmd::ReportStickerViewport { top, columns, rows });
+    });
+    let toggle = move || {
+        if b.read(D::default(), |s| s.sticker_pack()) == Some((set, installed)) {
+            b.action(Action::Choose(0));
+        }
+    };
+    view()
+        .flex_1()
+        .gap_2()
+        .test_id("sticker-pack")
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .child(grid)
+                .child(dynamic(move || {
+                    let i = zoom.get()?;
+                    Some(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .bg(PANEL)
+                            .items_center()
+                            .justify_center()
+                            .test_id("pack-detail")
+                            .on_press(move || zoom.set(None))
+                            .child(
+                                view()
+                                    .w(px(256.))
+                                    .max_w(percentage(1.))
+                                    .h(px(256.))
+                                    .max_h(percentage(1.))
+                                    .child(pack_cell(b, move || i, zoom, true)),
+                            ),
+                    )
+                })),
+        )
+        .child(dynamic(move || {
+            let action = if zoom.get().is_some() {
+                button("返回贴纸包", move || zoom.set(None)).test_id("pack-back")
+            } else if installed {
+                btn_danger("移除贴纸包", toggle).test_id("pack-toggle")
+            } else {
+                btn_primary("添加贴纸包", toggle).test_id("pack-toggle")
+            };
+            action.h(px(42.)).flex_none().rounded_xl()
+        }))
+}
+
 pub fn panel(b: Bridge) -> View {
     let columns = 4;
     let query = signal(String::new());

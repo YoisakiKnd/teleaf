@@ -54,19 +54,54 @@ pub fn batch_bar(b: Bridge, selecting: Signal<bool>) -> View {
         )
 }
 fn prompt(b: Bridge) -> AnyElement {
-    dynamic(move || b.read(D::OVERLAY, |s| s.batch_prompt().map(note))).into_element()
-}
-fn targets<'a>(s: &'a teleaf_core::CoreState, q: &'a str) -> impl Iterator<Item = i64> + 'a {
-    s.store.chat_ids().filter(move |id| {
-        q.is_empty()
-            || s.store.chat(*id).is_some_and(|c| {
-                c.title.to_lowercase().contains(q) || c.username.to_lowercase().contains(q)
-            })
+    dynamic(move || {
+        b.read(D::OVERLAY, |s| {
+            // The core exposes permission counts only through this status. Keep
+            // all of them, but let the native button own the confirmation.
+            let status = s.batch_prompt()?;
+            Some(note(status.strip_suffix(" · 确认转发").unwrap_or(&status)))
+        })
     })
+    .into_element()
 }
+
+fn recipient_detail(c: &teleaf_core::store::Chat) -> String {
+    if c.username.is_empty() {
+        format!("会话 ID：{}", c.id)
+    } else {
+        format!("@{}", c.username.trim_start_matches('@'))
+    }
+}
+
 pub fn forward(b: Bridge) -> View {
     let query = signal(String::new());
     let target = signal(None::<i64>);
+    let ids = computed(move || {
+        let q = query.get();
+        let user = q.trim_start_matches('@');
+        b.read(D::CHAT_LIST, |s| {
+            s.store
+                .chat_ids()
+                .filter(|id| {
+                    q.is_empty()
+                        || s.store.chat(*id).is_some_and(|c| {
+                            c.title.to_lowercase().contains(&q)
+                                || (!user.is_empty() && c.username.to_lowercase().contains(user))
+                        })
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let recipient = computed(move || target.get().filter(|id| ids.with(|ids| ids.contains(id))));
+    let confirm = move |id, open| {
+        if recipient.get_untracked() == Some(id) && !b.read(D::default(), |s| s.batch_checking()) {
+            b.dispatch(if open {
+                Cmd::ForwardAndOpen(id)
+            } else {
+                Cmd::ConfirmForwardTo(id)
+            });
+        }
+    };
     let list_ref = element_ref();
     let ime = use_context::<Ime>();
     let key_opts = || KeyOptions {
@@ -78,21 +113,20 @@ pub fn forward(b: Bridge) -> View {
             if ime.is_some_and(|ime| ime.0.get_untracked()) {
                 return;
             }
-            let ids = b.read(D::CHAT_LIST, |s| {
-                query.with(|q| targets(s, q).collect::<Vec<_>>())
+            ids.with(|ids| {
+                if ids.is_empty() {
+                    return;
+                }
+                let next = target
+                    .get_untracked()
+                    .and_then(|cur| ids.iter().position(|&id| id == cur))
+                    .map_or_else(
+                        || if step > 0 { 0 } else { ids.len() - 1 },
+                        |i| i.saturating_add_signed(step).min(ids.len() - 1),
+                    );
+                target.set(Some(ids[next]));
+                list_ref.scroll_to_index(next as u32, percentage(0.5), px(0.), false);
             });
-            if ids.is_empty() {
-                return;
-            }
-            let next = target
-                .get_untracked()
-                .and_then(|cur| ids.iter().position(|&id| id == cur))
-                .map_or_else(
-                    || if step > 0 { 0 } else { ids.len() - 1 },
-                    |i| i.saturating_add_signed(step).min(ids.len() - 1),
-                );
-            target.set(Some(ids[next]));
-            list_ref.scroll_to_index(next as u32, percentage(0.5), px(0.), false);
         });
     }
     view()
@@ -109,13 +143,15 @@ pub fn forward(b: Bridge) -> View {
                     query.set(v.trim().to_lowercase())
                 })
                 .on_submit(move |_: &str| {
-                    let chosen = target
-                        .get_untracked()
-                        .or_else(|| b.read(D::CHAT_LIST, |s| query.with(|q| targets(s, q).next())));
-                    if let Some(id) = chosen
-                        && !b.read(D::OVERLAY, |s| s.batch_checking())
-                    {
-                        b.dispatch(Cmd::ConfirmForwardTo(id));
+                    if ime.is_some_and(|ime| ime.0.get_untracked()) {
+                        return;
+                    }
+                    if let Some(id) = recipient.get_untracked() {
+                        confirm(id, false);
+                    } else if let Some(first) = ids.with(|ids| ids.first().copied()) {
+                        // Enter may choose the first result, but must never send unseen.
+                        target.set(Some(first));
+                        list_ref.scroll_to_index(0, percentage(0.), px(0.), false);
                     }
                 }),
         )
@@ -124,14 +160,20 @@ pub fn forward(b: Bridge) -> View {
             b.read(D::OVERLAY, |s| {
                 let mut opts = row()
                     .flex_wrap()
-                    .child(chip("作为副本", s.forward.copy, move || {
-                        b.action(Action::ForwardCopy)
-                    }))
-                    .child(chip("移除说明", s.forward.strip, move || {
-                        b.action(Action::ForwardStrip)
-                    }));
+                    .child(
+                        toggle_switch("作为副本", s.forward.copy, move || {
+                            b.action(Action::ForwardCopy)
+                        })
+                        .test_id("forward-copy"),
+                    )
+                    .child(
+                        toggle_switch("移除说明", s.forward.strip, move || {
+                            b.action(Action::ForwardStrip)
+                        })
+                        .test_id("forward-strip"),
+                    );
                 if !s.forward_many {
-                    opts = opts.child(button("转至收藏夹", move || {
+                    opts = opts.child(button("收藏原消息", move || {
                         batch(|| {
                             b.action(Action::Cancel);
                             b.action(Action::SaveMessage);
@@ -139,7 +181,7 @@ pub fn forward(b: Bridge) -> View {
                     }));
                 }
                 if s.forward.album {
-                    opts = opts.child(note(format!("整个相册 · {} 项", s.multi_select.len())));
+                    opts = opts.child(note(format!("整个相册（{} 项）", s.multi_select.len())));
                 } else if !s.forward_many && s.selected_album().is_some() {
                     opts = opts.child(action(b, "转发整个相册", Action::AlbumForward));
                 }
@@ -148,12 +190,11 @@ pub fn forward(b: Bridge) -> View {
         }))
         .child(
             list(
-                move || b.read(D::CHAT_LIST, |s| query.with(|q| targets(s, q).count())),
+                move || ids.with(Vec::len),
                 move |at| {
                     dynamic(move || {
                         let index = at.index();
-                        let id =
-                            b.read(D::CHAT_LIST, |s| query.with(|q| targets(s, q).nth(index)))?;
+                        let id = ids.with(|ids| ids.get(index).copied())?;
                         b.read(D::CHAT_LIST, |s| {
                             let c = s.store.chat(id)?;
                             let selected = target.get() == Some(id);
@@ -168,14 +209,24 @@ pub fn forward(b: Bridge) -> View {
                                     .bg(bg)
                                     .hover(|s| s.bg(SURFACE_HOVER))
                                     .test_id(&format!("target-{id}"))
+                                    .role(AccessibilityRole::Button)
+                                    .accessibility_state(move || nsh_core::AccessibilityState {
+                                        selected,
+                                        ..Default::default()
+                                    })
                                     .on_press(move || target.set(Some(id)))
                                     .child(avatar::chat(b, &s.store, c, 34., bg))
                                     .child(
-                                        text(c.title.clone())
+                                        view()
                                             .flex_1()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate(),
+                                            .min_w(px(0.))
+                                            .child(
+                                                text(c.title.clone())
+                                                    .text_size(px(14.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate(),
+                                            )
+                                            .child(note(recipient_detail(c)).truncate()),
                                     )
                                     .child(when(
                                         move || selected,
@@ -188,18 +239,38 @@ pub fn forward(b: Bridge) -> View {
             )
             .flex_1()
             .element_ref(&list_ref)
-            .estimated_item_size(px(52.))
+            .estimated_item_size(px(56.))
             .empty(note("没有匹配的会话").py_4().self_center()),
         )
+        .child(dynamic(move || {
+            let id = recipient.get()?;
+            b.read(D::CHAT_LIST, |s| {
+                let c = s.store.chat(id)?;
+                Some(
+                    row()
+                        .test_id(&format!("recipient-{id}"))
+                        .child(icon_sized(Icon::Forward, 16., ACCENT))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    scroll()
+                                        .max_h(px(56.))
+                                        .child(heading(&c.title).text_size(px(14.))),
+                                )
+                                .child(note(recipient_detail(c))),
+                        ),
+                )
+            })
+        }))
         .child(
             row()
                 .flex_wrap()
                 .justify_end()
                 .child(cancel(b))
                 .child(dynamic(move || {
-                    let id = target.get()?;
-                    let title =
-                        b.read(D::CHAT_LIST, |s| s.store.chat(id).map(|c| c.title.clone()))?;
+                    let id = recipient.get()?;
                     if b.read(D::OVERLAY, |s| s.batch_checking()) {
                         return None;
                     }
@@ -208,17 +279,12 @@ pub fn forward(b: Bridge) -> View {
                             .gap_1()
                             .flex_wrap()
                             .child(
-                                button("转发并前往", move || {
-                                    b.dispatch(Cmd::ForwardAndOpen(id))
-                                })
-                                .test_id("forward-open"),
+                                button("转发并前往", move || confirm(id, true))
+                                    .test_id("forward-open"),
                             )
                             .child(
-                                btn_primary(format!("确认转发至 {title}"), move || {
-                                    b.dispatch(Cmd::ConfirmForwardTo(id));
-                                })
-                                .max_w(px(240.))
-                                .test_id("forward-confirm"),
+                                btn_primary("确认转发", move || confirm(id, false))
+                                    .test_id("forward-confirm"),
                             ),
                     )
                 })),
@@ -236,7 +302,7 @@ pub fn delete(b: Bridge) -> View {
                 if !s.batch_checking() {
                     if s.can_toggle_revoke() {
                         body = body.child(
-                            chip("为所有人删除", s.delete_revoke, move || {
+                            toggle_switch("为所有人删除", s.delete_revoke, move || {
                                 b.dispatch(Cmd::ToggleDeleteRevoke)
                             })
                             .test_id("revoke"),

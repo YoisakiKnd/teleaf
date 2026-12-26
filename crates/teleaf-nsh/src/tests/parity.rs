@@ -221,8 +221,16 @@ fn daily_multiselect_uses_whole_bubbles_and_forward_destination() -> Result<(), 
         a.wait_for("已选 2")?;
         assert!(!a.shows("viewer"));
         a.press("batch-forward")?;
-        a.wait_for("全部可转发 · 确认转发")?;
+        a.wait_for("全部可转发")?;
+        assert!(!a.shows("forward-confirm") && !a.shows("forward-open"));
+        click(a, "target-3")?;
+        a.wait_for("recipient-3")?;
+        assert!(a.screen().selected("target-3")?);
         click(a, "target-2")?;
+        a.wait_for("id:recipient-2 >> @xiaolin_demo")?;
+        assert!(a.screen().selected("target-2")?);
+        assert!(!a.screen().selected("target-3")? && !a.shows("recipient-3"));
+        a.wait_for("forward-confirm")?;
         click(a, "forward-open")?;
         gone(a, "batch")?;
         a.wait_for("all-pins")
@@ -295,11 +303,16 @@ fn multi_select_preflight_forward_and_delete() -> Result<(), String> {
         click(a, "select-5")?;
         a.wait_for("已选 2")?;
         a.press("batch-forward")?;
-        a.wait_for("全部可转发 · 确认转发")?;
+        a.wait_for("全部可转发")?;
         a.type_text("forward-query", "小林")?;
         a.press("作为副本")?;
         a.press("移除说明")?;
+        assert!(!a.shows("forward-confirm") && !a.shows("forward-open"));
         click(a, "target-2")?;
+        a.wait_for("id:recipient-2 >> @xiaolin_demo")?;
+        assert!(a.screen().selected("target-2")?);
+        assert_checked(a, "forward-copy", Checked::True)?;
+        assert_checked(a, "forward-strip", Checked::True)?;
         click(a, "forward-confirm")?;
         gone(a, "batch")?;
         a.wait_for("bubble-5")?;
@@ -308,11 +321,14 @@ fn multi_select_preflight_forward_and_delete() -> Result<(), String> {
         click(a, "select-4")?;
         a.press("batch-delete")?;
         a.wait_for("0 条仅为自己删除 · 0 条无法删除将跳过")?;
+        assert_checked(a, "revoke", Checked::True)?;
         click(a, "revoke")?;
         a.wait_for("为所有人删除")?;
+        assert_checked(a, "revoke", Checked::False)?;
         a.press("取消")?;
         a.wait_for("已选 2")?;
         a.press("batch-delete")?;
+        a.wait_for("0 条仅为自己删除 · 0 条无法删除将跳过")?;
         click(a, "确认删除")?;
         gone(a, "message-4")?;
         gone(a, "message-5")?;
@@ -352,14 +368,14 @@ fn topic_and_discussion_drafts_survive_navigation_without_leaking_into_parent() 
         a.type_text("composer", "主会话草稿")?;
         click(a, "话题")?;
         click(a, "topic-11")?;
-        a.wait_for("# 设计评审")?;
+        a.wait_for("id:active-topic-11 >> 设计评审")?;
         a.type_text("composer", "评审回复")?;
         a.press("退出话题")?;
         a.wait_for("message-5")?;
         assert_eq!(a.screen().input_text("composer")?, Some("主会话草稿"));
         click(a, "话题")?;
         click(a, "topic-11")?;
-        a.wait_for("# 设计评审")?;
+        a.wait_for("id:active-topic-11 >> 设计评审")?;
         assert_eq!(a.screen().input_text("composer")?, Some("评审回复"));
         a.press("chat-2")?;
         click(a, "comments-1")?;
@@ -381,7 +397,7 @@ fn forum_and_bot_and_comments_round_trip() -> Result<(), String> {
         a.press("chat-3")?;
         click(a, "话题")?;
         click(a, "topic-11")?;
-        a.wait_for("# 设计评审")?;
+        a.wait_for("id:active-topic-11 >> 设计评审")?;
         a.wait_for("message-3")?;
         gone(a, "message-5")?;
         a.press("退出话题")?;
@@ -408,14 +424,15 @@ fn forum_and_bot_and_comments_round_trip() -> Result<(), String> {
 fn settings_storage_and_proxy_lifecycle() -> Result<(), String> {
     demo(900., |a| {
         a.press_key("mod+,")?;
-        click(a, "深色")?;
-        a.wait_for("✓ 深色")?;
+        click(a, "theme-dark")?;
+        assert_checked(a, "theme-dark", Checked::True)?;
         a.press("storage")?;
         a.wait_for("缓存 · 0 B")?;
         a.press("parallel-downloads-6")?;
-        a.wait_for("✓ 6 个")?;
+        assert_pressed(a, "parallel-downloads-6", Checked::True)?;
         a.press("parallel-downloads-1")?;
-        a.wait_for("✓ 1 个")?;
+        assert_pressed(a, "parallel-downloads-1", Checked::True)?;
+        assert_pressed(a, "parallel-downloads-6", Checked::False)?;
         let downloads = tempfile::tempdir().unwrap();
         a.on_pick_paths(vec![downloads.path().to_owned()])?;
         a.press("pick-downloads")?;
@@ -430,9 +447,11 @@ fn settings_storage_and_proxy_lifecycle() -> Result<(), String> {
         a.press("optimize")?;
         a.press("proxy-open")?;
         click(a, "ProxyPing-1")?;
-        a.wait_for("未启用 · 42 ms")?;
+        a.wait_for("id:proxy-1 >> 42 ms")?;
+        assert_checked(a, "ProxyToggle-1", Checked::False)?;
         a.press("ProxyToggle-1")?;
-        a.wait_for("停用")?;
+        a.wait_for("id:proxy-1 >> 已启用")?;
+        assert_checked(a, "ProxyToggle-1", Checked::True)?;
         a.press("添加代理")?;
         a.press("MTProto")?;
         a.press("保存并启用")?;
@@ -441,9 +460,14 @@ fn settings_storage_and_proxy_lifecycle() -> Result<(), String> {
         a.clear("proxy-field-1")?;
         a.type_text("proxy-field-1", "8080")?;
         a.press("保存并启用")?;
-        a.wait_for("HTTP 127.0.0.1:8080")?;
+        a.wait_for("id:proxy-2 >> HTTP")?;
+        a.wait_for("id:proxy-2 >> 127.0.0.1:8080")?;
+        a.wait_for("id:proxy-2 >> 已启用")?;
+        assert_checked(a, "ProxyToggle-2", Checked::True)?;
         a.press("全部停用")?;
-        gone(a, "停用")?;
+        gone(a, "已启用")?;
+        assert_checked(a, "ProxyToggle-1", Checked::False)?;
+        assert_checked(a, "ProxyToggle-2", Checked::False)?;
         a.press("ProxyDelete-2")?;
         gone(a, "proxy-2")?;
         a.press("添加代理")?;
@@ -556,6 +580,62 @@ fn daily_picker_hover_animates_only_visible_tile_without_remounting_poster() -> 
 }
 
 #[test]
+fn sticker_pack_renders_builtin_posters_without_static_thumbnails() -> Result<(), String> {
+    let tgs = teleaf_core::animation::tgs_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let webm = dir.path().join("cache.dat");
+    std::fs::write(
+        &webm,
+        include_bytes!("../../../teleaf-core/src/animation/alpha.webm"),
+    )
+    .unwrap();
+    demo_at(1000., 800., |a| {
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        a.press("emoji")?;
+        a.press("id:picker >> 贴纸")?;
+        click(a, "演示贴纸包")?;
+        a.wait_for("tile-100")?;
+        click(a, "查看贴纸包")?;
+        a.wait_for("pack-pixels-100")?;
+        let animated = |id, format: &str, path: &std::path::Path| json!({"format":{"@type":format},"emoji":"🔴","sticker":{"id":id,"size":512,"local":{"path":path,"is_downloading_completed":true}}});
+        a.send_host_event("fixture",json!({"@type":"stickerSet","id":"1001","stickers":[animated(830,"stickerFormatTgs",&tgs.path),animated(831,"stickerFormatWebm",&webm)]}))?;
+        a.wait_for("pack-pixels-830")?;
+        a.wait_for("pack-pixels-831")?;
+        a.hover("pack-sticker-1")?;
+        a.wait_for("tile-animation-831")?;
+        a.press_key("escape")?;
+        gone(a, "sticker-pack")?;
+        gone(a, "tile-animation-831")
+    })
+}
+
+#[test]
+fn sticker_pack_from_message_shows_uninstalled_grid_not_emoji_actions() -> Result<(), String> {
+    demo_at(1000., 850., |a| {
+        a.press("chat-1")?;
+        a.wait_for("message-5")?;
+        a.send_host_event("fixture",json!({"@type":"updateNewMessage","message":{"chat_id":1,"id":746,"content":{"@type":"messageSticker","sticker":{"set_id":"490","width":256,"height":256,"emoji":"😊","sticker":{"id":970},"format":{"@type":"stickerFormatWebp"}}}}}))?;
+        a.wait_for("bubble-746")?;
+        a.right_click("bubble-746")?;
+        click(a, "menu-StickerPack")?;
+        a.wait_for("pack-pixels-100")?;
+        a.wait_for("添加贴纸包")?;
+        assert!(!a.shows("choice-0") && !a.shows("pack-pixels-141"));
+        a.scroll("pack-grid", px(1200.))?;
+        a.wait_for("pack-pixels-141")?;
+        gone(a, "pack-pixels-100")?;
+        click(a, "pack-sticker-41")?;
+        a.wait_for("pack-zoom-141")?;
+        assert!(!a.shows("pack-toggle"));
+        click(a, "pack-back")?;
+        click(a, "pack-toggle")?;
+        gone(a, "sticker-pack")?;
+        gone(a, "pack-pixels-141")
+    })
+}
+
+#[test]
 fn sticker_pack_search_queue_and_expanded_reactions() -> Result<(), String> {
     demo(960., |a| {
         a.press("chat-1")?;
@@ -563,7 +643,8 @@ fn sticker_pack_search_queue_and_expanded_reactions() -> Result<(), String> {
         a.right_click("bubble-5")?;
         click(a, "menu-React")?;
         click(a, "🔥")?;
-        a.wait_for("🔥 1 ✓")?;
+        a.wait_for("id:reaction-5-0 >> 🔥 1")?;
+        assert_pressed(a, "reaction-5-0", Checked::True)?;
         a.press("emoji")?;
         a.press("id:picker >> 贴纸")?;
         a.wait_for("tile-100")?;
@@ -582,7 +663,12 @@ fn sticker_pack_search_queue_and_expanded_reactions() -> Result<(), String> {
         a.wait_for("sticker-0")?;
         a.press("演示贴纸包")?;
         click(a, "查看贴纸包")?;
-        click(a, "[卸载贴纸包] · 已安装")?;
+        a.wait_for("pack-pixels-100")?;
+        gone(a, "choice-1")?;
+        click(a, "pack-sticker-2")?;
+        click(a, "pack-expanded")?;
+        gone(a, "pack-expanded")?;
+        click(a, "移除贴纸包")?;
         click(a, "attach")?;
         click(a, "queue")?;
         click(a, "enter-path")?;
@@ -592,7 +678,7 @@ fn sticker_pack_search_queue_and_expanded_reactions() -> Result<(), String> {
         a.wait_for("nsh.json")?;
         a.press("照片压缩")?;
         a.press("剧透")?;
-        a.wait_for("✓ 剧透")?;
+        assert_pressed(a, "label:剧透", Checked::True)?;
         a.press("原文件")?;
         a.type_text("caption", "你好")?;
         a.press("remove-0")?;
@@ -634,7 +720,9 @@ fn polls_and_instant_view() -> Result<(), String> {
         a.send_host_event("fixture",message(110,json!({"@type":"messagePoll","poll":{"id":"72","question":{"text":"Pick two"},"type":{"@type":"pollTypeRegular","allow_multiple_answers":true},"options":[{"text":"First"},{"text":"Second"}]}})))?;
         click(a, "vote-110-0")?;
         a.press("vote-110-1")?;
-        a.wait_for("● Second")?;
+        a.wait_for("id:vote-110-1 >> Second")?;
+        assert_checked(a, "vote-110-0", Checked::True)?;
+        assert_checked(a, "vote-110-1", Checked::True)?;
         a.press("提交选择")?;
         gone(a, "choice")?;
         a.send_host_event("fixture",message(111,json!({"@type":"messagePoll","poll":{"id":"73","question":"Quiz","type":{"@type":"pollTypeQuiz","correct_option_id":1,"explanation":"Quiz feedback"},"options":[{"text":"No","is_chosen":true},{"text":"Yes"}]}})))?;
@@ -1246,6 +1334,16 @@ fn rich_blocks_spoilers_and_composer_preview() -> Result<(), String> {
         app.wait_for("rust")?;
         app.wait_for("let n = 1;")?;
         assert!(!app.shows("不可见原文"));
+        click(app, "bubble-106")?;
+        app.press_key("shift+v")?;
+        app.wait_for("已选 1")?;
+        app.press_key("space")?;
+        app.wait_for("已选 0")?;
+        assert!(snapshot(app)?.contains("selected=Some(106) multi=0"));
+        assert!(!app.shows("不可见原文"));
+        app.press_key("escape")?;
+        gone(app, "batch")?;
+        assert!(!app.shows("不可见原文"));
         click(app, "expand-quote-106-1")?;
         app.wait_for("收起引用")?;
         click(app, "expand-quote-106-1")?;
@@ -1433,6 +1531,7 @@ fn forward_modal_keyboard_nav_and_empty_state_and_startup_error_retry() -> Resul
         app.wait_for("forward-confirm")?;
         app.type_text("forward-query", "不存在的会话名称xyz")?;
         app.wait_for("没有匹配的会话")?;
+        assert!(!app.shows("forward-confirm") && !app.shows("forward-open"));
         app.press_key("escape")?;
         gone(app, "forward")?;
         Ok(())

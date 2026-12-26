@@ -12,7 +12,11 @@ pub fn login(b: Bridge) -> AnyElement {
                     .as_ref()
                     .map(|form| (form.recovering, form.new_login)),
                 a.input_label(),
-                a.is_password(),
+                a.is_password()
+                    || matches!(
+                        a.state.as_str(),
+                        "authorizationStateWaitCode" | "authorizationStateWaitEmailCode"
+                    ),
                 a.can_go_back(),
                 a.request_qr().is_some(),
             )
@@ -66,7 +70,13 @@ pub fn login(b: Bridge) -> AnyElement {
                             .font_weight(FontWeight::BOLD),
                     )
                     .child(
-                        text(move || b.read(D::AUTH, |s| s.auth.detail.clone()))
+                        text(move || b.read(D::AUTH, |s| {
+                            if s.auth.confirmation_link.is_some() {
+                                "使用已登录 Telegram 的设备扫描二维码，或复制登录链接。".into()
+                            } else {
+                                s.auth.detail.clone()
+                            }
+                        }))
                             .text_size(px(13.5))
                             .text_color(MUTED),
                     )
@@ -90,6 +100,8 @@ pub fn login(b: Bridge) -> AnyElement {
                                         .test_id(&format!("setup-{i}"))
                                         .max_length(4096)
                                         .masked(i != 0)
+                                        .auto_fill(nsh_core::AutoFill::Off)
+                                        .auto_capitalize(AutoCapitalize::None)
                                         .auto_correct(false)
                                         .auto_focus(if recovering { i == 2 } else { i == 0 })
                                         .value(move || {
@@ -121,6 +133,7 @@ pub fn login(b: Bridge) -> AnyElement {
                                     .test_id("auth-input")
                                     .max_length(4096)
                                     .masked(masked)
+                                    .auto_capitalize(AutoCapitalize::None)
                                     .auto_correct(false)
                                     .auto_focus(true)
                                     .value(move || b.read(D::AUTH, |s| s.auth.input_text().to_owned()))
@@ -158,10 +171,10 @@ pub fn login(b: Bridge) -> AnyElement {
                     .child(
                         text(move || {
                             b.read(D::AUTH | D::CONNECTION, |s| {
-                                if s.auth.message.is_empty() {
-                                    s.status.clone()
-                                } else {
-                                    s.auth.message.clone()
+                                match s.auth.message.as_str() {
+                                    "" => s.status.clone(),
+                                    "API 配置不正确，按 F3 重新填写。" => "API 配置不正确，请在“API 设置”中重新填写。".into(),
+                                    msg => msg.to_owned(),
                                 }
                             })
                         })
@@ -218,25 +231,19 @@ fn qr_code(link: &str) -> View {
     let link_text = link.to_owned();
     result
         .child(note("打开手机 Telegram → 设置 → 设备 → 扫描二维码"))
-        .child(
-            row()
-                .w_full()
-                .justify_center()
-                .child(note(link).flex_1().truncate())
-                .child(dynamic(move || {
-                    let link_text = link_text.clone();
-                    button(
-                        if copied.get() {
-                            "已复制"
-                        } else {
-                            "复制链接"
-                        },
-                        move || {
-                            drop(set_clipboard_text(link_text.clone()));
-                            copied.set(true);
-                        },
-                    )
-                    .test_id("qr-copy-link")
-                })),
-        )
+        .child(row().w_full().justify_center().child(dynamic(move || {
+            let link_text = link_text.clone();
+            button(
+                if copied.get() {
+                    "已复制"
+                } else {
+                    "复制链接"
+                },
+                move || {
+                    drop(set_clipboard_text(link_text.clone()));
+                    copied.set(true);
+                },
+            )
+            .test_id("qr-copy-link")
+        })))
 }

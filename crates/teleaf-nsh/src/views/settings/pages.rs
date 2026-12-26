@@ -1,4 +1,5 @@
 use super::*;
+use nsh_core::{AccessibilityState, Checked};
 
 pub(super) fn detail(b: Bridge, opts: Options, page: Page, wide: bool) -> View {
     let mut pane = view().flex_1().min_w(px(0.)).test_id("settings-detail");
@@ -156,12 +157,14 @@ fn message_size(b: Bridge, scale: MessageScale) -> View {
         .child(
             view()
                 .w(px(60.))
-                .h(px(32.))
+                .h(px(40.))
                 .items_center()
                 .justify_center()
                 .rounded_lg()
                 .bg(FIELD)
+                .role(AccessibilityRole::Button)
                 .label("恢复默认字号")
+                .hover(|s| s.bg(SURFACE_HOVER))
                 .on_press(move || change(100))
                 .test_id("text-reset")
                 .child(
@@ -214,49 +217,57 @@ fn appearance(b: Bridge, opts: Options) -> View {
                 )
                 .child(icon_sized(Icon::Read, 15., BUBBLE_OUT_META)),
         );
-    let modes = row().p_1().gap_1().children(
-        [
-            (Appearance::System, "跟随系统", "system"),
-            (Appearance::Light, "浅色", "light"),
-            (Appearance::Dark, "深色", "dark"),
-        ]
-        .map(|(mode, label, key)| {
-            let selected = move || opts.theme.get() == mode;
-            view()
-                .flex_1()
-                .h(px(40.))
-                .rounded_xl()
-                .items_center()
-                .justify_center()
-                .role(AccessibilityRole::Button)
-                .label(label)
-                .test_id(&format!("theme-{key}"))
-                .bg(move || if selected() { ACTIVE } else { PANEL })
-                .hover(|s| s.bg(SURFACE_HOVER))
-                .on_press(move || {
-                    opts.theme.set(mode);
-                    save(
-                        b,
-                        Preferences {
-                            native_theme: Some(key.into()),
-                            ..Default::default()
-                        },
-                    );
-                })
-                .child(
-                    text(move || {
-                        if selected() {
-                            format!("✓ {label}")
+    let modes = row()
+        .p_1()
+        .gap_1()
+        .role(AccessibilityRole::Radiogroup)
+        .label("界面主题")
+        .children(
+            [
+                (Appearance::System, "跟随系统", "system"),
+                (Appearance::Light, "浅色", "light"),
+                (Appearance::Dark, "深色", "dark"),
+            ]
+            .map(|(mode, label, key)| {
+                let selected = move || opts.theme.get() == mode;
+                row()
+                    .flex_1()
+                    .gap_1()
+                    .min_h(px(44.))
+                    .rounded_xl()
+                    .justify_center()
+                    .role(AccessibilityRole::Radio)
+                    .accessibility_state(move || AccessibilityState {
+                        checked: Some(if selected() {
+                            Checked::True
                         } else {
-                            label.into()
-                        }
+                            Checked::False
+                        }),
+                        ..Default::default()
                     })
-                    .text_color(move || if selected() { ACCENT } else { MUTED })
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM),
-                )
-        }),
-    );
+                    .label(label)
+                    .test_id(&format!("theme-{key}"))
+                    .bg(move || if selected() { ACTIVE } else { PANEL })
+                    .hover(|s| s.bg(SURFACE_HOVER))
+                    .on_press(move || {
+                        opts.theme.set(mode);
+                        save(
+                            b,
+                            Preferences {
+                                native_theme: Some(key.into()),
+                                ..Default::default()
+                            },
+                        );
+                    })
+                    .child(when(selected, || icon_sized(Icon::Check, 15., ACCENT)))
+                    .child(
+                        text(label)
+                            .text_color(move || if selected() { ACCENT } else { MUTED })
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+            }),
+        );
     let mut body = view().child(preview).child(group(
         "界面主题",
         view()
@@ -312,8 +323,8 @@ fn appearance(b: Bridge, opts: Options) -> View {
 
 fn notifications(b: Bridge) -> View {
     view().child(dynamic(move || {
-        let (enabled, hidden) = b.read(D::SETTINGS, |s| {
-            (s.notifications.enabled, s.notifications.hide_body)
+        let (enabled, hidden, demo) = b.read(D::SETTINGS, |s| {
+            (s.notifications.enabled, s.notifications.hide_body, s.demo)
         });
         view()
             .gap_4()
@@ -347,7 +358,7 @@ fn notifications(b: Bridge) -> View {
                         "notify-switch",
                         enabled,
                         move || {
-                            if !enabled {
+                            if !enabled && !demo {
                                 drop(request_notification_permission());
                             }
                             b.action(Action::ToggleNotifications);
@@ -434,12 +445,14 @@ fn storage(b: Bridge) -> View {
         .child(note("清理后，查看照片和文件时可能需要重新下载。"))
         .child(dynamic(move || {
             let current = b.read(D::SETTINGS, |s| s.parallel_downloads);
-            let mut options = row().gap_2().px_4().py_2().flex_wrap();
+            let mut options = row().gap_2().px_3().py_2();
             for n in [1, 3, 6] {
                 options = options.child(
                     chip(&format!("{n} 个"), current == n, move || {
                         b.dispatch(Cmd::SetParallelDownloads(n))
                     })
+                    .flex_1()
+                    .px_1()
                     .test_id(&format!("parallel-downloads-{n}")),
                 );
             }

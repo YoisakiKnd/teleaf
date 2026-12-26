@@ -312,7 +312,13 @@ pub fn dialog(b: Bridge, opts: Options, nav: Navigation) -> Dialog {
                                 .get()
                                 .or_else(|| {
                                     b.read(D::NOTICE, |s| {
-                                        s.notice.as_ref().filter(|_| s.notice_error).cloned()
+                                        let msg = s.notice.as_deref().filter(|_| s.notice_error)?;
+                                        if s.proxy.status.as_deref() == Some(msg) {
+                                            // The open proxy panel already shows this error.
+                                            (!proxy).then(|| proxy::status_text(msg).to_owned())
+                                        } else {
+                                            Some(msg.to_owned())
+                                        }
                                     })
                                 })
                                 .map(|msg| note(msg).text_color(DANGER).px_4().py_2())

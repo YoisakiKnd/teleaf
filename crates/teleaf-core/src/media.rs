@@ -22,6 +22,7 @@ pub struct View {
     pub y: u16,
     pub inline: bool,
     pub preview: bool,
+    pub sticker_poster: bool,
 }
 impl Default for View {
     fn default() -> Self {
@@ -32,6 +33,7 @@ impl Default for View {
             y: 500,
             inline: false,
             preview: false,
+            sticker_poster: false,
         }
     }
 }
@@ -186,6 +188,18 @@ impl DecodedCache {
             let metadata = fs::metadata(&job.path).map_err(|error| error.to_string())?;
             if metadata.len() > 32 * 1024 * 1024 {
                 return Err("图片文件超过预览限制（32 MiB），请用外部程序打开".into());
+            }
+            if job.key.3.sticker_poster {
+                let image = crate::animation::sticker_poster(&job.path)?;
+                reserve_decoded(decoded, image.as_raw().len());
+                decoded.push_back(DecodedImage {
+                    file_id: job.key.0,
+                    path: job.path.clone(),
+                    image: image.into(),
+                    cropped_view: Some(job.key.3),
+                    preview: true,
+                });
+                return Ok(decoded.back().expect("sticker poster"));
             }
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(64 * 1024 * 1024);

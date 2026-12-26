@@ -110,12 +110,15 @@ fn media_result(
     };
     let title = if let Some(meta) = &m.info.extras().media_meta
         && !meta.file_name.is_empty()
+        && !m.info.extras().media_spoiler
+        && !m.info.extras().self_destructing
     {
         meta.file_name.clone()
-    } else if let Some((_, base)) = timeline::clean_body(m) {
-        m.snippet(base, 80)
     } else {
-        m.snippet(0, 80)
+        let (kind, snippet) = timeline::result_preview(m, 80);
+        snippet
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| kind.unwrap_or("消息").into())
     };
     let sub = m
         .info

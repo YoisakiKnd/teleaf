@@ -277,10 +277,17 @@ fn selection(b: Bridge, paths: &[std::path::PathBuf]) -> View {
                     .text_color(ACCENT),
             );
     }
+    // Mode can change without changing the selection. Keep decoded thumbnails
+    // mounted; only the per-photo delivery hint depends on the current mode.
+    let photos = computed(move || {
+        b.read(D::OVERLAY, |s| {
+            s.attachments.as_ref().is_some_and(|p| p.photos)
+        })
+    });
     let mut list = view().gap_1();
     for (i, path) in paths.iter().enumerate() {
         let large = paths.len() == 1 && picture(path);
-        let (name, meta) = b.read(D::default(), |s| {
+        let (name, (meta, delivery)) = b.read(D::default(), |s| {
             let p = s.attachments.as_ref();
             let clipboard = p.is_some_and(|p| {
                 p.clipboard_images
@@ -298,12 +305,19 @@ fn selection(b: Bridge, paths: &[std::path::PathBuf]) -> View {
             let meta = p
                 .and_then(|p| p.file_info.get(path))
                 .map(|info| {
-                    let size = display_size(info.file_size);
-                    if let Some(desc) = &info.photo_summary {
-                        desc.split(" → ").next().unwrap_or(desc).to_owned()
-                    } else {
-                        size
+                    if let Some((details, mode)) = info
+                        .photo_summary
+                        .as_deref()
+                        .and_then(|s| s.split_once(" → "))
+                    {
+                        // GIF is sent as an animation, not converted to JPEG.
+                        let still = picture(path)
+                            && !path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"));
+                        return (details.to_owned(), still.then(|| mode.to_owned()));
                     }
+                    (display_size(info.file_size), None)
                 })
                 .unwrap_or_default();
             (name, meta)
@@ -327,7 +341,24 @@ fn selection(b: Bridge, paths: &[std::path::PathBuf]) -> View {
                             .font_weight(FontWeight::MEDIUM)
                             .truncate(),
                     )
-                    .child(note(meta).truncate()),
+                    .child(
+                        row()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(note(meta))
+                            .child(delivery.map(|mode| {
+                                when(
+                                    move || photos.get(),
+                                    move || {
+                                        note(mode.clone())
+                                            .text_color(ACCENT)
+                                            .bg(ACTIVE)
+                                            .rounded_md()
+                                            .px_1()
+                                    },
+                                )
+                            })),
+                    ),
             )
             .child(
                 icon_btn(Icon::Trash, "移除", move || {
@@ -359,7 +390,18 @@ fn options(b: Bridge) -> View {
             tabs = tabs.child(
                 button(label, move || b.action(action))
                     .disabled(busy)
-                    .bg(if active { PANEL } else { FIELD }),
+                    .role(AccessibilityRole::Button)
+                    .label(label)
+                    .accessibility_state(move || nsh_core::AccessibilityState {
+                        disabled: busy,
+                        pressed: Some(if active {
+                            nsh_core::Checked::True
+                        } else {
+                            nsh_core::Checked::False
+                        }),
+                        ..Default::default()
+                    })
+                    .bg(if active { ACTIVE } else { FIELD }),
             );
         }
         bar = bar.child(tabs);
@@ -468,11 +510,15 @@ pub fn panel(b: Bridge) -> View {
         )
         .child(dynamic(move || {
             b.read(D::OVERLAY, |s| {
-                s.attachments
-                    .as_ref()?
-                    .error
-                    .as_ref()
-                    .map(|e| note(e).text_color(DANGER))
+                s.attachments.as_ref()?.error.as_deref().map(|e| {
+                    note(match e {
+                        "GIF 请单独发送，音频请单独成组，或按 F5 使用原文件模式" => {
+                            "GIF 请单独发送，音频请单独成组，或切换到“原文件”。"
+                        }
+                        _ => e,
+                    })
+                    .text_color(DANGER)
+                })
             })
         }))
         .child(options(b))

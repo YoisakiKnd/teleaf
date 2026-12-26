@@ -7,6 +7,9 @@ enum Width {
     Wide,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DockedPicker(pub(super) Memo<bool>);
+
 pub fn shell(b: Bridge) -> AnyElement {
     let options = settings::Options::load(b);
     let marked = signal(false);
@@ -265,6 +268,9 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
                 Some(_) => true,
             }
     });
+    provide_context(DockedPicker(computed(move || {
+        picker_width.get() > 0. && !modal_dialog_open.get() && !chats_open.get() && !selection.get()
+    })));
     let back = move || {
         if video_open.get_untracked() {
             video_player.0.set(None);
@@ -524,7 +530,26 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
             on_key("shift+b", move |_| b.action(Action::InlineButtons));
             on_key("g", move |_| b.dispatch(Cmd::LoadOlderHistory));
             on_key("shift+g", move |_| b.dispatch(Cmd::ScrollToBottom));
-            on_key("space", move |_| b.action(Action::ToggleSpoiler));
+            if !drawer.get() && !list_only.get() {
+                on_key("space", move |_| {
+                    if !selection.get_untracked() {
+                        b.action(Action::ToggleSpoiler);
+                        return;
+                    }
+                    let Some((id, last)) = b.read(D::default(), |s| {
+                        let id = s.selected_message?;
+                        Some((id, s.multi_select.as_slice() == [id]))
+                    }) else {
+                        return;
+                    };
+                    // Keep keyboard selection active at zero, so the next Space
+                    // reselects the message instead of exposing a spoiler.
+                    if last {
+                        selecting.set(true);
+                    }
+                    b.dispatch(Cmd::ToggleSelection(id));
+                });
+            }
         }
         if !modal_dialog_open.get() {
             on_key_with("escape", always(), move |_| {

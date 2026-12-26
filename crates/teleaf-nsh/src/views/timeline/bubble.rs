@@ -1,6 +1,6 @@
 use super::*;
 use super::{media::card, poll::poll, rich::rich_text};
-use teleaf_core::store::{ChatPeer, Detail};
+use teleaf_core::store::{ChatPeer, Detail, InlineButtonKind};
 
 fn joins(a: &Message, b: &Message) -> bool {
     a.outgoing == b.outgoing
@@ -394,12 +394,17 @@ pub(super) fn message(
 
     if let Some(origin) = &data.forward {
         let linked = extras.forward_target.is_some();
-        let mut header = view().px(px(text_pad)).child(
-            note(format!("转发自 {origin}{}", if linked { " ↗" } else { "" })).text_color(ACCENT),
+        let mut header = row().gap_1().px(px(text_pad)).child(
+            note(format!("转发自 {origin}"))
+                .flex_shrink(1.)
+                .text_color(ACCENT),
         );
         if linked && !selecting {
             header = header
                 .test_id(&format!("forward-origin-{id}"))
+                .role(AccessibilityRole::Link)
+                .accessibility_description("查看原消息")
+                .child(icon_sized(Icon::External, 13., ACCENT))
                 .on_press(move || b.dispatch(Cmd::OpenForwardOrigin(id)));
         }
         bubble = bubble.child(header);
@@ -673,9 +678,13 @@ pub(super) fn message(
             if lp.has_instant_view() {
                 let url = lp.url.clone();
                 link = link.child(
-                    btn_primary("⚡ 即时阅读", move || {
+                    btn_primary("即时阅读", move || {
                         b.dispatch(Cmd::OpenInstantView(url.clone()))
                     })
+                    .role(AccessibilityRole::Button)
+                    .flex_row_reverse()
+                    .gap_1()
+                    .child(icon_sized(Icon::File, 16., ON_BRAND))
                     .mt_1(),
                 );
             }
@@ -684,17 +693,18 @@ pub(super) fn message(
     }
 
     if let Some(p) = m.poll() {
-        bubble = bubble.child(poll(b, id, p));
+        bubble = bubble.child(poll(b, id, p, selecting));
     }
     if data.show_thread {
-        let mut btn = button(
-            format!("💬 {} 条评论", m.info.reply_count),
-            move || {
-                if !selecting {
-                    b.dispatch(Cmd::OpenCommentThread(id))
-                }
-            },
-        )
+        let mut btn = button(format!("{} 条评论", m.info.reply_count), move || {
+            if !selecting {
+                b.dispatch(Cmd::OpenCommentThread(id))
+            }
+        })
+        .role(AccessibilityRole::Button)
+        .flex_row_reverse()
+        .gap_1()
+        .child(icon_sized(Icon::Reply, 16., ACCENT))
         .test_id(&format!("comments-{id}"));
         if selecting {
             btn = btn.pointer_events(PointerEvents::None);
@@ -716,26 +726,31 @@ pub(super) fn message(
     if !extras.reactions.is_empty() {
         bubble = bubble.child(row().px(px(text_pad)).flex_wrap().gap_1().children(
             extras.reactions.iter().enumerate().map(|(index, r)| {
-                let emoji = &r.emoji;
-                let title = format!("{} {}{}", emoji, r.count, if r.chosen { " ✓" } else { "" });
-                let mut pill = view()
+                let mut pill = row()
+                    .gap_1()
                     .px_2()
                     .py(px(3.))
                     .rounded_full()
                     .bg(if r.chosen { BRAND } else { FIELD })
+                    .test_id(&format!("reaction-{id}-{index}"))
                     .child(
-                        text(title)
+                        text(format!("{} {}", r.emoji, r.count))
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if r.chosen { ON_BRAND } else { INK }),
-                    );
+                    )
+                    .child(r.chosen.then(|| icon_sized(Icon::Check, 13., ON_BRAND)));
                 if !selecting {
-                    pill = pill.hover(|s| s.opacity(0.85)).on_press(move || {
-                        b.dispatch(Cmd::ToggleMessageReaction {
-                            message_id: id,
-                            index,
-                        })
-                    });
+                    pill = pill
+                        .role(AccessibilityRole::Button)
+                        .accessibility_state(toggle_state(r.chosen))
+                        .hover(|s| s.opacity(0.85))
+                        .on_press(move || {
+                            b.dispatch(Cmd::ToggleMessageReaction {
+                                message_id: id,
+                                index,
+                            })
+                        });
                 }
                 pill
             }),
@@ -757,7 +772,7 @@ pub(super) fn message(
         meta_parts.push(format!("{} 次浏览", extras.view_count));
     }
     if extras.forward_count > 0 {
-        meta_parts.push(format!("↗ {}", extras.forward_count));
+        meta_parts.push(format!("{} 次转发", extras.forward_count));
     }
     if m.info.pinned {
         meta_parts.push("已置顶".into());
@@ -865,19 +880,27 @@ pub(super) fn message(
             extras.inline_keyboard.iter().enumerate().map(|(r, keys)| {
                 row()
                     .gap_1()
+                    .flex_wrap()
                     .children(keys.iter().enumerate().map(|(col, key)| {
-                        view()
+                        let (glyph, action) = inline_action(&key.kind);
+                        row()
                             .flex_1()
+                            .min_w(px(100.))
+                            .min_h(px(if touch { 44. } else { 34. }))
+                            .gap_1()
                             .py_2()
-                            .px_3()
+                            .px_2()
                             .rounded_xl()
                             .bg(PANEL)
                             .border_1()
                             .border_color(DIVIDER)
                             .shadow_2xs()
-                            .items_center()
                             .justify_center()
                             .hover(|s| s.bg(SURFACE_HOVER))
+                            .active(|s| s.bg(ACTIVE))
+                            .role(AccessibilityRole::Button)
+                            .accessibility_description(action)
+                            .tooltip(note(action).bg(PANEL).p_1().rounded_md())
                             .test_id(&format!("inline-{id}-{r}-{col}"))
                             .on_press(move || {
                                 b.dispatch(Cmd::TriggerInlineButton {
@@ -886,12 +909,14 @@ pub(super) fn message(
                                     col,
                                 })
                             })
+                            .child(icon_sized(glyph, 15., ACCENT))
                             .child(
                                 text(key.text.clone())
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ACCENT)
-                                    .truncate(),
+                                    .min_w(px(0.))
+                                    .flex_shrink(1.),
                             )
                     }))
             }),
@@ -945,22 +970,11 @@ pub(super) fn message(
                         })
                 },
                 move || {
-                    view()
-                        .w(px(32.))
-                        .h(px(32.))
-                        .rounded_full()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(ACTIVE))
-                        .tooltip(note("复读到当前会话").bg(PANEL).p_1().rounded_md())
-                        .test_id(&format!("repeat-{id}"))
-                        .on_press(move || b.dispatch(Cmd::RepeatMessage(id)))
-                        .child(
-                            text("+1")
-                                .text_color(ACCENT)
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
+                    icon_btn(Icon::Repeat, "复读到当前会话", move || {
+                        b.dispatch(Cmd::RepeatMessage(id))
+                    })
+                    .label("复读到当前会话")
+                    .test_id(&format!("repeat-{id}"))
                 },
             ))
             .child(
@@ -1007,6 +1021,18 @@ pub(super) fn message(
     }
 
     Some(outer.child(line.child(column)))
+}
+
+fn inline_action(kind: &InlineButtonKind) -> (Icon, &'static str) {
+    match kind {
+        InlineButtonKind::CopyText(_) => (Icon::Copy, "复制文本"),
+        InlineButtonKind::WebApp(_) => (Icon::External, "打开网页应用"),
+        InlineButtonKind::LoginUrl(_) => (Icon::User, "打开登录链接"),
+        InlineButtonKind::SwitchInline(_) => (Icon::Search, "切换到机器人搜索"),
+        InlineButtonKind::Url(_) => (Icon::Link, "打开链接"),
+        InlineButtonKind::Callback(_) => (Icon::Reply, "发送给机器人"),
+        InlineButtonKind::Other => (Icon::Help, "暂不支持此按钮类型"),
+    }
 }
 
 fn check(b: Bridge, data: &RowContent, id: i64) -> View {

@@ -134,6 +134,11 @@ impl CoreState {
     }
     pub fn prompt(&mut self, kind: Dialog, title: String) {
         self.close_overlays();
+        if matches!(kind, Dialog::Pack { .. }) {
+            self.sticker_panel.preview_visible = false;
+            self.sticker_panel.search_focus = false;
+            self.sticker_cursor = 0;
+        }
         self.choice = Some(Choice {
             kind,
             chat: self.store.active_chat,
@@ -170,6 +175,7 @@ impl CoreState {
         let chat = c.chat.unwrap_or_default();
         let request = match (&mut c.kind, pick) {
             (Dialog::Pack { set, installed, .. }, Pick::ToggleSet) => {
+                self.preview_generation = self.preview_generation.wrapping_add(1);
                 json!({"@type":"changeStickerSet","set_id":set.to_string(),"is_installed":!*installed,"is_archived":false,"@extra":"refresh-packs"})
             }
             (Dialog::Pack { .. }, Pick::Preview) => {

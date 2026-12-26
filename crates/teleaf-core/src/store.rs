@@ -3655,7 +3655,7 @@ fn parse_sticker(value: &Value) -> Option<Sticker> {
         (
             MediaKind::Sticker,
             static_thumbnail(value)
-                .filter(|thumb| integer(thumb.get("id")) > 0)
+                .filter(|thumb| integer(thumb.get("id")) > 0 && local_path(file).is_none())
                 .unwrap_or(file),
             None,
         )

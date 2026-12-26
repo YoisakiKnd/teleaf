@@ -819,6 +819,17 @@ fn contents(b: Bridge) -> View {
                 } else {
                     b.media(|e| e.animation_hint())
                 };
+                // The toolbar is also available without a physical keyboard.
+                // Keep decode errors visible, but don't suggest desktop keys on touch.
+                let hint = if nsh_core::element::os().is_desktop() {
+                    hint
+                } else {
+                    match hint {
+                        "Space 暂停" => "播放中",
+                        "Space 继续" => "已暂停",
+                        _ => hint.strip_suffix(" · o 用系统程序打开").unwrap_or(hint),
+                    }
+                };
                 note(hint).self_center().text_color(DIM)
             })
         }))

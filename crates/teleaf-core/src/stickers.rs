@@ -30,8 +30,20 @@ pub struct Panel {
     pub requested_sets: std::collections::HashSet<i64>,
 }
 impl CoreState {
+    pub fn sticker_pack(&self) -> Option<(i64, bool)> {
+        match self.choice.as_ref()?.kind {
+            crate::operations::Dialog::Pack { set, installed, .. } => Some((set, installed)),
+            _ => None,
+        }
+    }
+    pub(crate) fn sticker_grid_open(&self) -> bool {
+        self.sticker_picker || self.sticker_pack().is_some()
+    }
     pub fn sticker_items(&self) -> &[Sticker] {
-        match self.sticker_panel.tab {
+        let tab = self
+            .sticker_pack()
+            .map_or(self.sticker_panel.tab, |(id, _)| Tab::Set(id));
+        match tab {
             Tab::Recent => &self.store.recent_stickers,
             Tab::Favorites => &self.store.favorite_stickers,
             Tab::Gifs => &self.store.saved_animations,
@@ -49,7 +61,7 @@ impl CoreState {
         let panel = &self.sticker_panel;
         let row = self.sticker_cursor / panel.columns.max(1);
         if !self.window_focused
-            || !self.sticker_picker
+            || !self.sticker_grid_open()
             || !panel.preview_visible
             || panel.search_focus
             || self.preview_message.is_some()
@@ -242,7 +254,7 @@ pub fn key(app: &mut CoreState, worker: &TdWorker, key: EditKey) {
         .min(app.sticker_items().len().saturating_sub(1));
 }
 pub fn download_visible(app: &mut CoreState, worker: &TdWorker) {
-    if !app.sticker_picker || !app.sticker_panel.preview_visible {
+    if !app.sticker_grid_open() || !app.sticker_panel.preview_visible || !app.window_focused {
         return;
     }
     let start = app.sticker_panel.top * app.sticker_panel.columns.max(1);
@@ -252,10 +264,23 @@ pub fn download_visible(app: &mut CoreState, worker: &TdWorker) {
         .iter()
         .skip(start)
         .take(count)
-        .filter(|s| s.preview.path.is_none() && s.preview.file_id > 0)
-        .map(|s| s.preview.file_id)
+        .filter_map(|s| {
+            let preview = &s.preview;
+            if preview.file_id > 0 {
+                return preview.path.is_none().then_some(preview.file_id);
+            }
+            // A few vector/video packs have no static poster. Only fetch
+            // small built-in formats for the native grid, never arbitrary GIFs.
+            let detail = preview.detail.as_ref()?;
+            (app.sticker_pack().is_some()
+                && detail.builtin_animation
+                && detail.file_id > 0
+                && detail.path.is_none()
+                && (1..=1024 * 1024).contains(&detail.size))
+            .then_some(detail.file_id)
+        })
         .collect();
-    // Only download the full animation for the single currently selected tile.
+    // Outside the posterless pack fallback, only fetch the selected detail.
     if let Some(detail) = app.visible_sticker_animation()
         && detail.path.is_none()
         && detail.file_id > 0
@@ -326,6 +351,10 @@ pub fn pack_response(app: &mut CoreState, v: &Value) -> Option<(Option<Value>, b
         app.notice = Some("无法加载贴纸包".into());
         return Some((None, true));
     }
+    // pack_response consumes this update before the normal store handler.
+    // Keep real sticker files in the same bounded cache used by the picker,
+    // so subsequent updateFile events also reach uninstalled sets.
+    app.store.apply(v);
     let stickers = v["stickers"]
         .as_array()
         .map(Vec::as_slice)
@@ -407,6 +436,51 @@ mod tests {
     fn sticker(id: i32) -> Value {
         json!({"sticker":{"id":id,"local":{"is_downloading_completed":false}},"emoji":"😊","width":128,"height":128,"format":{"@type":"stickerFormatWebp"}})
     }
+    #[test]
+    fn pack_preview_downloads_only_visible_thumbnails_and_stops_on_close() {
+        let mut app = crate::fixture();
+        let (worker, rx) = TdWorker::test_pair();
+        let chat = app.store.active_chat.unwrap();
+        app.sticker_panel.preview_request = Some(("preview-pack:1".into(), chat, 55));
+        let stickers = (1..=42)
+            .map(|id| {
+                json!({"emoji":"😊","format":{"@type":"stickerFormatTgs"},
+            "sticker":{"id":100+id,"size":12345},"thumbnail":{"file":{"id":id}}})
+            })
+            .collect::<Vec<_>>();
+        let response = json!({"@type":"stickerSet","id":"55","title":"Cats","@extra":"preview-pack:1","stickers":stickers});
+        app.apply(TdEvent::Update(response));
+        assert_eq!(app.sticker_pack(), Some((55, false)));
+        assert_eq!(app.sticker_items().len(), 42);
+        assert!(!app.sticker_picker);
+        download_visible(&mut app, &worker);
+        assert!(rx.try_recv().is_err());
+        app.sticker_panel.preview_visible = true;
+        app.sticker_panel.top = 8;
+        app.sticker_panel.columns = 5;
+        app.sticker_panel.rows = 1;
+        download_visible(&mut app, &worker);
+        for id in [41, 42] {
+            let TdCommand::Request(req) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(req["@type"], "downloadFile");
+            assert_eq!(req["file_id"], id);
+        }
+        assert!(rx.try_recv().is_err());
+        app.apply(TdEvent::Update(json!({"@type":"updateFile","file":{"id":42,"local":{"path":"/cached/42.webp","is_downloading_completed":true}}})));
+        assert_eq!(
+            app.sticker_items()[41].preview.path.as_deref(),
+            Some("/cached/42.webp")
+        );
+        let epoch = app.preview_generation;
+        app.close_overlays();
+        assert_ne!(epoch, app.preview_generation);
+        app.sticker_panel.top = 0;
+        download_visible(&mut app, &worker);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn packs_load_lazily_and_grid_downloads_only_visible_items() {
         let mut app = crate::fixture();

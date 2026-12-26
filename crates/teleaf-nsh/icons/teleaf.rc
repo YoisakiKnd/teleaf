@@ -1,0 +1,2 @@
+// NSH loads resource 1 for its window class and taskbar icon.
+1 ICON "icons/teleaf.ico"

@@ -218,7 +218,7 @@ with tempfile.TemporaryDirectory() as folder:
 
                 replacements = dict(current_platform=lambda: platform, install=install_fixture,
                                     macos_dependencies=lambda _: None, linux_dependencies=lambda _: None,
-                                    windows_crt=lambda *_: None)
+                                    windows_crt=lambda *_: None, verify_windows_icon=lambda *_: None)
                 with patch.multiple(release, **replacements), patch.object(release.subprocess, 'run') as run:
                     archive = release.package(binary, platform, version, folder, native=True)
                 self.assertTrue(archive.name.startswith(f'teleaf-nsh-preview-{version}-{platform}.'))
@@ -241,7 +241,17 @@ with tempfile.TemporaryDirectory() as folder:
                     info = plistlib.loads((contents / 'Info.plist').read_bytes())
                     self.assertEqual(info['CFBundleIdentifier'], metadata['id'])
                     self.assertEqual(info['CFBundleExecutable'], 'teleaf-nsh')
+                    icon = contents / 'Resources' / info['CFBundleIconFile']
+                    self.assertEqual(icon.read_bytes(), (ROOT / 'crates/teleaf-nsh/icons/Teleaf.icns').read_bytes())
+                    self.assertEqual(icon.read_bytes()[:4], b'icns')
                     bindir = contents / 'MacOS'
+                elif platform.startswith('linux-'):
+                    app_id = metadata['id']
+                    desktop = unpacked / 'share/applications' / f'{app_id}.desktop'
+                    self.assertIn(f'Icon={app_id}\n', desktop.read_text(encoding='utf-8'))
+                    self.assertIn(f'StartupWMClass={app_id}\n', desktop.read_text(encoding='utf-8'))
+                    icon = unpacked / 'share/icons/hicolor/scalable/apps' / f'{app_id}.svg'
+                    self.assertEqual(icon.read_bytes(), (ROOT / 'crates/teleaf-nsh/icons/teleaf.svg').read_bytes())
                 program = 'teleaf-nsh.exe' if platform.startswith('windows-') else 'teleaf-nsh'
                 self.assertEqual((bindir / program).read_bytes(), b'GUI')
                 self.assertEqual((bindir / 'tdlib' / library).read_bytes(), b'runtime')

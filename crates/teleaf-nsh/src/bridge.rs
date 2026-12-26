@@ -129,6 +129,9 @@ impl CoreBridge {
             && matches!(
                 cmd,
                 Command::OpenStickers
+                    | Command::InspectStickerSet
+                    | Command::ExecuteMenu(Action::StickerPack)
+                    | Command::PerformAction(Action::StickerPack)
                     | Command::SelectStickerTab(_)
                     | Command::SelectChat(_)
                     | Command::OpenMediaPreview(_)

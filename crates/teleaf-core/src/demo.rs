@@ -580,7 +580,10 @@ pub(crate) fn serve_events(events: EventSender, commands: Receiver<TdCommand>) {
                 json!({"@type":"stickerSets","@extra":extra,"sets":[{"id":"1001","title":"演示贴纸包"},{"id":"1002","title":"问候"}]})
             }
             "getStickerSet" => {
-                json!({"@type":"stickerSet","@extra":extra,"id":request["set_id"],"stickers":demo_stickers(&path,30)})
+                let preview = extra
+                    .as_str()
+                    .is_some_and(|tag| tag.starts_with("preview-pack:"));
+                json!({"@type":"stickerSet","@extra":extra,"id":request["set_id"],"title":"演示贴纸包","is_installed":!preview,"stickers":demo_stickers(&path,if preview {42} else {30})})
             }
             "downloadFile" => {
                 let id = request["file_id"].as_i64().unwrap_or(42);

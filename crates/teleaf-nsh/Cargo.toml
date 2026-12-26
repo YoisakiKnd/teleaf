@@ -1,6 +1,6 @@
 [package]
 name = "teleaf-nsh"
-version = "0.5.0-rc.2"
+version = "0.5.0-rc.3"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -44,6 +44,9 @@ teleaf-core = { path = "../teleaf-core", default-features = false, features = ["
 
 [target.'cfg(target_os = "android")'.dependencies]
 nsh-platform-android = { version = "0.10.1", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+find-msvc-tools = "0.1.18"
 
 [dev-dependencies]
 teleaf-core = { path = "../teleaf-core", default-features = false, features = ["test-support"] }

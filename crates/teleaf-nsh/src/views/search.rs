@@ -1,5 +1,5 @@
 use super::*;
-use teleaf_core::{parity::MediaFilter, store::MediaKind};
+use teleaf_core::parity::MediaFilter;
 
 pub fn close(b: Bridge, searching: Signal<Option<i64>>) {
     batch(|| {
@@ -261,24 +261,7 @@ pub fn toolbar(b: Bridge, searching: Signal<Option<i64>>) -> View {
                                             .stamp
                                             .map(|st| format!("{} {}", st.date(), st.time()))
                                             .unwrap_or_default();
-                                        let kind_tag = m.media.as_ref().map(|med| match med.kind {
-                                            MediaKind::Photo => "图片",
-                                            MediaKind::Sticker => "贴纸",
-                                            MediaKind::Animation => "GIF",
-                                            MediaKind::Voice => "语音",
-                                            MediaKind::Video => "视频",
-                                            MediaKind::Document => "文件",
-                                        });
-                                        let snippet =
-                                            if let Some((_, base)) = timeline::clean_body(m) {
-                                                m.snippet(base, 180)
-                                            } else if let Some(meta) = &m.info.extras().media_meta
-                                                && !meta.file_name.is_empty()
-                                            {
-                                                meta.file_name.clone()
-                                            } else {
-                                                m.snippet(0, 180)
-                                            };
+                                        let (kind_tag, snippet) = timeline::result_preview(m, 180);
                                         let mut top = row().gap_2().child(
                                             text(author.clone())
                                                 .text_size(px(13.))
@@ -336,9 +319,13 @@ pub fn toolbar(b: Bridge, searching: Signal<Option<i64>>) -> View {
                                                         .gap(px(2.))
                                                         .child(top)
                                                         .child(
-                                                            text(snippet)
-                                                                .text_size(px(13.))
-                                                                .truncate(),
+                                                            snippet.filter(|s| !s.is_empty()).map(
+                                                                |s| {
+                                                                    text(s)
+                                                                        .text_size(px(13.))
+                                                                        .truncate()
+                                                                },
+                                                            ),
                                                         ),
                                                 ),
                                         )

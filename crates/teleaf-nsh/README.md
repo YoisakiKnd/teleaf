@@ -14,6 +14,12 @@ display, database or login. For example:
 ./Teleaf.app/Contents/MacOS/teleaf-nsh --demo  # macOS
 ```
 
+The Windows application icon is embedded in the EXE, and the macOS icon is
+part of the app bundle. On Linux, to add Teleaf to your application menu,
+put the extracted directory on your desktop session's PATH and copy the
+contents of the bundled `share/` into `~/.local/share/`. The launcher and
+scalable icon use the GTK application ID `com.yoisakiknd.teleaf`.
+
 Tagged release archives include Teleaf's Telegram application credentials.
 Manual preview builds and local builds without credentials require your own
 API ID and hash for a new login. To keep a test login separate from

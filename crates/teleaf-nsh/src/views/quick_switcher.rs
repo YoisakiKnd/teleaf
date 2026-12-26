@@ -75,11 +75,30 @@ pub(super) fn submit_selected(b: Bridge, in_chat: Signal<bool>, index: Signal<us
             return None;
         }
         let i = index.get_untracked().min(entries.len() - 1);
-        Some((entries[i].0, s.global_hit_key(i)))
+        let hit = if s.global_message_mode() {
+            // Global rows use result indices (including zero), not chat IDs.
+            Some(s.global_hit_key(i)?)
+        } else {
+            None
+        };
+        Some((entries[i].0, hit))
     });
     if let Some((id, hit)) = target {
         open_hit(b, in_chat, id, hit);
     }
+}
+
+fn result_detail(username: &str, excerpt: &str) -> View {
+    let mut detail = row().gap_1();
+    if !username.is_empty() {
+        detail = detail.child(
+            note(format!("@{}", username.trim_start_matches('@')))
+                .text_color(ACCENT)
+                .max_w(percentage(if excerpt.is_empty() { 1. } else { 0.55 }))
+                .truncate(),
+        );
+    }
+    detail.child(note(excerpt).text_size(px(12.5)).flex_1().truncate())
 }
 
 pub(super) fn results_body(
@@ -140,13 +159,25 @@ pub(super) fn results_body(
                                 .child(note(if is_global {
                                     "输入关键词搜索全部聊天记录"
                                 } else {
-                                    "尝试会话名称、@用户名或按 Tab 搜消息"
+                                    "尝试会话名称、@用户名或切换到全局消息"
                                 }));
                         }
                         let count = entries.len();
                         let mut body = view().gap_1();
                         for (i, (id, title, preview, remote)) in entries.into_iter().enumerate() {
-                            let hit = s.global_hit_key(i);
+                            let hit = if is_global {
+                                let Some(key) = s.global_hit_key(i) else {
+                                    continue;
+                                };
+                                Some(key)
+                            } else {
+                                None
+                            };
+                            let title = if !is_global && id == 0 {
+                                "收藏夹".into()
+                            } else {
+                                title
+                            };
                             let chat_id = hit.map_or(id, |(c, _)| c);
                             let key = hit.map_or_else(
                                 || format!("quick-{id}"),
@@ -175,7 +206,7 @@ pub(super) fn results_body(
                                         .rounded_full()
                                         .bg(SURFACE_ELEVATED),
                                 );
-                            } else if let Some(c) = chat {
+                            } else if !is_global && let Some(c) = chat {
                                 if let Some(stamp) = c.last_stamp {
                                     let today = teleaf_core::calendar::local(
                                         teleaf_core::store::unix_now(),
@@ -186,7 +217,7 @@ pub(super) fn results_body(
                                             .text_color(MUTED),
                                     );
                                 }
-                                if c.unread > 0 && !is_global {
+                                if c.unread > 0 {
                                     top_row = top_row.child(
                                         view()
                                             .min_w(px(19.))
@@ -209,19 +240,33 @@ pub(super) fn results_body(
                                     );
                                 }
                             }
+                            // Message hits have their own masked excerpt and no timestamp.
+                            let detail = if is_global || id == 0 {
+                                result_detail("", &preview)
+                            } else if let Some(c) = chat {
+                                result_detail(&c.username, &c.preview)
+                            } else {
+                                let username = s
+                                    .store
+                                    .global_chat_results
+                                    .iter()
+                                    .find(|c| c.id == id)
+                                    .map_or("", |c| c.username.as_str());
+                                result_detail(username, &preview)
+                            };
+                            let selected = move || index.get().min(count - 1) == i;
                             body = body.child(
                                 row()
                                     .h(px(58.))
                                     .flex_none()
                                     .px_2()
                                     .gap_3()
-                                    .bg(move || {
-                                        if index.get().min(count - 1) == i {
-                                            ACTIVE
-                                        } else {
-                                            PANEL
-                                        }
+                                    .role(AccessibilityRole::Button)
+                                    .accessibility_state(move || nsh_core::AccessibilityState {
+                                        selected: selected(),
+                                        ..Default::default()
                                     })
+                                    .bg(move || if selected() { ACTIVE } else { PANEL })
                                     .hover(|s| s.bg(SURFACE_HOVER))
                                     .rounded_xl()
                                     .test_id(&key)
@@ -233,7 +278,7 @@ pub(super) fn results_body(
                                             .min_w(px(0.))
                                             .gap(px(2.))
                                             .child(top_row)
-                                            .child(note(preview).text_size(px(12.5)).truncate()),
+                                            .child(detail),
                                     ),
                             );
                         }

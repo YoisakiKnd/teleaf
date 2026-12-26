@@ -655,6 +655,31 @@ pub fn has_ffmpeg() -> bool {
     false
 }
 
+/// One small still for a sticker without a TDLib thumbnail. The existing
+/// image worker calls this; no player, streaming queue or external process.
+pub(crate) fn sticker_poster(path: &str) -> Result<RgbaImage, &'static str> {
+    const ERROR: &str = "无法生成贴纸预览";
+    let target = Target {
+        file: 0,
+        path: path.into(),
+        bounds: (160, 160),
+        budget: 2 * 160 * 160 * 4,
+        max_frames: 1,
+    };
+    let mut file = BufReader::new(File::open(path).map_err(|_| ERROR)?);
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).map_err(|_| ERROR)?;
+    file.rewind().map_err(|_| ERROR)?;
+    let cancel = AtomicBool::new(false);
+    let mut frames = match magic {
+        [0x1f, 0x8b, 8, _] => tgs::decode(&target, &cancel, file, None)?,
+        [0x1a, 0x45, 0xdf, 0xa3] => webm::decode(&target, &cancel, file, None)?,
+        _ => return Err(ERROR),
+    };
+    let pixels = Arc::unwrap_or_clone(frames.frames.pop().ok_or(ERROR)?.rgba);
+    RgbaImage::from_raw(frames.size.0, frames.size.1, pixels).ok_or(ERROR)
+}
+
 #[cfg(test)]
 fn decode(target: &Target, cancel: &AtomicBool) -> Result<Frames, DecodeStop> {
     decode_for_player(VideoBackend::Native, target, cancel, None)

@@ -2,8 +2,10 @@ use super::*;
 use teleaf_core::{
     CoreState,
     instant_view::{Kind, State},
-    store::LinkItem,
+    store::{InlineButton, InlineButtonKind, LinkItem},
 };
+
+mod choices;
 
 pub fn dismiss(b: Bridge, open: Layer) {
     let next = b.read(D::default(), |s| {
@@ -33,7 +35,12 @@ fn card(
     close: impl Fn() + Copy + 'static,
 ) -> Dialog {
     let full = layer == Some(Layer::InstantView);
-    let compact = layer == Some(Layer::DeleteConfirm);
+    let (title, compact) = if layer == Some(Layer::Choice) {
+        b.read(D::default(), choices::header)
+            .unwrap_or((title, false))
+    } else {
+        (title, layer == Some(Layer::DeleteConfirm))
+    };
     let sending = layer == Some(Layer::Attachments);
     let max_width = if compact {
         420.
@@ -100,11 +107,7 @@ fn card(
                                 .get()
                                 .or_else(|| {
                                     b.read(D::NOTICE, |s| {
-                                        if s.notice_error {
-                                            s.notice.clone()
-                                        } else {
-                                            None
-                                        }
+                                        if s.notice_error { notice_text(s) } else { None }
                                     })
                                 })
                                 .map(|msg| {
@@ -128,13 +131,25 @@ pub fn dialog(b: Bridge, open: Layer, in_chat: Signal<bool>) -> Dialog {
         Layer::DeleteConfirm => ("删除消息", modals::delete(b)),
         Layer::InstantView => ("即时阅读", reader(b)),
         Layer::Choice => {
+            // A delayed pack or invite can replace another choice on the same
+            // layer. Don't rebuild a virtualized grid for file progress or
+            // selection updates within the current prompt.
+            let route = computed(move || b.read(D::OVERLAY, choices::Route::current)).get();
             let title = b.read(D::default(), |s| {
                 s.choice
                     .as_ref()
                     .map(|c| c.title.clone())
-                    .unwrap_or_else(|| "选项".into())
+                    .unwrap_or_default()
             });
-            return card(b, &title, choice(b), Some(open), move || dismiss(b, open));
+            let panel = if let Some((set, installed)) = route.pack {
+                // A reused list with the same viewport won't emit an initial
+                // viewable-items event for the new pack's cells.
+                stickers::pack(b, set, installed).key(format!("pack-{set}-{}", route.generation))
+            } else {
+                provide_context(route);
+                choice(b).key(format!("choice-{}", route.generation))
+            };
+            return card(b, &title, panel, Some(open), move || route.dismiss(b));
         }
         Layer::LinkPicker => ("链接与提及", links(b)),
         Layer::InlinePicker => ("Bot 按钮", inline(b)),
@@ -330,47 +345,7 @@ fn choice(b: Bridge) -> View {
     view()
         .flex_1()
         .test_id("choice")
-        .child(scroll().flex_1().child(dynamic(move || {
-            b.read(D::OVERLAY | D::TIMELINE, |s| {
-                let c = s.choice.as_ref()?;
-                let mut body = view().gap_2();
-                if matches!(c.kind, teleaf_core::operations::Dialog::Poll { .. })
-                    && let Some(p) = s.selected_message()?.poll()
-                {
-                    body = body.child(note(p.label()));
-                    if p.is_quiz && (p.voted() || p.is_closed) {
-                        if let Some(i) = p.correct_option_id {
-                            body =
-                                body.child(note(format!("正确选项：{}", i + 1)).text_color(ACCENT));
-                        }
-                        if !p.explanation.is_empty() {
-                            body = body.child(text(p.explanation.clone()));
-                        }
-                    }
-                }
-                Some(
-                    body.children(c.labels(s, 256).into_iter().enumerate().map(|(i, label)| {
-                        row()
-                            .px_3()
-                            .min_h(px(42.))
-                            .rounded_xl()
-                            .bg(FIELD)
-                            .hover(|s| s.bg(SURFACE_HOVER))
-                            .test_id(&format!("choice-{i}"))
-                            .on_press(move || b.action(Action::Choose(i)))
-                            .child(
-                                text(label)
-                                    .flex_1()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(INK)
-                                    .truncate(),
-                            )
-                            .child(icon_sized(Icon::ChevronRight, 15., MUTED))
-                    })),
-                )
-            })
-        })))
+        .child(dynamic(move || choices::panel(b)))
 }
 fn links(b: Bridge) -> View {
     view()
@@ -378,6 +353,7 @@ fn links(b: Bridge) -> View {
         .test_id("links")
         .child(scroll().flex_1().child(dynamic(move || {
             b.read(D::OVERLAY, |s| {
+                let chat = s.store.active_chat;
                 Some(
                     view()
                         .gap_2()
@@ -395,6 +371,7 @@ fn links(b: Bridge) -> View {
                                     }
                                     LinkItem::Tag(tag) => (Icon::Search, "搜索标签", tag.as_str()),
                                 };
+                                let expected = item.clone();
                                 row()
                                     .px_3()
                                     .py_2()
@@ -403,7 +380,18 @@ fn links(b: Bridge) -> View {
                                     .bg(FIELD)
                                     .hover(|s| s.bg(SURFACE_HOVER))
                                     .test_id(&format!("link-{i}"))
-                                    .on_press(move || b.dispatch(Cmd::ChooseLink(i)))
+                                    .on_press(move || {
+                                        if b.read(D::default(), |s| {
+                                            s.active_overlay() == Some(Layer::LinkPicker)
+                                                && s.store.active_chat == chat
+                                                && s.link_picker
+                                                    .as_ref()
+                                                    .and_then(|p| p.items.get(i))
+                                                    == Some(&expected)
+                                        }) {
+                                            b.dispatch(Cmd::ChooseLink(i));
+                                        }
+                                    })
                                     .child(icon_sized(glyph, 18., ACCENT))
                                     .child(
                                         view()
@@ -413,8 +401,7 @@ fn links(b: Bridge) -> View {
                                             .child(
                                                 text(target.to_owned())
                                                     .text_size(px(13.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .truncate(),
+                                                    .font_weight(FontWeight::MEDIUM),
                                             )
                                             .child(note(kind)),
                                     )
@@ -427,26 +414,103 @@ fn links(b: Bridge) -> View {
 fn inline(b: Bridge) -> View {
     view()
         .flex_1()
+        .test_id("inline-picker")
         .child(scroll().flex_1().child(dynamic(move || {
-            b.read(D::OVERLAY | D::TIMELINE, |s| {
+            b.read(D::OVERLAY | D::TIMELINE | D::ACTIVE_CHAT, |s| {
+                let chat = s.store.active_chat;
                 let message_id = s.inline_picker.as_ref()?.message;
-                let m = s.active_messages().iter().find(|m| m.id == message_id)?;
+                let keyboard = keyboard(s, message_id);
+                if keyboard.is_empty() {
+                    return Some(view().child(note("这条消息的按钮已不可用")));
+                }
                 Some(
                     view()
-                        .gap_2()
-                        .children(m.inline_buttons().map(|(row, col, item)| {
-                            button(&item.text, move || {
-                                b.dispatch(Cmd::TriggerInlineButton {
-                                    message_id,
-                                    row,
-                                    col,
-                                })
-                            })
-                            .test_id(&format!("inline-{row}-{col}"))
+                        .gap_3()
+                        .children(keyboard.iter().enumerate().map(|(r, keys)| {
+                            row().flex_wrap().items_stretch().children(
+                                keys.iter().enumerate().map(|(col, item)| {
+                                    inline_key(b, chat, message_id, r, col, item)
+                                }),
+                            )
                         })),
                 )
             })
         })))
+}
+
+fn keyboard(s: &CoreState, message_id: i64) -> &[Vec<InlineButton>] {
+    s.active_messages()
+        .iter()
+        .find(|m| m.id == message_id)
+        .map(|m| m.info.extras().inline_keyboard.as_slice())
+        .unwrap_or_default()
+}
+
+fn inline_key(
+    b: Bridge,
+    chat: Option<i64>,
+    message_id: i64,
+    r: usize,
+    col: usize,
+    item: &InlineButton,
+) -> View {
+    use InlineButtonKind::*;
+    let valid = |url: &str| url.starts_with("https://") && teleaf_core::text::web_url(url);
+    let (glyph, kind, enabled) = match &item.kind {
+        CopyText(_) => (Icon::Copy, "复制文本", true),
+        Url(url) => (Icon::External, "打开链接", !url.is_empty()),
+        WebApp(url) => (Icon::External, "打开应用", valid(url)),
+        LoginUrl(url) => (Icon::External, "登录链接", valid(url)),
+        SwitchInline(_) => (Icon::Search, "内联查询", true),
+        Callback(_) => (Icon::Reply, "发送回调", true),
+        Other => (Icon::Alert, "暂不支持", false),
+    };
+    let expected = item.clone();
+    view()
+        .flex_1()
+        .min_w(px(126.))
+        .max_w(percentage(1.))
+        .min_h(px(52.))
+        .px_3()
+        .py_2()
+        .gap_1()
+        .rounded_xl()
+        .bg(FIELD)
+        .hover(|s| s.bg(SURFACE_HOVER))
+        .test_id(&format!("inline-{r}-{col}"))
+        .disabled(!enabled)
+        .disabled_style(|s| s.opacity(0.55))
+        .child(
+            text(item.text.clone())
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(
+            row()
+                .gap_1()
+                .child(icon_sized(glyph, 14., ACCENT))
+                .child(note(kind)),
+        )
+        .on_press(move || {
+            // A Bot can replace its markup while the picker is open.
+            if b.read(D::default(), |s| {
+                s.active_overlay() == Some(Layer::InlinePicker)
+                    && s.store.active_chat == chat
+                    && s.inline_picker
+                        .as_ref()
+                        .is_some_and(|p| p.message == message_id)
+                    && keyboard(s, message_id)
+                        .get(r)
+                        .and_then(|keys| keys.get(col))
+                        == Some(&expected)
+            }) {
+                b.dispatch(Cmd::TriggerInlineButton {
+                    message_id,
+                    row: r,
+                    col,
+                });
+            }
+        })
 }
 fn blocks(s: &CoreState) -> Option<&[teleaf_core::instant_view::Block]> {
     match &s.instant_view.as_ref()?.state {
@@ -568,6 +632,41 @@ fn reader(b: Bridge) -> View {
         )
 }
 
+fn notice_text(s: &CoreState) -> Option<String> {
+    let msg = s.notice.as_deref()?;
+    let text = if s.proxy.status.as_deref() == Some(msg) {
+        proxy::status_text(msg)
+    } else {
+        msg
+    };
+    Some(text.to_owned())
+}
+
+#[test]
+fn proxy_notice_matches_the_panel_without_rewriting_other_notices() {
+    let mut s = CoreState::new(
+        teleaf_core::auth::AuthFlow::empty(),
+        std::sync::Arc::new(crate::host::NativeHost::new(None).0),
+    );
+    for (raw, native) in [
+        ("代理测速超时，按 t 重试", "代理测速超时，请重新测速"),
+        (
+            "连接代理超时，按 F9 检查端口或切换直连",
+            "连接代理超时，请检查端口或切换直连",
+        ),
+        (
+            "已从环境变量 TG_PROXY 预填代理，按 Enter 保存并启用",
+            "已从环境变量 TG_PROXY 预填代理",
+        ),
+    ] {
+        s.notice = Some(raw.into());
+        s.proxy.status = None;
+        assert_eq!(notice_text(&s).as_deref(), Some(raw));
+        s.proxy.status = s.notice.clone();
+        assert_eq!(notice_text(&s).as_deref(), Some(native));
+    }
+}
+
 pub fn notices(b: Bridge) -> AnyElement {
     use nsh_base::{Anchor, ToastManager, ToastMotion, ToastOptions, toast, toast_stack};
     use std::time::{Duration, Instant};
@@ -578,7 +677,7 @@ pub fn notices(b: Bridge) -> AnyElement {
         b.error
             .get()
             .map(|s| (s, true))
-            .or_else(|| b.read(D::NOTICE, |s| Some((s.notice.clone()?, s.notice_error))))
+            .or_else(|| b.read(D::NOTICE, |s| Some((notice_text(s)?, s.notice_error))))
     });
     effect(move || {
         let Some(value) = notice.get() else {
