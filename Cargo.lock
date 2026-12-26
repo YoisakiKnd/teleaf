@@ -4469,7 +4469,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "teleaf"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "teleaf-core"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -4514,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "teleaf-nsh"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "arboard",
  "async-channel",

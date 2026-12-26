@@ -4,9 +4,9 @@
 
 支持鼠标、聊天文件夹、聊天内图片和贴纸预览，以及 macOS、Linux、Windows 桌面通知。仍在开发中，适合日常文字聊天和文件收发。
 
-[桌面公测版](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0-beta.2) · [终端稳定版](https://github.com/YoisakiKnd/teleaf/releases/latest) · [使用指南](docs/USAGE.md) · [终端配置](docs/CONFIGURATION.md) · [更新记录](CHANGELOG.md)
+[桌面候选版](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0-rc.2) · [终端稳定版](https://github.com/YoisakiKnd/teleaf/releases/latest) · [使用指南](docs/USAGE.md) · [终端配置](docs/CONFIGURATION.md) · [更新记录](CHANGELOG.md)
 
-## 原生桌面版 · Beta
+## 原生桌面版 · RC
 
 下载 `teleaf-nsh-preview-` 开头的压缩包，核对 `SHA256SUMS` 后完整解压。macOS 15+ 打开 `Teleaf.app`（临时签名，未经公证），Windows x64 运行 `teleaf-nsh.exe`，Linux 运行 `./teleaf-nsh`（GTK 4.14+）。桌面版支持自适应分栏、图片浏览、贴纸与 GIF、通知隐私和代理设置。详见[桌面版指南](crates/teleaf-nsh/README.md)。
 
