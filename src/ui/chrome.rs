@@ -170,11 +170,18 @@ pub(super) fn shortcut_hint(app: &App, width: u16) -> &'static str {
             "方向键选择按钮 · Enter 发送 · F8 收起键盘 · Esc 返回",
             "↑↓ 选择 · Enter 发送 · F8 收起",
         )
-    } else if !app.suggestions().is_empty() {
-        (
-            "↑↓ 选择补全 · Tab / Enter 插入 · Esc 关闭",
-            "↑↓ 选择 · Tab 插入 · Esc 关闭",
-        )
+    } else if let Some(popup) = app.composer_popup() {
+        if matches!(popup.mode, teleaf_core::completion::PopupMode::InlineBot(_)) {
+            (
+                "↑↓ 选择行内结果 · Enter 发送 · Esc 关闭",
+                "↑↓ 选择 · Enter 发送 · Esc",
+            )
+        } else {
+            (
+                "↑↓ 选择补全 · Tab / Enter 插入 · Esc 关闭",
+                "↑↓ 选择 · Tab 插入 · Esc 关闭",
+            )
+        }
     } else if app.input_mode != InputMode::Off && app.composer_focus {
         (
             "Enter 提交 · Shift+Enter/Ctrl+J 换行 · Tab 保留草稿 · Markdown · Esc 返回",
@@ -259,6 +266,14 @@ pub(super) fn header(frame: &mut Frame, app: &mut App, area: Rect) {
             palette().muted_style(),
         ),
     ];
+    if let Some(call) = &app.calls.active_call {
+        header_spans.push(Span::styled(
+            format!(" · [通话:{}]", call.peer_name),
+            Style::default()
+                .fg(palette().accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.proxy.active_summary().is_some() && area.width >= 60 {
         header_spans.push(Span::styled(
             " · [代理]",

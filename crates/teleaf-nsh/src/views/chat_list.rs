@@ -150,6 +150,12 @@ pub fn sidebar(
                         )),
                 )
                 .child(
+                    icon_btn(Icon::Plus, "通讯录 / 新建会话", move || {
+                        b.dispatch(Cmd::OpenContacts);
+                    })
+                    .test_id("contacts-open"),
+                )
+                .child(
                     icon_btn(Icon::Bookmark, "收藏夹", move || {
                         batch(|| {
                             b.action(Action::Saved);
@@ -314,41 +320,58 @@ fn folders(b: Bridge) -> impl IntoElement {
             strip.scroll_to(Point::new(px(x), px(0.)), false);
         }
     });
-    scroll()
-        .horizontal()
-        .element_ref(&strip)
-        .on_layout(move |r: &Bounds<Points>| viewport.set(r.size.width.0))
-        .test_id("folder-strip")
+    row()
         .h(px(38.))
         .flex_none()
         .border_b_1()
         .border_b_color(DIVIDER)
-        .child(dynamic(move || {
-            row()
-                .min_w(percentage(1.))
-                .px_1()
-                .gap_1()
-                .on_layout(move |r: &Bounds<Points>| content.set(r.size.width.0))
-                .children(tabs.get().into_iter().enumerate().map(
-                    |(i, (title, count, selected))| {
-                        let tab = folder_tab(title, count, selected, move || {
-                            b.dispatch(Cmd::SelectFolder(i))
-                        })
-                        .px(px(5.))
-                        .flex_grow(1.)
-                        .flex_shrink(0.)
-                        .items_center()
-                        .test_id(&format!("folder-{i}"));
-                        if selected {
-                            tab.on_layout(move |r: &Bounds<Points>| {
-                                center.set(r.origin.x.0 + r.size.width.0 / 2.)
-                            })
-                        } else {
-                            tab
-                        }
-                    },
-                ))
-        }))
+        .items_center()
+        .child(
+            scroll()
+                .horizontal()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .element_ref(&strip)
+                .on_layout(move |r: &Bounds<Points>| viewport.set(r.size.width.0))
+                .test_id("folder-strip")
+                .child(dynamic(move || {
+                    row()
+                        .min_w(percentage(1.))
+                        .px_1()
+                        .gap_1()
+                        .on_layout(move |r: &Bounds<Points>| content.set(r.size.width.0))
+                        .children(tabs.get().into_iter().enumerate().map(
+                            |(i, (title, count, selected))| {
+                                let tab = folder_tab(title, count, selected, move || {
+                                    b.dispatch(Cmd::SelectFolder(i))
+                                })
+                                .px(px(5.))
+                                .flex_grow(1.)
+                                .flex_shrink(0.)
+                                .items_center()
+                                .test_id(&format!("folder-{i}"));
+                                if selected {
+                                    tab.on_layout(move |r: &Bounds<Points>| {
+                                        center.set(r.origin.x.0 + r.size.width.0 / 2.)
+                                    })
+                                } else {
+                                    tab
+                                }
+                            },
+                        ))
+                })),
+        )
+        .child(
+            icon_btn(Icon::Edit, "管理聊天文件夹", move || {
+                b.action(Action::Folders)
+            })
+            .w(px(28.))
+            .h(px(28.))
+            .mr_1()
+            .flex_none()
+            .test_id("manage-folders"),
+        )
 }
 
 fn badge(label: String, muted: bool) -> View {

@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 mod bots;
-pub use bots::Keyboard;
+pub use bots::{BotCommand, Keyboard, MAX_BOT_COMMANDS, MenuWebApp, ReplyButton, ReplyButtonKind};
 mod rich;
 use rich::caption_start;
 pub use rich::{Detail, PollInfo};
@@ -104,7 +104,8 @@ pub struct Chat {
     pub keyboard: Option<Box<Keyboard>>,
     pub markup_id: i64,
     pub markup_requested: bool,
-    pub bot_commands: Vec<(String, String)>,
+    pub bot_commands: Vec<BotCommand>,
+    pub menu_web_app: Option<MenuWebApp>,
     pub is_marked_as_unread: bool,
     pub has_protected_content: bool,
     pub blocked: bool,
@@ -539,6 +540,8 @@ pub struct TextEntity {
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct MediaMeta {
     pub file_name: String,
+    pub title: String,
+    pub performer: String,
     pub size_bytes: u64,
     pub downloaded_bytes: u64,
     pub duration_secs: u32,
@@ -627,10 +630,9 @@ impl Message {
                     _ => 0,
                 })
                 .sum::<usize>()
-            + extras
-                .media_meta
-                .as_ref()
-                .map_or(0, |meta| meta.file_name.capacity())
+            + extras.media_meta.as_ref().map_or(0, |meta| {
+                meta.file_name.capacity() + meta.title.capacity() + meta.performer.capacity()
+            })
             + extras.link_preview.as_ref().map_or(0, |lp| {
                 lp.site_name.capacity()
                     + lp.title.capacity()
@@ -847,7 +849,7 @@ impl Sender {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
     Photo,
     Sticker,
@@ -855,6 +857,8 @@ pub enum MediaKind {
     Document,
     Video,
     Voice,
+    Audio,
+    VideoNote,
 }
 
 impl MediaKind {
@@ -863,7 +867,10 @@ impl MediaKind {
     }
 
     pub fn is_large_file(self) -> bool {
-        matches!(self, Self::Document | Self::Video | Self::Voice)
+        matches!(
+            self,
+            Self::Document | Self::Video | Self::Voice | Self::Audio | Self::VideoNote
+        )
     }
 }
 
@@ -889,7 +896,7 @@ impl MediaRef {
     pub fn timeline_id(&self) -> Option<i32> {
         match self.kind {
             MediaKind::Animation if self.file_id <= 0 => Some(self.detail_file().0),
-            MediaKind::Video if self.detail.is_some() => Some(self.file_id),
+            MediaKind::Video | MediaKind::VideoNote if self.detail.is_some() => Some(self.file_id),
             kind if kind.is_inline_image() => Some(self.file_id),
             _ => None,
         }
@@ -955,8 +962,16 @@ pub struct Store {
     requested_senders: HashSet<Sender>,
     custom_emojis: HashMap<i64, String>,
     emoji_thumbnails: HashMap<i64, AvatarFile>,
+    inline_thumbnails: HashMap<i32, AvatarFile>,
     recent_custom_emojis: VecDeque<i64>,
     requested_custom_emojis: HashSet<i64>,
+    pub me_user_id: Option<i64>,
+    pub me_first_name: String,
+    pub me_last_name: String,
+    pub me_phone_number: String,
+    pub me_username: String,
+    pub me_bio: String,
+    pub me_avatar: Option<AvatarFile>,
 }
 
 impl Store {
@@ -1006,7 +1021,36 @@ impl Store {
             .filter_map(|c| c.avatar.as_ref())
             .chain(self.sender_names.values().filter_map(|m| m.avatar.as_ref()))
             .chain(self.emoji_thumbnails.values())
+            .chain(self.inline_thumbnails.values())
+            .chain(self.me_avatar.iter())
             .find(|a| a.file_id == id)
+    }
+
+    pub fn set_inline_thumbnails(&mut self, files: impl IntoIterator<Item = AvatarFile>) {
+        self.inline_thumbnails.clear();
+        for file in files.into_iter().take(32) {
+            if file.file_id > 0 {
+                self.inline_thumbnails.insert(file.file_id, file);
+            }
+        }
+    }
+
+    pub fn clear_inline_thumbnails(&mut self) {
+        self.inline_thumbnails.clear();
+        self.inline_thumbnails.shrink_to_fit();
+    }
+
+    pub fn apply_me(&mut self, user: &Value) {
+        let Some(id) = user["id"].as_i64().filter(|id| *id > 0) else {
+            return;
+        };
+        self.me_user_id = Some(id);
+        self.me_first_name = bounded_text(user.get("first_name"), 64);
+        self.me_last_name = bounded_text(user.get("last_name"), 64);
+        self.me_phone_number = bounded_text(user.get("phone_number"), 32);
+        self.me_username = chat_username(user);
+        self.me_avatar = AvatarFile::parse(&user["profile_photo"]);
+        self.apply_user(user, id, true);
     }
     pub fn chat_lists(&self) -> Vec<(ChatList, String)> {
         let mut lists: Vec<_> = self
@@ -1261,9 +1305,22 @@ impl Store {
                     .is_some_and(|chat| !chat.title.is_empty())
             })
             .map(Sender::Chat);
+        let bot_senders: Vec<Sender> = self
+            .active_chat
+            .and_then(|id| self.chats.get(&id))
+            .map(|c| {
+                c.bot_commands
+                    .iter()
+                    .filter(|cmd| cmd.bot_user_id > 0)
+                    .map(|cmd| Sender::User(cmd.bot_user_id))
+                    .take(16)
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut requests = Vec::new();
         for sender in active
             .into_iter()
+            .chain(bot_senders)
             .chain(self.chat_actions.iter().map(|action| action.sender))
             .chain(
                 self.messages
@@ -1985,12 +2042,46 @@ impl Store {
                 }
             }
             "updateUserFullInfo" => {
+                let user_id = integer(update.get("user_id"));
+                if Some(user_id) == self.me_user_id {
+                    self.me_bio = bounded_text(update.pointer("/user_full_info/bio/text"), 512);
+                }
                 if let Some(chat) = self
                     .active_chat
                     .and_then(|id| self.chats.get_mut(&id))
-                    .filter(|c| c.peer == Some(ChatPeer::Private(integer(update.get("user_id")))))
+                    .filter(|c| c.peer == Some(ChatPeer::Private(user_id)))
                 {
-                    chat.cache_commands(&update["user_full_info"]);
+                    chat.cache_commands(&update["user_full_info"], user_id);
+                    return true;
+                }
+            }
+            "updateBasicGroupFullInfo" => {
+                let group_id = integer(update.get("basic_group_id"));
+                let mut changed = false;
+                for chat in self
+                    .chats
+                    .values_mut()
+                    .filter(|c| c.peer == Some(ChatPeer::BasicGroup(group_id)))
+                {
+                    chat.cache_group_commands(&update["basic_group_full_info"]);
+                    changed = true;
+                }
+                if changed {
+                    return true;
+                }
+            }
+            "updateSupergroupFullInfo" => {
+                let group_id = integer(update.get("supergroup_id"));
+                let mut changed = false;
+                for chat in self
+                    .chats
+                    .values_mut()
+                    .filter(|c| c.peer == Some(ChatPeer::Supergroup(group_id)))
+                {
+                    chat.cache_group_commands(&update["supergroup_full_info"]);
+                    changed = true;
+                }
+                if changed {
                     return true;
                 }
             }
@@ -2666,6 +2757,7 @@ impl Store {
                 markup_id: integer(value.get("reply_markup_message_id")),
                 markup_requested: false,
                 bot_commands: Vec::new(),
+                menu_web_app: None,
                 title: bounded_text(value.get("title"), 128),
                 unread: integer(value.get("unread_count")),
                 is_marked_as_unread: value["is_marked_as_unread"] == true,
@@ -2893,6 +2985,8 @@ impl Store {
                     .filter_map(|m| m.avatar.as_mut()),
             )
             .chain(self.emoji_thumbnails.values_mut())
+            .chain(self.inline_thumbnails.values_mut())
+            .chain(self.me_avatar.iter_mut())
         {
             if avatar.file_id == id && avatar.path != path {
                 avatar.path = path.clone();
@@ -3396,28 +3490,38 @@ pub(crate) fn parse_entities(content: Option<&Value>, full_text: &str) -> Vec<Te
 }
 
 fn parse_media_meta(content: &Value) -> Option<MediaMeta> {
-    let (file_name, file, duration_secs) = match kind(content) {
+    let (file_name, title, performer, file, duration_secs) = match kind(content) {
         "messageAudio" => (
             bounded_text(content.pointer("/audio/file_name"), 128),
+            bounded_text(content.pointer("/audio/title"), 64),
+            bounded_text(content.pointer("/audio/performer"), 64),
             content.pointer("/audio/audio")?,
             integer(content.pointer("/audio/duration")).max(0) as u32,
         ),
         "messageDocument" => (
             bounded_text(content.pointer("/document/file_name"), 128),
+            String::new(),
+            String::new(),
             content.pointer("/document/document")?,
             0u32,
         ),
         "messageVideoNote" => (
+            String::new(),
+            String::new(),
             String::new(),
             content.pointer("/video_note/video")?,
             integer(content.pointer("/video_note/duration")).max(0) as u32,
         ),
         "messageVideo" => (
             bounded_text(content.pointer("/video/file_name"), 128),
+            String::new(),
+            String::new(),
             content.pointer("/video/video")?,
             integer(content.pointer("/video/duration")).max(0) as u32,
         ),
         "messageVoiceNote" => (
+            String::new(),
+            String::new(),
             String::new(),
             content.pointer("/voice_note/voice")?,
             integer(content.pointer("/voice_note/duration")).max(0) as u32,
@@ -3429,6 +3533,8 @@ fn parse_media_meta(content: &Value) -> Option<MediaMeta> {
     let downloading = file.pointer("/local/is_downloading_active") == Some(&Value::Bool(true));
     Some(MediaMeta {
         file_name,
+        title,
+        performer,
         size_bytes,
         downloaded_bytes,
         duration_secs,
@@ -3601,10 +3707,10 @@ pub(crate) fn media_ref(content: &Value) -> Option<MediaRef> {
                 .and_then(static_thumbnail)
                 .unwrap_or(&no_thumbnail),
         ),
-        "messageAudio" => (MediaKind::Document, content.pointer("/audio/audio")?),
+        "messageAudio" => (MediaKind::Audio, content.pointer("/audio/audio")?),
         "messageDocument" => (MediaKind::Document, content.pointer("/document/document")?),
         "messageVideoNote" => (
-            MediaKind::Video,
+            MediaKind::VideoNote,
             static_thumbnail(&content["video_note"])
                 .filter(|f| integer(f.get("id")) > 0)
                 .unwrap_or(content.pointer("/video_note/video")?),

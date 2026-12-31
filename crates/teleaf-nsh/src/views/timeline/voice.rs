@@ -24,7 +24,13 @@ pub(super) fn install(b: Bridge, chat: i64, blocked: Memo<bool>) -> Voice {
         player: stored(None),
     };
     provide_context(voice);
-    let current = current_playback(b, chat, MediaKind::Voice, voice.selected, blocked);
+    let current = current_playback(
+        b,
+        chat,
+        &[MediaKind::Voice, MediaKind::Audio],
+        voice.selected,
+        blocked,
+    );
     effect(move || {
         let Some(source) = current.get() else {
             return;
@@ -73,7 +79,35 @@ pub(super) fn install(b: Bridge, chat: i64, blocked: Memo<bool>) -> Voice {
                         voice.position.set(position);
                     }
                     AudioEvent::Ended => {
-                        voice.selected.set(None);
+                        // Continuous music playback: auto-advance to the next downloaded Audio message.
+                        let next_audio = b.read(D::default(), |s| {
+                            let msgs = &s.store.messages;
+                            let pos = msgs.iter().position(|m| m.id == source.id)?;
+                            if msgs[pos].media.as_ref().map(|m| m.kind) != Some(MediaKind::Audio) {
+                                return None;
+                            }
+                            msgs[pos + 1..].iter().find_map(|m| {
+                                let med = m
+                                    .media
+                                    .as_ref()
+                                    .filter(|med| med.kind == MediaKind::Audio)?;
+                                let (fid, path) = med.detail_file();
+                                let path = path?;
+                                let secs = m
+                                    .info
+                                    .extras()
+                                    .media_meta
+                                    .as_ref()
+                                    .map_or(0, |mm| mm.duration_secs);
+                                Some(Playback {
+                                    id: m.id,
+                                    file: fid,
+                                    path: path.to_owned(),
+                                    seconds: secs,
+                                })
+                            })
+                        });
+                        voice.selected.set(next_audio);
                         return;
                     }
                     AudioEvent::Failed { .. } => break,
@@ -96,13 +130,33 @@ impl Voice {
         dynamic(move || {
             let active = self.selected.get()?;
             let id = active.id;
-            let sender = b.read(D::TIMELINE, |s| {
+            let label = b.read(D::TIMELINE, |s| {
                 s.store
                     .messages
                     .iter()
                     .find(|m| m.id == id)
-                    .map(|m| s.store.sender_label(m))
-                    .unwrap_or_else(|| "语音消息".into())
+                    .map(|m| {
+                        if m.media.as_ref().map(|med| med.kind) == Some(MediaKind::Audio) {
+                            let meta = m.info.extras().media_meta.as_ref();
+                            let title = meta
+                                .map(|mm| mm.title.as_str())
+                                .filter(|t| !t.is_empty())
+                                .or_else(|| {
+                                    meta.map(|mm| mm.file_name.as_str())
+                                        .filter(|f| !f.is_empty())
+                                })
+                                .unwrap_or("音乐");
+                            let artist = meta.map(|mm| mm.performer.as_str()).unwrap_or("");
+                            if artist.is_empty() {
+                                format!("🎵 {title}")
+                            } else {
+                                format!("🎵 {title} · {artist}")
+                            }
+                        } else {
+                            format!("语音 · {}", s.store.sender_label(m))
+                        }
+                    })
+                    .unwrap_or_else(|| "音频播放".into())
             });
             let width = stored(0.0f32);
             Some(
@@ -170,7 +224,7 @@ impl Voice {
                                         b.dispatch(Cmd::SelectMessage(Some(id)));
                                     })
                                     .child(
-                                        text(format!("语音 · {sender}"))
+                                        text(label)
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ACCENT)
@@ -234,6 +288,154 @@ impl Voice {
             )
         })
         .into_element()
+    }
+
+    pub(super) fn audio_card(
+        self,
+        b: Bridge,
+        id: i64,
+        file: i32,
+        path: &str,
+        (title, performer): (String, String),
+        seconds: u32,
+    ) -> View {
+        let source = Playback {
+            id,
+            file,
+            path: path.into(),
+            seconds,
+        };
+        let active = computed(move || {
+            self.selected
+                .with(|s| s.as_ref().is_some_and(|s| s.id == id && s.file == file))
+        });
+        let toggle = move || {
+            if !active.get_untracked() {
+                self.failed.set(None);
+                self.selected.set(Some(source.clone()));
+            } else {
+                self.player.with(|p| {
+                    if let Some(p) = p {
+                        if self.paused.get_untracked() {
+                            p.play()
+                        } else {
+                            p.pause()
+                        }
+                    }
+                });
+            }
+        };
+        let width = stored(0.0f32);
+        let subtitle = if performer.is_empty() {
+            time(Duration::from_secs(seconds.into()))
+        } else {
+            format!(
+                "{performer} · {}",
+                time(Duration::from_secs(seconds.into()))
+            )
+        };
+        row()
+            .min_w(px(220.))
+            .gap_2()
+            .py_1()
+            .items_center()
+            .test_id(&format!("audio-card-{id}"))
+            .child(
+                view()
+                    .w(px(40.))
+                    .h(px(40.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(BRAND)
+                    .items_center()
+                    .justify_center()
+                    .test_id(&format!("audio-toggle-{id}"))
+                    .on_press(toggle)
+                    .child(dynamic(move || {
+                        icon_sized(
+                            if active.get() && !self.paused.get() {
+                                Icon::Pause
+                            } else {
+                                Icon::Play
+                            },
+                            18.,
+                            ON_BRAND,
+                        )
+                    })),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        text(title)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK)
+                            .truncate(),
+                    )
+                    .child(
+                        text(move || {
+                            if active.get() {
+                                format!(
+                                    "{} / {}",
+                                    time(self.position.get()),
+                                    time(self.duration.get())
+                                )
+                            } else {
+                                subtitle.clone()
+                            }
+                        })
+                        .text_size(px(12.))
+                        .text_color(MUTED)
+                        .truncate(),
+                    )
+                    .child(
+                        view()
+                            .h(px(14.))
+                            .justify_center()
+                            .on_layout(move |bounds: &Bounds<Points>| {
+                                width.replace(bounds.size.width.0);
+                            })
+                            .on_press(move |e: &PressEvent| {
+                                let w = width.get();
+                                let d = self.duration.get_untracked();
+                                if active.get_untracked() && w > 0. && !d.is_zero() {
+                                    let fraction = (e.position.x.0 / w).clamp(0., 1.);
+                                    self.player.with(|p| {
+                                        if let Some(p) = p.as_ref() {
+                                            p.seek(d.mul_f32(fraction));
+                                        }
+                                    });
+                                }
+                            })
+                            .child(
+                                view()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(FIELD)
+                                    .overflow_hidden()
+                                    .child(view().h_full().bg(BRAND).w(move || {
+                                        let ratio = if active.get() {
+                                            self.position.get().as_secs_f32()
+                                                / self.duration.get().as_secs_f32().max(0.001)
+                                        } else {
+                                            0.
+                                        };
+                                        percentage(ratio.min(1.))
+                                    })),
+                            ),
+                    ),
+            )
+            .child(when(
+                move || {
+                    self.failed.get() == Some((id, file))
+                        && b.read(D::TIMELINE | D::ACTIVE_CHAT, |s| {
+                            s.can_export_media(Some(id))
+                        })
+                },
+                move || button("系统打开", move || select(b, id, Action::OpenExternal)),
+            ))
     }
 
     pub(super) fn card(self, b: Bridge, id: i64, file: i32, path: &str, seconds: u32) -> View {

@@ -42,6 +42,9 @@ impl CoreBridge {
         (host, rx): (NativeHost, async_channel::Receiver<()>),
     ) -> Result<Self, String> {
         let (rearm, changed) = async_channel::bounded(1);
+        if !demo && let Ok(dir) = teleaf_core::PlatformHost::data_dir(&host) {
+            teleaf_core::diagnostics::install_crash_hook(dir, env!("CARGO_PKG_VERSION"));
+        }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             use teleaf_core::PlatformHost;
@@ -60,6 +63,14 @@ impl CoreBridge {
             #[cfg(test)]
             ticks: stored(0),
         };
+        let push_rx = crate::push_bridge::receiver();
+        spawn(async move {
+            while let Ok(event) = push_rx.recv().await {
+                if let Some(cmd) = event.into_command() {
+                    bridge.dispatch(cmd);
+                }
+            }
+        });
         spawn(async move {
             loop {
                 let deadline = bridge.engine.with(|e| e.next_deadline());
@@ -221,6 +232,28 @@ impl CoreBridge {
     pub fn action(self, action: Action) {
         self.dispatch(Command::PerformAction(action));
     }
+
+    pub fn check_for_updates(self) {
+        let (is_demo, proxy_url) =
+            self.read(D::default(), |s| (s.demo, s.proxy.active_curl_proxy_url()));
+        self.dispatch(Command::CheckForUpdates);
+        if is_demo {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        let current = env!("CARGO_PKG_VERSION").to_owned();
+        let _ = std::thread::Builder::new()
+            .name("teleaf-update-check".into())
+            .spawn(move || {
+                let status = fetch_latest_release_status(&current, proxy_url.as_deref());
+                let _ = tx.try_send(status);
+            });
+        self.spawn(async move {
+            if let Ok(status) = rx.recv().await {
+                self.dispatch(Command::FinishUpdateCheck(status));
+            }
+        });
+    }
     pub fn watch(self, mask: D) {
         for (flag, rev) in PANELS.into_iter().zip(self.revisions) {
             if mask.contains(flag) {
@@ -290,5 +323,39 @@ impl CoreBridge {
     /// Use the preview epoch so closing the tray cancels queued work.
     fn request_tile(self, key: teleaf_core::media::ImageKey, path: &str) -> bool {
         self.engine.with(|e| e.request_image(key, path).is_ok())
+    }
+}
+
+fn fetch_latest_release_status(
+    current: &str,
+    proxy_url: Option<&str>,
+) -> teleaf_core::diagnostics::UpdateStatus {
+    use teleaf_core::diagnostics::{RELEASES_API_URL, UpdateStatus, evaluate_release_json};
+    let mut cmd = std::process::Command::new("curl");
+    if let Some(proxy) = proxy_url {
+        cmd.args(["--proxy", proxy]);
+    }
+    let output = cmd
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Teleaf",
+            RELEASES_API_URL,
+        ])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let body = String::from_utf8_lossy(&out.stdout);
+            evaluate_release_json(current, &body)
+        }
+        Ok(out) => UpdateStatus::Error(format!(
+            "网络请求返回错误（退出码 {:?}）",
+            out.status.code()
+        )),
+        Err(err) => UpdateStatus::Error(format!("无法启动更新检查：{err}")),
     }
 }

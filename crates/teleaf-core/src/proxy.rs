@@ -232,6 +232,37 @@ mod session {
             ))
         }
 
+        /// Returns a credential-free `curl --proxy` URL when an HTTP or SOCKS5
+        /// proxy is active in Teleaf (using `socks5h://` so DNS resolves remotely).
+        pub fn active_curl_proxy_url(&self) -> Option<String> {
+            if let Some(entry) = self.entries.iter().find(|entry| entry.enabled) {
+                match entry.kind {
+                    ProxyKind::Socks5 => {
+                        return Some(format!("socks5h://{}:{}", entry.server, entry.port));
+                    }
+                    ProxyKind::Http => {
+                        return Some(format!("http://{}:{}", entry.server, entry.port));
+                    }
+                    ProxyKind::Mtproto => {}
+                }
+            }
+            if let Some((_, parsed)) = detect_env_proxy()
+                && parsed.user_or_secret.is_empty()
+                && parsed.password.is_empty()
+            {
+                match parsed.kind {
+                    ProxyKind::Socks5 => {
+                        return Some(format!("socks5h://{}:{}", parsed.server, parsed.port));
+                    }
+                    ProxyKind::Http => {
+                        return Some(format!("http://{}:{}", parsed.server, parsed.port));
+                    }
+                    ProxyKind::Mtproto => {}
+                }
+            }
+            None
+        }
+
         pub fn selected_entry(&self) -> Option<&ProxyEntry> {
             self.entries.get(self.selected)
         }

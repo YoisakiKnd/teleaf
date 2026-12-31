@@ -88,3 +88,32 @@ def install(destination, name=None, cache=None, archive=None):
             finally:
                 partial.unlink(missing_ok=True)
     return extract(archive, destination, name, expected)
+
+
+def verify_mobile(directory, target=None):
+    """Verify locally built mobile TDLib artifacts against packaging/tdlib.json."""
+    mobile_meta = METADATA.get('mobile', {})
+    if not mobile_meta:
+        raise ValueError('packaging/tdlib.json 缺少 mobile 目标配置')
+    targets = [target] if target else list(mobile_meta.keys())
+    root = Path(directory)
+    verified = {}
+    for name in targets:
+        if name not in mobile_meta:
+            raise ValueError(f'未知移动端 TDLib 目标：{name}')
+        spec = mobile_meta[name]
+        found = []
+        for rel in spec.get('required', []):
+            path = root / rel
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f'{name} 缺少必需文件或文件为空：{rel}')
+            found.append((rel, checksum(path)))
+        any_of = spec.get('any_of', [])
+        if any_of:
+            matched = [rel for rel in any_of if (root / rel).is_file() and (root / rel).stat().st_size > 0]
+            if not matched:
+                raise ValueError(f'{name} 缺少以下任一架构二进制：{", ".join(any_of)}')
+            for rel in matched:
+                found.append((rel, checksum(root / rel)))
+        verified[name] = found
+    return verified

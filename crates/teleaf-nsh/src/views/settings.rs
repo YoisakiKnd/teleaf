@@ -104,6 +104,19 @@ impl Page {
         Self::Shortcuts,
         Self::About,
     ];
+    fn title(self, lang: teleaf_core::i18n::Lang) -> &'static str {
+        use teleaf_core::i18n::tr;
+        match self {
+            Self::Appearance => tr(lang, "appearance"),
+            Self::Notifications => tr(lang, "notifications_privacy"),
+            Self::Storage => tr(lang, "storage"),
+            Self::Network => tr(lang, "network"),
+            Self::Account => tr(lang, "account"),
+            Self::Shortcuts => tr(lang, "shortcuts"),
+            Self::About => tr(lang, "about"),
+        }
+    }
+
     fn meta(self) -> (&'static str, &'static str, Icon, usize, &'static str) {
         match self {
             Self::Appearance => (
@@ -200,6 +213,16 @@ impl Navigation {
             if page == Page::Network {
                 b.dispatch(Cmd::OpenProxySettings);
             } else {
+                match page {
+                    Page::Account => {
+                        b.dispatch(Cmd::LoadProfile);
+                        b.dispatch(Cmd::LoadAccounts);
+                    }
+                    Page::Notifications => {
+                        b.dispatch(Cmd::LoadSecurityCenter);
+                    }
+                    _ => {}
+                }
                 self.page.set(Some(page));
             }
         });
@@ -223,6 +246,7 @@ pub fn dialog(b: Bridge, opts: Options, nav: Navigation) -> Dialog {
         view()
             .child(dynamic(move || {
                 let nested = !nav.wide.get() && current.get().is_some();
+                let lang = b.read(D::SETTINGS, |s| s.language);
                 row()
                     .flex_1()
                     .child(if nested || proxy {
@@ -239,9 +263,9 @@ pub fn dialog(b: Bridge, opts: Options, nav: Navigation) -> Dialog {
                     })
                     .child(
                         heading(if nested {
-                            current.get().unwrap().meta().1
+                            current.get().unwrap().title(lang)
                         } else {
-                            "设置"
+                            teleaf_core::i18n::tr(lang, "settings")
                         })
                         .flex_1()
                         .truncate(),
@@ -388,6 +412,7 @@ fn navigation(b: Bridge, opts: Options, nav: Navigation, current: Memo<Option<Pa
         )
         .child(scroll().flex_1().child(dynamic(move || {
             let search = nav.query.get().trim().to_lowercase();
+            let lang = b.read(D::SETTINGS, |s| s.language);
             let mut items = view().px_3().pb_4().gap_3();
             if search.is_empty() {
                 items = items.child(
@@ -411,12 +436,14 @@ fn navigation(b: Bridge, opts: Options, nav: Navigation, current: Memo<Option<Pa
                 let mut block = view().rounded_2xl().bg(PANEL).overflow_hidden();
                 let mut count = 0;
                 for &page in group {
-                    let (id, title, glyph, color, keywords) = page.meta();
+                    let (id, zh_title, glyph, color, keywords) = page.meta();
+                    let title = page.title(lang);
                     let pin_match = page == Page::Appearance
                         && opts.desktop.is_some_and(|d| d.pin.is_some())
                         && "窗口始终置顶".contains(&search);
                     if !pin_match
                         && !title.to_lowercase().contains(&search)
+                        && !zh_title.to_lowercase().contains(&search)
                         && !keywords.contains(&search)
                     {
                         continue;

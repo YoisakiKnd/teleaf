@@ -37,6 +37,7 @@ pub(super) fn header(s: &CoreState) -> Option<(&'static str, bool)> {
         Kind::Invite(_) => ("会话邀请", true),
         Kind::Block(_, _) => ("用户隐私", true),
         Kind::Logout => ("退出登录", true),
+        Kind::SharePhoneNumber => ("分享手机号", true),
         _ => return None,
     })
 }
@@ -105,6 +106,12 @@ fn actions(b: Bridge, s: &CoreState, c: &Choice) -> Option<View> {
             Icon::Alert,
             true,
         ),
+        Kind::SharePhoneNumber => (
+            "发送手机号",
+            "将把当前账号的手机号码作为联系人卡片发送到本会话。",
+            Icon::Phone,
+            false,
+        ),
         Kind::Pack { .. } | Kind::Poll { .. } => return None,
     };
     // CoreState::prompt invalidates the previous overlay, even for two
@@ -122,6 +129,7 @@ fn actions(b: Bridge, s: &CoreState, c: &Choice) -> Option<View> {
                 matches!(chat.peer, Some(ChatPeer::Private(id)) if user == id) && chat.blocked != on
             }),
             Kind::Logout => s.auth.state == "authorizationStateReady",
+            Kind::SharePhoneNumber => target.is_some() && target == s.store.active_chat,
             Kind::Invite(ref link) => !link.is_empty(),
             Kind::Join | Kind::Leave => chat.is_some_and(|chat| {
                 matches!(

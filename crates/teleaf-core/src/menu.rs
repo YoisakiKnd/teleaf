@@ -254,6 +254,11 @@ const MESSAGE: &[Item] = &[
         action: Action::Copy,
     },
     Item {
+        label: "翻译消息",
+        key: 't',
+        action: Action::TranslateMessage,
+    },
+    Item {
         label: "表情回应",
         key: 'x',
         action: Action::React,
@@ -418,6 +423,7 @@ pub fn items(app: &CoreState) -> impl Iterator<Item = Item> + '_ {
                             && permissions(app).is_none_or(|p| p.copy)
                             && message.is_some_and(|m| !m.text.is_empty() && !m.copy_restricted()))
                 }
+                Action::TranslateMessage => message.is_some_and(|m| !m.text.trim().is_empty()),
                 Action::OpenExternal => {
                     app.can_export_media(app.selected_message)
                         && message.is_some_and(|m| m.media.is_some())

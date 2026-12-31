@@ -126,6 +126,10 @@ impl AuthFlow {
         }
     }
 
+    pub fn request_restart(&mut self) {
+        self.restart = true;
+    }
+
     pub fn can_go_back(&self) -> bool {
         self.setup
             .as_ref()

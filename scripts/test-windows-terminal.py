@@ -24,7 +24,7 @@ class Terminal:
                    TERM='xterm-256color', TG_SYNC_OUTPUT='0')
         for name in ('TG_API_ID', 'TG_API_HASH', 'TG_DB_KEY'):
             env.pop(name, None)
-        args = [str(ROOT / 'target/debug/teleaf.exe')]
+        args = [str(ROOT / 'target/debug/teleaf-tui.exe')]
         if demo:
             args.append('--demo')
         self.proc = PtyProcess.spawn(args, env=env, dimensions=(40, 110), backend=Backend.ConPTY)

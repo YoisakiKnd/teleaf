@@ -11,7 +11,7 @@ if pid == 0:
     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH',24,80,0,0))
     env = dict(os.environ, TG_DATA_DIR=folder, TG_IMAGE_PROTOCOL='halfblocks', TERM='xterm-256color')
     for key in ('TG_API_ID','TG_API_HASH','TG_DB_KEY'): env.pop(key, None)
-    os.execve(str(root/'target/debug/teleaf'), ['teleaf'], env)
+    os.execve(str(root/'target/debug/teleaf-tui'), ['teleaf-tui'], env)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH',24,80,0,0))
 output = bytearray()
 def read(seconds):

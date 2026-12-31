@@ -102,7 +102,7 @@ fn media_result(
     let id = m.id;
     let glyph = match m.media.as_ref().map(|med| med.kind) {
         Some(MediaKind::Voice) => Icon::Mic,
-        Some(MediaKind::Video) => Icon::Play,
+        Some(MediaKind::Video | MediaKind::VideoNote | MediaKind::Audio) => Icon::Play,
         Some(MediaKind::Document) => Icon::File,
         _ if filter == Link => Icon::Link,
         _ if filter == Pinned => Icon::Pin,
@@ -398,6 +398,7 @@ pub fn details(
         // Keep the list mounted while notifications, file progress and pagination
         // refresh the profile or its action buttons.
         .child(dynamic(move || shared_media_pane(b, media_tab)))
+        .child(social::group_manage_pane(b))
         .child(dynamic(move || {
             b.read(D::CHAT_INFO | D::CHAT_LIST, |s| {
                 let c = s.store.chat(s.store.active_chat?)?;
@@ -477,53 +478,99 @@ pub fn details(
                 let is_member = c.is_member;
                 match c.peer {
                     Some(ChatPeer::Private(user_id)) => {
-                        info = info.child(dynamic(move || {
-                            if confirm.get() == Some((id, "block")) {
+                        info = info
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .child(
+                                        button("查看故事", move || {
+                                            b.dispatch(Cmd::OpenChatStories(id))
+                                        })
+                                        .test_id("open-stories"),
+                                    )
+                                    .child(
+                                        button("秘密聊天", move || {
+                                            b.dispatch(Cmd::CreateSecretChat(user_id))
+                                        })
+                                        .test_id("start-secret-chat"),
+                                    ),
+                            )
+                            .child(
                                 view()
-                                    .p_3()
+                                    .p_2()
                                     .rounded_xl()
                                     .bg(FIELD)
-                                    .gap_2()
-                                    .test_id("confirm-block")
-                                    .child(note(if blocked {
-                                        "确定取消屏蔽该用户？"
-                                    } else {
-                                        "确定屏蔽该用户？对方将无法向你发送消息。"
-                                    }))
+                                    .gap_1()
+                                    .child(note("消息自动删除"))
                                     .child(
-                                        row()
-                                            .justify_end()
-                                            .child(button("取消", move || confirm.set(None)))
-                                            .child(
-                                                btn_danger(
-                                                    if blocked {
-                                                        "确认取消"
-                                                    } else {
-                                                        "确认屏蔽"
-                                                    },
-                                                    move || {
-                                                        confirm.set(None);
-                                                        b.dispatch(Cmd::BlockUser {
-                                                            user_id,
-                                                            block: !blocked,
-                                                        });
-                                                    },
-                                                )
-                                                .test_id("confirm-block-ok"),
+                                        row().gap_1().flex_wrap().children(
+                                            [
+                                                ("关闭", 0),
+                                                ("1 天", 86_400),
+                                                ("7 天", 604_800),
+                                                ("30 天", 2_592_000),
+                                            ]
+                                            .map(
+                                                |(label, ttl)| {
+                                                    button(label, move || {
+                                                        b.dispatch(Cmd::SetAutoDeleteTime {
+                                                            chat_id: id,
+                                                            ttl,
+                                                        })
+                                                    })
+                                                },
                                             ),
+                                        ),
+                                    ),
+                            )
+                            .child(dynamic(move || {
+                                if confirm.get() == Some((id, "block")) {
+                                    view()
+                                        .p_3()
+                                        .rounded_xl()
+                                        .bg(FIELD)
+                                        .gap_2()
+                                        .test_id("confirm-block")
+                                        .child(note(if blocked {
+                                            "确定取消屏蔽该用户？"
+                                        } else {
+                                            "确定屏蔽该用户？对方将无法向你发送消息。"
+                                        }))
+                                        .child(
+                                            row()
+                                                .justify_end()
+                                                .child(button("取消", move || confirm.set(None)))
+                                                .child(
+                                                    btn_danger(
+                                                        if blocked {
+                                                            "确认取消"
+                                                        } else {
+                                                            "确认屏蔽"
+                                                        },
+                                                        move || {
+                                                            confirm.set(None);
+                                                            b.dispatch(Cmd::BlockUser {
+                                                                user_id,
+                                                                block: !blocked,
+                                                            });
+                                                        },
+                                                    )
+                                                    .test_id("confirm-block-ok"),
+                                                ),
+                                        )
+                                } else {
+                                    btn_danger(
+                                        if blocked {
+                                            "取消屏蔽"
+                                        } else {
+                                            "屏蔽用户"
+                                        },
+                                        move || confirm.set(Some((id, "block"))),
                                     )
-                            } else {
-                                btn_danger(
-                                    if blocked {
-                                        "取消屏蔽"
-                                    } else {
-                                        "屏蔽用户"
-                                    },
-                                    move || confirm.set(Some((id, "block"))),
-                                )
-                                .test_id("block-user")
-                            }
-                        }))
+                                    .test_id("block-user")
+                                }
+                            }))
                     }
                     Some(ChatPeer::Supergroup(_) | ChatPeer::BasicGroup(_)) => {
                         let join_label = if is_channel {

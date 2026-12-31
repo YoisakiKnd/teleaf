@@ -39,6 +39,7 @@ pub(super) fn inline_media_view(
             MediaKind::Sticker => "[贴纸]",
             MediaKind::Animation => "[GIF]",
             MediaKind::Video => "[视频]",
+            MediaKind::VideoNote => "[圆形视频]",
             _ => "[图片]",
         };
         let detail_id = media.detail.as_ref().map_or(0, |detail| detail.file_id);
@@ -79,6 +80,7 @@ pub(super) fn inline_media_view(
             MediaKind::Sticker => "[贴纸]",
             MediaKind::Animation => "[GIF]",
             MediaKind::Video => "[视频]",
+            MediaKind::VideoNote => "[圆形视频]",
             _ => "[图片]",
         };
         frame.render_widget(

@@ -1,5 +1,6 @@
 //! Teleaf's UI-independent TDLib bridge, projections, and request builders.
 
+pub mod accounts;
 pub mod actions;
 pub use actions::PushDeviceToken;
 pub mod animation;
@@ -9,7 +10,9 @@ pub mod calendar;
 pub mod config;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub mod demo;
+pub mod diagnostics;
 pub mod host;
+pub mod i18n;
 pub mod instant_view;
 pub mod lock;
 pub mod markdown;
@@ -27,6 +30,8 @@ pub mod delta;
 pub mod notifications;
 pub use delta::CoreDelta;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
+pub mod calls;
+#[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub mod clipboard;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub mod completion;
@@ -41,11 +46,17 @@ pub mod parity;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub mod quick_message;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
+pub mod security;
+#[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
+pub mod social;
+#[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub mod state;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub mod stickers;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub mod sync;
+#[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
+pub mod voice_record;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]
 pub use state::*;
 #[cfg(any(feature = "tdlib-dynamic", feature = "tdlib-static"))]

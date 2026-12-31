@@ -25,9 +25,33 @@ fn topic_row(t: &ForumTopic, title: Text) -> View {
 }
 
 pub fn panel(b: Bridge) -> View {
+    let new_topic = signal(String::new());
     view()
         .flex_1()
+        .gap_2()
         .test_id("topics")
+        .child(
+            row()
+                .gap_1()
+                .child(
+                    field("输入新话题名称…")
+                        .flex_1()
+                        .max_length(64)
+                        .test_id("new-topic-input")
+                        .value(move || new_topic.get())
+                        .on_change(move |v: &str| new_topic.set(v.to_owned())),
+                )
+                .child(
+                    btn_primary("新建话题", move || {
+                        let name = new_topic.get_untracked();
+                        if !name.trim().is_empty() {
+                            b.dispatch(Cmd::CreateForumTopic(name));
+                            new_topic.set(String::new());
+                        }
+                    })
+                    .test_id("new-topic-submit"),
+                ),
+        )
         .child(scroll().flex_1().child(dynamic(move || {
             b.read(D::OVERLAY | D::CHAT_INFO | D::ACTIVE_CHAT, |s| {
                 let c = s.store.chat(s.store.active_chat?)?;
@@ -36,6 +60,7 @@ pub fn panel(b: Bridge) -> View {
                 }
                 Some(view().gap_2().children(c.topics.iter().map(|t| {
                     let id = t.thread_id;
+                    let closed = t.closed;
                     let selected = c.active_topic.as_ref().is_some_and(|(tid, _)| *tid == id);
                     let mut header = topic_row(
                         t,
@@ -44,6 +69,15 @@ pub fn panel(b: Bridge) -> View {
                     if selected {
                         header = header.child(icon_sized(Icon::Check, 16., ACCENT));
                     }
+                    header = header.child(
+                        button(if closed { "重开" } else { "关闭" }, move || {
+                            b.dispatch(Cmd::ToggleForumTopicClosed {
+                                topic_id: id,
+                                closed: !closed,
+                            })
+                        })
+                        .test_id(&format!("topic-toggle-{id}")),
+                    );
                     view()
                         .p_3()
                         .gap_1()

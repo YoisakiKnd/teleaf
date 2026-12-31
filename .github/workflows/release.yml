@@ -18,6 +18,14 @@ jobs:
     secrets:
       TELEAF_APP_API_ID: ${{ secrets.TELEAF_APP_API_ID }}
       TELEAF_APP_API_HASH: ${{ secrets.TELEAF_APP_API_HASH }}
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
   build:
     strategy:
       fail-fast: false
@@ -72,7 +80,7 @@ jobs:
             echo 'Tag must match Cargo.toml version' >&2
             exit 1
           fi
-          binary=target/release/teleaf
+          binary=target/release/teleaf-tui
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
           python scripts/package-release.py --binary "$binary" --platform "$RELEASE_PLATFORM" --version "$version"
       - uses: actions/upload-artifact@v4
@@ -110,9 +118,13 @@ jobs:
       - name: Generate package manifests from release assets
         run: |
           (cd target/dist && sha256sum --check *.sha256)
-          python3 scripts/generate-packages.py --native --repository "$GITHUB_REPOSITORY" --version "${RELEASE_TAG#v}" --assets target/dist --output target/packages
+          python3 scripts/generate-packages.py --tui --repository "$GITHUB_REPOSITORY" --version "${RELEASE_TAG#v}" --assets target/dist --output target/packages
           cp target/packages/Formula/teleaf.rb target/dist/teleaf.rb
+          cp target/packages/Formula/teleaf-tui.rb target/dist/teleaf-tui.rb
+          cp target/packages/Casks/teleaf.rb target/dist/teleaf-cask.rb
           cp target/packages/bucket/teleaf.json target/dist/teleaf.json
+          cp target/packages/bucket/teleaf-tui.json target/dist/teleaf-tui.json
+          cp target/packages/linux/com.yoisakiknd.teleaf.desktop target/dist/com.yoisakiknd.teleaf.desktop
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}

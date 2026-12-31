@@ -28,7 +28,7 @@ pub fn open_attachments(app: &mut CoreState, photos: bool) {
 }
 
 pub fn begin_input(app: &mut CoreState, mode: InputMode) {
-    app.completion = Default::default();
+    app.completion.reset_interaction();
     if matches!(mode, InputMode::Send | InputMode::Reply(_)) {
         app.reply_quote = None;
     }
@@ -60,7 +60,7 @@ pub fn finish_input(app: &mut CoreState) {
     if app.suspended_input.is_none() {
         app.reply_quote = None;
     }
-    app.completion = Default::default();
+    app.completion.reset_interaction();
     app.clear_reactions();
     app.clear_selection();
     app.draft.clear();
@@ -263,7 +263,39 @@ pub fn perform(app: &mut CoreState, worker: &TdWorker, action: Action) -> bool {
         Action::DiscardRecovery => {
             app.discard_checkpoint();
         }
-        Action::Complete(i) => app.accept_completion(i),
+        Action::Complete(i) => {
+            app.accept_completion_with_worker(worker, i);
+        }
+        Action::ToggleCommandMenu => {
+            app.toggle_command_menu(worker);
+        }
+        Action::LoadMoreInlineResults => {
+            app.load_more_inline_results(worker);
+        }
+        Action::TriggerInlineBotButton => {
+            app.trigger_inline_bot_button(worker);
+        }
+        Action::OpenPollCreator => {
+            app.open_poll_creator(false, false);
+        }
+        Action::TranslateMessage => {
+            if let Some(id) = app.selected_message {
+                app.translate_message(worker, id);
+            }
+        }
+        Action::OpenScheduledMessages => {
+            app.open_scheduled_messages(worker);
+        }
+        Action::OpenMenuWebApp => {
+            if let Some(app_btn) = app
+                .store
+                .active_chat
+                .and_then(|id| app.store.chat(id))
+                .and_then(|c| c.menu_web_app.clone())
+            {
+                app.open_web_app(worker, app_btn.bot_user_id, &app_btn.url);
+            }
+        }
         Action::BotToggle => app.toggle_keyboard(),
         Action::BotSend(i) => app.send_button(worker, i),
         Action::Submit => {
@@ -986,8 +1018,33 @@ pub fn inline_button(
                 Some(result.map_or_else(|e| format!("复制失败：{e}"), |_| "已复制按钮文本".into()));
             true
         }
-        crate::store::InlineButtonKind::WebApp(url)
-        | crate::store::InlineButtonKind::LoginUrl(url) => {
+        crate::store::InlineButtonKind::WebApp(url) => {
+            let bot_user_id = app
+                .active_messages()
+                .iter()
+                .find(|m| m.id == message_id)
+                .and_then(|m| {
+                    let via = m.info.extras().via_bot_user_id;
+                    if via > 0 {
+                        Some(via)
+                    } else if let Some(crate::store::Sender::User(uid)) = m.sender {
+                        Some(uid)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    app.store
+                        .chat(app.store.active_chat?)
+                        .and_then(|c| match c.peer {
+                            Some(crate::store::ChatPeer::Private(uid)) => Some(uid),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(0);
+            app.open_web_app(worker, bot_user_id, &url)
+        }
+        crate::store::InlineButtonKind::LoginUrl(url) => {
             let result = if url.starts_with("https://") && text::web_url(&url) {
                 app.host.open_url(&url)
             } else {
@@ -1025,6 +1082,7 @@ pub fn inline_button(
             begin_input(app, InputMode::Send);
             app.draft = prefix;
             app.draft_cursor = usize::MAX;
+            app.observe_completion(std::time::Instant::now());
             true
         }
         crate::store::InlineButtonKind::Callback(data) => {

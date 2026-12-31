@@ -1,5 +1,12 @@
 use super::*;
-use teleaf_core::InputMode;
+use teleaf_core::{
+    InputMode,
+    completion::{
+        CommandCandidate, ComposerPopup, EmojiCandidate, InlineBotSession, InlineLayout,
+        InlineResultItem, MentionCandidate, PopupMode,
+    },
+    store::ReplyButtonKind,
+};
 
 pub(super) const MAX_WIDTH: f32 = 760.;
 
@@ -212,12 +219,58 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
     });
     let attach = element_ref();
     let files = signal(false);
+    let send_ref = element_ref();
+    let send_menu = signal(false);
     let focused = signal(false);
     let selected = signal(0usize);
     let marked = use_context::<Ime>().unwrap().0;
-    let suggestions =
-        computed(move || b.read(D::COMPOSER | D::OVERLAY | D::CHAT_INFO, |s| s.suggestions()));
-    let count = computed(move || suggestions.with(Vec::len));
+    let popup = computed(move || {
+        b.read(
+            D::COMPOSER | D::OVERLAY | D::CHAT_INFO | D::CHAT_LIST | D::ACTIVE_CHAT,
+            |s| s.composer_popup(),
+        )
+    });
+    let popup_avatars = use_context::<avatar::Visible>();
+    effect(move || {
+        let Some(vis) = popup_avatars else {
+            return;
+        };
+        let ids: Vec<i32> = popup.with(|p| match p.as_ref().map(|p| &p.mode) {
+            Some(PopupMode::Mentions { items, .. }) => items
+                .iter()
+                .filter_map(|m| m.avatar_file_id)
+                .take(32)
+                .collect(),
+            Some(PopupMode::Commands { items, .. }) => items
+                .iter()
+                .filter_map(|c| c.bot_avatar_file_id)
+                .take(32)
+                .collect(),
+            Some(PopupMode::InlineBot(s)) => s
+                .results
+                .iter()
+                .filter_map(|r| r.thumb_file_id)
+                .take(32)
+                .collect(),
+            _ => Vec::new(),
+        });
+        vis.popup.set(ids);
+    });
+    let count = computed(move || popup.with(|p| p.as_ref().map_or(0, ComposerPopup::len)));
+    let popup_open = computed(move || popup.with(Option::is_some));
+    let has_commands = computed(move || {
+        b.read(D::ACTIVE_CHAT | D::CHAT_INFO | D::COMPOSER, |s| {
+            (s.chat_has_commands(), s.completion.command_menu_open)
+        })
+    });
+    let menu_webapp = computed(move || {
+        b.read(D::ACTIVE_CHAT | D::CHAT_INFO, |s| {
+            s.store
+                .active_chat
+                .and_then(|id| s.store.chat(id))
+                .and_then(|c| c.menu_web_app.as_ref().map(|m| m.text.clone()))
+        })
+    });
     effect(move || {
         let n = count.get();
         selected.update(|i| {
@@ -234,6 +287,7 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
     });
     effect(move || {
         let n = count.get();
+        let is_open = popup_open.get();
         let up_edit = can_up_edit.get();
         if !focused.get() || marked.get() {
             return;
@@ -252,6 +306,11 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
             on_key_with(shortcut, options(), move |_| format(style));
         }
         on_key("f7", move |_| b.action(Action::PasteClipboard));
+        if is_open {
+            on_key_with("escape", options(), move |_| {
+                b.dispatch(Cmd::DismissCompletion);
+            });
+        }
         if n > 0 {
             for (key, step) in [("up", -1isize), ("down", 1)] {
                 on_key_with(key, options(), move |_| {
@@ -262,7 +321,7 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                 let idx = selected.get_untracked().min(n - 1);
                 b.action(Action::Complete(idx))
             });
-        } else if up_edit {
+        } else if up_edit && !is_open {
             on_key_with("up", options(), move |_| {
                 b.dispatch(Cmd::EditLastOutgoing);
             });
@@ -310,7 +369,22 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
         .on_submit(move |_: &str| {
             let n = count.get_untracked();
             if n > 0 {
-                b.action(Action::Complete(selected.get_untracked().min(n - 1)))
+                let idx = selected.get_untracked().min(n - 1);
+                let mode = popup.with_untracked(|p| match p.as_ref().map(|p| &p.mode) {
+                    Some(PopupMode::InlineBot(_)) => 1u8,
+                    Some(PopupMode::Commands {
+                        from_menu: true, ..
+                    }) => 2u8,
+                    _ => 0u8,
+                });
+                match mode {
+                    1 => b.dispatch(Cmd::SendInlineResult(idx)),
+                    2 => b.dispatch(Cmd::RunBotCommand {
+                        index: idx,
+                        send_now: true,
+                    }),
+                    _ => b.action(Action::Complete(idx)),
+                }
             } else {
                 b.dispatch(Cmd::SendText)
             }
@@ -329,6 +403,29 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                 .self_center()
                 .gap_2()
                 .child(context)
+                .child(dynamic(move || {
+                    let sched = b.read(D::COMPOSER, |s| s.security.pending_schedule)?;
+                    Some(
+                        row()
+                            .px_2()
+                            .py_1()
+                            .rounded_lg()
+                            .bg(FIELD)
+                            .gap_2()
+                            .test_id("schedule-banner")
+                            .child(icon_sized(Icon::Clock, 15., ACCENT))
+                            .child(
+                                text(format!("待发模式：{}", sched.label()))
+                                    .text_size(px(12.5))
+                                    .text_color(ACCENT)
+                                    .flex_1()
+                                    .truncate(),
+                            )
+                            .child(icon_btn(Icon::Close, "取消定时", move || {
+                                b.dispatch(Cmd::SetScheduleMode(None))
+                            })),
+                    )
+                }))
                 .child(failure_manager(b))
                 .child(dynamic(move || {
                     let (label, backup) = b.read(D::COMPOSER | D::ACTIVE_CHAT, |s| {
@@ -391,11 +488,62 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                             }))
                     },
                 ))
-                .child(extras(b, selected, suggestions, picker.composer_height))
+                .child(extras(b, selected, popup, picker.composer_height))
                 .child(
                     row()
                         .items_end()
                         .gap_1()
+                        .child(dynamic(move || {
+                            let (available, open) = has_commands.get();
+                            if !available {
+                                return None;
+                            }
+                            let side = px(if compact() { 40. } else { 34. });
+                            Some(
+                                view()
+                                    .w(side)
+                                    .h(side)
+                                    .flex_none()
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .mb(move || px(if compact() { 0. } else { 2. }))
+                                    .bg(if open { ACTIVE } else { FIELD })
+                                    .hover(|s| s.bg(SURFACE_HOVER))
+                                    .role(AccessibilityRole::Button)
+                                    .label("机器人命令菜单")
+                                    .test_id("command-menu-btn")
+                                    .tooltip(
+                                        note("机器人命令菜单 (/)")
+                                            .bg(PANEL)
+                                            .border_1()
+                                            .border_color(DIVIDER)
+                                            .rounded_md()
+                                            .px_2()
+                                            .py_1(),
+                                    )
+                                    .on_press(move || {
+                                        picker.close();
+                                        files.set(false);
+                                        b.dispatch(Cmd::ToggleCommandMenu);
+                                    })
+                                    .child(
+                                        text("/")
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if open { ACCENT } else { INK }),
+                                    ),
+                            )
+                        }))
+                        .child(dynamic(move || {
+                            let label = menu_webapp.get()?;
+                            Some(
+                                button(label, move || b.dispatch(Cmd::OpenMenuWebApp))
+                                    .flex_none()
+                                    .mb(move || px(if compact() { 0. } else { 2. }))
+                                    .test_id("menu-webapp-btn"),
+                            )
+                        }))
                         .child(
                             icon_btn_state(
                                 Icon::Attach,
@@ -459,13 +607,14 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                                 .child(
                                     picker
                                         .trigger()
-                                        .mb(move || px(if compact() { 0. } else { 3. })),
+                                        .mb(move || px(if compact() { 3. } else { 0. })),
                                 ),
                         )
                         .child(dynamic(move || {
                             let silent = silent.get();
                             let side = px(if compact() { 44. } else { 38. });
-                            let kind = if matches!(mode.get(), InputMode::Edit(_)) {
+                            let is_edit = matches!(mode.get(), InputMode::Edit(_));
+                            let kind = if is_edit {
                                 Icon::Check
                             } else if silent {
                                 Icon::Mute
@@ -483,13 +632,14 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                                 .items_center()
                                 .justify_center()
                                 .test_id("send")
+                                .element_ref(&send_ref)
                                 .tooltip(
-                                    note(if matches!(mode.get(), InputMode::Edit(_)) {
+                                    note(if is_edit {
                                         "保存修改"
                                     } else if silent {
-                                        "静音发送（右键或长按取消静音）"
+                                        "静音发送（右键或长按更多发送选项）"
                                     } else {
-                                        "发送（右键或长按切换静音发送）"
+                                        "发送（右键或长按定时/在线/静音发送）"
                                     })
                                     .bg(PANEL)
                                     .border_1()
@@ -501,16 +651,88 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                                 .on_press(move || b.dispatch(Cmd::SendText))
                                 .on_context_menu(move |_: &nsh_core::element::ContextMenuEvent| {
                                     if !matches!(mode.get_untracked(), InputMode::Edit(_)) {
-                                        b.action(Action::Silent);
+                                        send_menu.set(!send_menu.get_untracked());
                                     }
                                 })
                                 .on_long_press(move || {
                                     if !matches!(mode.get_untracked(), InputMode::Edit(_)) {
-                                        b.action(Action::Silent);
+                                        send_menu.set(true);
                                     }
                                 })
                                 .child(icon_sized(kind, 21., ON_BRAND))
                         })),
+                ),
+        )
+        .child(
+            nsh_base::popover()
+                .anchor(send_ref)
+                .placement(Placement::Top)
+                .open(move || Some(send_menu.get()))
+                .on_open_change(move |e: &nsh_base::PopoverEvent| {
+                    if let nsh_base::PopoverEvent::OpenChange(v, _) = e {
+                        send_menu.set(*v)
+                    }
+                })
+                .child(
+                    view()
+                        .bg(PANEL)
+                        .border_1()
+                        .border_color(DIVIDER)
+                        .p_1()
+                        .gap(px(2.))
+                        .rounded_xl()
+                        .shadow_md()
+                        .min_w(px(184.))
+                        .test_id("send-options-menu")
+                        .child(dynamic(move || {
+                            button(
+                                if silent.get() {
+                                    "取消静音发送"
+                                } else {
+                                    "静音发送"
+                                },
+                                move || {
+                                    send_menu.set(false);
+                                    b.action(Action::Silent);
+                                },
+                            )
+                        }))
+                        .child(
+                            button("10 分钟后定时发送", move || {
+                                send_menu.set(false);
+                                let at = (teleaf_core::store::unix_now() + 600) as i32;
+                                b.dispatch(Cmd::SetScheduleMode(Some(
+                                    teleaf_core::security::SchedulingMode::SendAtDate(at),
+                                )));
+                            })
+                            .test_id("schedule-10m"),
+                        )
+                        .child(
+                            button("1 小时后定时发送", move || {
+                                send_menu.set(false);
+                                let at = (teleaf_core::store::unix_now() + 3600) as i32;
+                                b.dispatch(Cmd::SetScheduleMode(Some(
+                                    teleaf_core::security::SchedulingMode::SendAtDate(at),
+                                )));
+                            })
+                            .test_id("schedule-1h"),
+                        )
+                        .child(
+                            button("对方在线时发送", move || {
+                                send_menu.set(false);
+                                b.dispatch(Cmd::SetScheduleMode(Some(
+                                    teleaf_core::security::SchedulingMode::SendWhenOnline,
+                                )));
+                            })
+                            .test_id("schedule-online"),
+                        )
+                        .child(
+                            button("定时消息队列", move || {
+                                send_menu.set(false);
+                                b.dispatch(Cmd::OpenScheduledMessages);
+                            })
+                            .test_id("schedule-queue"),
+                        ),
                 ),
         )
         .child(
@@ -541,6 +763,13 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
                             files.set(false);
                             attachments::pick(b, Some(false))
                         }))
+                        .child(
+                            button("投票", move || {
+                                files.set(false);
+                                b.dispatch(Cmd::OpenPollCreator);
+                            })
+                            .test_id("attach-poll"),
+                        )
                         .child(button("粘贴剪贴板", move || {
                             files.set(false);
                             b.action(Action::PasteClipboard);
@@ -556,17 +785,13 @@ pub fn composer(b: Bridge, picker: picker::Picker) -> View {
         )
 }
 
-fn completion_row(
-    b: Bridge,
+fn tracked_option_row(
     index: usize,
-    token: String,
-    label: String,
     selected: Signal<usize>,
     scroller: ElementRef,
+    on_press: impl Fn() + 'static,
 ) -> View {
     let active = move || selected.get() == index;
-    // Descriptions and names can wrap. Track the measured row, not a fixed
-    // stride, so keyboard navigation always reveals the selected token.
     let top = signal(None);
     effect(move || {
         if active()
@@ -578,7 +803,7 @@ fn completion_row(
     view()
         .min_h(px(44.))
         .justify_center()
-        .px_3()
+        .px_2()
         .py_1()
         .rounded_lg()
         .role(AccessibilityRole::Option)
@@ -589,27 +814,370 @@ fn completion_row(
         .bg(move || if active() { ACTIVE } else { PANEL })
         .hover(|s| s.bg(SURFACE_HOVER))
         .on_layout(move |bounds: &Bounds<Points>| top.set(Some(bounds.origin.y)))
-        .on_press(move || b.action(Action::Complete(index)))
+        .on_press(on_press)
         .test_id(&format!("complete-{index}"))
-        .child(
-            text(token)
-                .text_color(ACCENT)
-                .font_weight(FontWeight::SEMIBOLD),
+}
+
+fn mention_row(
+    b: Bridge,
+    index: usize,
+    m: MentionCandidate,
+    selected: Signal<usize>,
+    scroller: ElementRef,
+) -> View {
+    let role_badge = m.role.badge();
+    let handle_text = if !m.username.is_empty() {
+        format!("@{}", m.username)
+    } else {
+        "按姓名提及".into()
+    };
+    tracked_option_row(index, selected, scroller, move || {
+        b.action(Action::Complete(index))
+    })
+    .child(
+        row()
+            .gap_2()
+            .items_center()
+            .child(avatar::chat_face(
+                b,
+                m.user_id,
+                &m.name,
+                m.avatar_file_id,
+                m.online,
+                32.,
+                PANEL,
+            ))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        row()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                text(m.name)
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK)
+                                    .truncate(),
+                            )
+                            .child(role_badge.map(|badge| {
+                                text(badge)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ACCENT)
+                                    .bg(FIELD)
+                                    .px_1()
+                                    .rounded_md()
+                            })),
+                    )
+                    .child(
+                        note(handle_text)
+                            .text_color(if !m.username.is_empty() {
+                                ACCENT
+                            } else {
+                                MUTED
+                            })
+                            .truncate(),
+                    ),
+            ),
+    )
+}
+
+fn command_row(
+    b: Bridge,
+    index: usize,
+    c: CommandCandidate,
+    from_menu: bool,
+    selected: Signal<usize>,
+    scroller: ElementRef,
+) -> View {
+    let bot_label = if !c.bot_username.is_empty() {
+        c.bot_username.clone()
+    } else {
+        "B".into()
+    };
+    tracked_option_row(index, selected, scroller, move || {
+        if from_menu {
+            b.dispatch(Cmd::RunBotCommand {
+                index,
+                send_now: true,
+            });
+        } else {
+            b.action(Action::Complete(index));
+        }
+    })
+    .child(
+        row()
+            .gap_2()
+            .items_center()
+            .child(
+                (c.bot_user_id > 0)
+                    .then(|| avatar::face(b, c.bot_user_id, &bot_label, c.bot_avatar_file_id, 28.)),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        text(c.insert)
+                            .text_size(px(13.5))
+                            .text_color(ACCENT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate(),
+                    )
+                    .child((!c.description.is_empty()).then(|| note(c.description).truncate())),
+            )
+            .child(
+                button("填入", move || {
+                    b.dispatch(Cmd::RunBotCommand {
+                        index,
+                        send_now: false,
+                    });
+                })
+                .flex_none()
+                .test_id(&format!("cmd-fill-{index}")),
+            ),
+    )
+}
+
+fn emoji_row(
+    b: Bridge,
+    index: usize,
+    e: EmojiCandidate,
+    selected: Signal<usize>,
+    scroller: ElementRef,
+) -> View {
+    tracked_option_row(index, selected, scroller, move || {
+        b.action(Action::Complete(index))
+    })
+    .child(
+        row()
+            .gap_2()
+            .items_center()
+            .child(text(e.emoji).text_size(px(20.)))
+            .child(note(e.shortcode)),
+    )
+}
+
+fn inline_thumb(b: Bridge, item: &InlineResultItem, size: f32) -> View {
+    let has_emoji = !item.emoji.is_empty();
+    let fallback_label = if has_emoji {
+        item.emoji.clone()
+    } else {
+        item.kind.label().to_owned()
+    };
+    let font_size = if has_emoji { 24. } else { 11. };
+    let box_view = view()
+        .w(px(size))
+        .h(px(size))
+        .flex_none()
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(FIELD)
+        .items_center()
+        .justify_center();
+    let Some(file_id) = item.thumb_file_id else {
+        return box_view.child(
+            text(fallback_label)
+                .text_size(px(font_size))
+                .text_color(MUTED),
+        );
+    };
+    box_view.child(
+        when(
+            move || b.avatar_ready(file_id),
+            move || {
+                b.avatar(file_id).map(|src| {
+                    image(src)
+                        .object_fit(nsh_core::ResizeMode::Cover)
+                        .w_full()
+                        .h_full()
+                })
+            },
         )
-        .child((!label.is_empty()).then(|| note(label)))
+        .otherwise(move || {
+            text(fallback_label.clone())
+                .text_size(px(font_size))
+                .text_color(MUTED)
+        }),
+    )
+}
+
+fn inline_bot_body(
+    b: Bridge,
+    session: InlineBotSession,
+    selected: Signal<usize>,
+    scroller: ElementRef,
+) -> View {
+    let mut container = view().gap_1();
+    if let Some(btn) = session.button {
+        container = container.child(
+            button(btn.text, move || b.dispatch(Cmd::TriggerInlineBotButton))
+                .w_full()
+                .test_id("inline-bot-btn"),
+        );
+    }
+    if session.results.is_empty() {
+        let msg = if session.loading {
+            "正在向机器人查询结果…"
+        } else if session.failed {
+            "行内查询失败，请稍后重试"
+        } else {
+            "暂无匹配的行内结果"
+        };
+        return container.child(note(msg).px_2().py_3().self_center());
+    }
+    let has_more = !session.next_offset.is_empty() && !session.loading;
+    let body = match session.layout {
+        InlineLayout::Grid => {
+            let mut grid = view().gap_1();
+            for chunk in session
+                .results
+                .into_iter()
+                .enumerate()
+                .collect::<Vec<_>>()
+                .chunks(3)
+            {
+                grid = grid.child(row().gap_1().children(chunk.iter().map(|(i, item)| {
+                    let index = *i;
+                    let active = move || selected.get() == index;
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .p_1()
+                        .rounded_lg()
+                        .items_center()
+                        .gap_1()
+                        .role(AccessibilityRole::Option)
+                        .accessibility_state(move || nsh_core::AccessibilityState {
+                            selected: active(),
+                            ..Default::default()
+                        })
+                        .bg(move || if active() { ACTIVE } else { FIELD })
+                        .hover(|s| s.bg(SURFACE_HOVER))
+                        .test_id(&format!("complete-{index}"))
+                        .on_press(move || b.dispatch(Cmd::SendInlineResult(index)))
+                        .child(inline_thumb(b, item, 64.))
+                        .child(
+                            text(item.title.clone())
+                                .text_size(px(11.))
+                                .text_color(MUTED)
+                                .truncate(),
+                        )
+                })));
+            }
+            grid
+        }
+        InlineLayout::List => {
+            view()
+                .gap(px(2.))
+                .children(session.results.into_iter().enumerate().map(|(i, item)| {
+                    let kind_tag = item.kind.label();
+                    let thumb = inline_thumb(b, &item, 40.);
+                    tracked_option_row(i, selected, scroller, move || {
+                        b.dispatch(Cmd::SendInlineResult(i))
+                    })
+                    .child(
+                        row().gap_2().items_center().child(thumb).child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    row()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            text(item.title)
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(INK)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(kind_tag)
+                                                .text_size(px(10.))
+                                                .text_color(MUTED)
+                                                .bg(FIELD)
+                                                .px_1()
+                                                .rounded_md(),
+                                        ),
+                                )
+                                .child(
+                                    (!item.description.is_empty())
+                                        .then(|| note(item.description).truncate()),
+                                ),
+                        ),
+                    )
+                }))
+        }
+    };
+    container = container.child(body);
+    if has_more {
+        container = container.child(
+            button("加载更多结果", move || {
+                b.dispatch(Cmd::LoadMoreInlineResults)
+            })
+            .self_center()
+            .test_id("inline-load-more"),
+        );
+    }
+    container
+}
+
+fn reply_button_label(button: &teleaf_core::store::ReplyButton) -> String {
+    match &button.kind {
+        ReplyButtonKind::Text => button.text.clone(),
+        ReplyButtonKind::RequestPhoneNumber => format!("📞 {}", button.text),
+        ReplyButtonKind::RequestPoll { .. } => format!("📊 {}", button.text),
+        ReplyButtonKind::WebApp(_) => format!("🌐 {}", button.text),
+    }
 }
 
 fn extras(
     b: Bridge,
     selected: Signal<usize>,
-    suggestions: Memo<Vec<(String, String)>>,
+    popup: Memo<Option<ComposerPopup>>,
     composer_height: Signal<f32>,
 ) -> AnyElement {
     dynamic(move || {
-        let completions = suggestions.get();
+        let current = popup.get();
         b.read(D::CHAT_INFO | D::OVERLAY, |s| {
-            if !completions.is_empty() {
+            if let Some(p) = current {
                 let scroller = element_ref();
+                let header_title = p.title();
+                let body = match p.mode {
+                    PopupMode::Mentions { items, loading, .. } => {
+                        if items.is_empty() && loading {
+                            view().child(note("正在搜索群成员…").px_2().py_3().self_center())
+                        } else {
+                            view().children(
+                                items
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, m)| mention_row(b, i, m, selected, scroller)),
+                            )
+                        }
+                    }
+                    PopupMode::Commands {
+                        items, from_menu, ..
+                    } => view().children(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, c)| command_row(b, i, c, from_menu, selected, scroller)),
+                    ),
+                    PopupMode::Emoji { items, .. } => view().children(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, e)| emoji_row(b, i, e, selected, scroller)),
+                    ),
+                    PopupMode::InlineBot(session) => {
+                        inline_bot_body(b, session, selected, scroller)
+                    }
+                };
                 return Some(
                     view()
                         .absolute()
@@ -622,16 +1190,34 @@ fn extras(
                         .shadow_md()
                         .rounded_xl()
                         .p_1()
+                        .gap_1()
+                        .test_id("composer-popup")
+                        .child(
+                            row()
+                                .px_2()
+                                .py(px(2.))
+                                .items_center()
+                                .child(
+                                    text(header_title)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(MUTED)
+                                        .flex_1()
+                                        .truncate(),
+                                )
+                                .child(
+                                    icon_btn(Icon::Close, "关闭浮窗", move || {
+                                        b.dispatch(Cmd::DismissCompletion)
+                                    })
+                                    .test_id("popup-close"),
+                                ),
+                        )
                         .child(
                             scroll()
                                 .element_ref(&scroller)
                                 .role(AccessibilityRole::Listbox)
-                                .max_h(px(220.))
-                                .child(view().children(completions.into_iter().enumerate().map(
-                                    |(i, (token, label))| {
-                                        completion_row(b, i, token, label, selected, scroller)
-                                    },
-                                ))),
+                                .max_h(px(260.))
+                                .child(body),
                         )
                         .into_element(),
                 );
@@ -650,10 +1236,11 @@ fn extras(
                 let mut index = 0;
                 panel = panel.child(scroll().max_h(px(128.)).child(view().gap_1().children(
                     k.rows.iter().map(|keys| {
-                        row().gap_1().children(keys.iter().map(|label| {
+                        row().gap_1().children(keys.iter().map(|btn| {
                             let i = index;
                             index += 1;
-                            action(b, label, Action::BotSend(i)).flex_1()
+                            let label = reply_button_label(btn);
+                            action(b, &label, Action::BotSend(i)).flex_1()
                         }))
                     }),
                 )));

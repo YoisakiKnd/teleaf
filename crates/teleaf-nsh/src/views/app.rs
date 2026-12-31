@@ -30,12 +30,14 @@ pub fn shell(b: Bridge) -> AnyElement {
             s.demo || (s.auth.state == "authorizationStateReady" && s.auth.setup.is_none())
         })
     });
+    let locked = computed(move || b.read(D::AUTH, |s| s.security.locked));
+    let unlock_input = signal(String::new());
     keyboard_avoiding_view()
         .bg(BG)
         .text_color(INK)
         .text_size(px(14.5))
         .child(when(
-            move || b.read(D::OVERLAY, |s| s.proxy.open && !s.show_settings),
+            move || !locked.get() && b.read(D::OVERLAY, |s| s.proxy.open && !s.show_settings),
             move || {
                 overlays::sheet(b, "代理设置", proxy::panel(b), move || {
                     overlays::dismiss(b, Layer::Proxy)
@@ -44,7 +46,57 @@ pub fn shell(b: Bridge) -> AnyElement {
         ))
         .child(overlays::notices(b))
         .child(dynamic(move || {
-            if ready.get() {
+            if locked.get() {
+                view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .test_id("lock-screen")
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(360.))
+                            .p_6()
+                            .gap_3()
+                            .bg(PANEL)
+                            .rounded_2xl()
+                            .border_1()
+                            .border_color(DIVIDER)
+                            .shadow_md()
+                            .child(
+                                row()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(chrome::mark(36.))
+                                    .child(heading("Teleaf 已锁定").text_size(px(18.))),
+                            )
+                            .child(note("请输入本地锁屏密码以继续使用"))
+                            .child(
+                                field("本地锁屏密码")
+                                    .masked(true)
+                                    .auto_focus(true)
+                                    .max_length(64)
+                                    .test_id("unlock-input")
+                                    .value(move || unlock_input.get())
+                                    .on_change(move |v: &str| unlock_input.set(v.to_owned()))
+                                    .on_submit(move |_: &str| {
+                                        let code = unlock_input.get_untracked();
+                                        unlock_input.set(String::new());
+                                        b.dispatch(Cmd::UnlockApp(code));
+                                    }),
+                            )
+                            .child(
+                                btn_primary("解锁", move || {
+                                    let code = unlock_input.get_untracked();
+                                    unlock_input.set(String::new());
+                                    b.dispatch(Cmd::UnlockApp(code));
+                                })
+                                .test_id("unlock-submit"),
+                            ),
+                    )
+                    .into_element()
+            } else if ready.get() {
                 workspace(b, options)
             } else {
                 auth::login(b)
@@ -563,6 +615,58 @@ fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
     view()
         .flex_1()
         .child(desktop.map(|d| chrome::title(b, d, active, overlay_list)))
+        .child(dynamic(move || {
+            let (call, has_audio) = b.read(D::ACTIVE_CHAT | D::OVERLAY | D::NOTICE, |s| {
+                Some((s.calls.active_call.clone()?, s.calls.has_audio_backend()))
+            })?;
+            let status = call.phase.label(call.is_outgoing);
+            let incoming_pending =
+                !call.is_outgoing && call.phase == teleaf_core::calls::CallPhase::Pending;
+            let title = if has_audio {
+                format!("语音通话 · {} · {status}", call.peer_name)
+            } else {
+                format!(
+                    "收到语音通话提醒 · {}（当前轻量版暂不支持通话音频，请在手机端接听）",
+                    call.peer_name
+                )
+            };
+            Some(
+                row()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .bg(ACTIVE)
+                    .border_b_1()
+                    .border_b_color(DIVIDER)
+                    .test_id("call-banner")
+                    .child(icon_sized(Icon::Mic, 16., ACCENT))
+                    .child(
+                        text(title)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK)
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .child((has_audio && incoming_pending).then(|| {
+                        btn_primary("接听", move || b.dispatch(Cmd::AcceptVoiceCall))
+                            .test_id("call-accept-btn")
+                    }))
+                    .child(has_audio.then(|| {
+                        button(
+                            if call.muted { "取消静音" } else { "静音" },
+                            move || b.dispatch(Cmd::ToggleCallMute),
+                        )
+                        .test_id("call-mute-btn")
+                    }))
+                    .child(
+                        btn_danger(if has_audio { "挂断" } else { "拒接" }, move || {
+                            b.dispatch(Cmd::DiscardVoiceCall)
+                        })
+                        .test_id("call-hangup-btn"),
+                    ),
+            )
+        }))
         .child(dynamic(move || {
             let compact = compact_navigation.get();
             let single = list_only.get();

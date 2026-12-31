@@ -933,6 +933,9 @@ pub fn mouse(app: &mut App, worker: &TdWorker, mouse: MouseEvent) -> bool {
                     ActionMenu => app.action_menu.unwrap().saturating_add_signed(direction),
                     Topics => app.topic_cursor.saturating_add_signed(direction),
                     Proxy => app.proxy.selected.saturating_add_signed(direction),
+                    PollCreator | Contacts | FolderEditor | ScheduledMessages | StoryViewer => {
+                        return false;
+                    }
                 };
                 return scroll_modal(app, top);
             }

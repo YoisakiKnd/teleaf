@@ -8,5 +8,27 @@
     "linux-x86_64": "997069633f54306ada33776d2c4a530017d2e7325a22e0f12701d52438c37383",
     "windows-aarch64": "ff37a0edc69c738d5b91bafea53a88983f97be4844b107f8b938f8fd4ff57559",
     "windows-x86_64": "20f226518578b040028556bb862668f6802d16d3a5726df3dccb867dca4e9de1"
+  },
+  "mobile": {
+    "ios-xcframework": {
+      "required": [
+        "TDLib.xcframework/Info.plist"
+      ],
+      "any_of": [
+        "TDLib.xcframework/ios-arm64/libtdjson.a",
+        "TDLib.xcframework/ios-arm64/libtdjson.dylib",
+        "TDLib.xcframework/ios-arm64_x86_64-simulator/libtdjson.a"
+      ]
+    },
+    "android-arm64-v8a": {
+      "required": [
+        "jniLibs/arm64-v8a/libtdjson.so"
+      ]
+    },
+    "android-x86_64": {
+      "required": [
+        "jniLibs/x86_64/libtdjson.so"
+      ]
+    }
   }
 }

@@ -39,13 +39,17 @@ pub(super) fn card(
     tile_size: Option<(f32, f32)>,
 ) -> AnyElement {
     let id = m.id;
-    if media.kind.is_inline_image() || media.kind == MediaKind::Video {
+    if media.kind.is_inline_image() || matches!(media.kind, MediaKind::Video | MediaKind::VideoNote)
+    {
         let file = media.file_id;
         let detail = media.detail_file().0;
         let animated = media.kind == MediaKind::Animation;
         let sticker = is_sticker(m, media);
-        let video = media.kind == MediaKind::Video;
-        let (w, h) = if let Some(dims) = tile_size {
+        let video_note = media.kind == MediaKind::VideoNote;
+        let video = matches!(media.kind, MediaKind::Video | MediaKind::VideoNote);
+        let (w, h) = if video_note {
+            (200., 200.)
+        } else if let Some(dims) = tile_size {
             dims
         } else if m.info.media_aspect > 0 {
             fit_media_box(u32::from(m.info.media_aspect), 64, sticker)
@@ -59,11 +63,20 @@ pub(super) fn card(
             .as_ref()
             .map(|m| (m.duration_secs, m.size_bytes));
         let mut container = view()
-            .test_id(&format!("preview-{id}"))
+            .test_id(&format!(
+                "{}-{id}",
+                if video_note { "videonote" } else { "preview" }
+            ))
             .w(px(w))
             .max_w(percentage(1.))
             .h(px(h))
-            .rounded(px(if tile_size.is_some() { 6. } else { 12. }))
+            .rounded(px(if video_note {
+                100.
+            } else if tile_size.is_some() {
+                6.
+            } else {
+                12.
+            }))
             .overflow_hidden()
             .items_center()
             .justify_center();
@@ -291,8 +304,28 @@ pub(super) fn card(
         {
             return Some(voice.card(b, id, file, path, meta.map_or(0, |m| m.duration_secs)));
         }
+        if kind == MediaKind::Audio
+            && let (Some(voice), Some(path)) = (voice, path.as_deref())
+        {
+            let title = meta
+                .map(|m| m.title.as_str())
+                .filter(|t| !t.is_empty())
+                .or_else(|| meta.map(|m| m.file_name.as_str()).filter(|f| !f.is_empty()))
+                .unwrap_or("音乐")
+                .to_owned();
+            let performer = meta.map(|m| m.performer.clone()).unwrap_or_default();
+            return Some(voice.audio_card(
+                b,
+                id,
+                file,
+                path,
+                (title, performer),
+                meta.map_or(0, |m| m.duration_secs),
+            ));
+        }
         let (kind_label, kind_icon) = match kind {
             MediaKind::Voice => ("语音消息", Icon::Mic),
+            MediaKind::Audio => ("音乐", Icon::Play),
             _ => ("文件", Icon::File),
         };
 

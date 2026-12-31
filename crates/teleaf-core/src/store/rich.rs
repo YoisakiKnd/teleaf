@@ -117,6 +117,13 @@ impl PollInfo {
         format!("{mark} {text}{stats}")
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChecklistTask {
+    pub id: i32,
+    pub text: String,
+    pub completed: bool,
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Detail {
     Location {
@@ -136,6 +143,10 @@ pub enum Detail {
     Call {
         reason: &'static str,
         duration: i64,
+    },
+    Checklist {
+        title: String,
+        tasks: Vec<ChecklistTask>,
     },
     Service {
         label: &'static str,
@@ -216,7 +227,33 @@ impl Detail {
                 service("抽奖活动", format!("{} 位获奖者", num("winner_count")), 0)
             }
             "messagePaidMedia" => service("付费媒体", format!("{} 星币", num("star_count")), 0),
-            "messageChecklist" => service("清单", field("/checklist/title/text"), 0),
+            "messageChecklist" => {
+                let tasks: Vec<ChecklistTask> = c["checklist"]["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(32)
+                    .filter_map(|t| {
+                        let id = integer(t.get("id")) as i32;
+                        let text = formatted(&t["text"], 128);
+                        (!text.is_empty()).then(|| ChecklistTask {
+                            id,
+                            text,
+                            completed: t["completed_by_user_id"].as_i64().is_some_and(|u| u > 0)
+                                || t["is_completed"] == true
+                                || t["completion_date"].as_i64().is_some_and(|d| d > 0),
+                        })
+                    })
+                    .collect();
+                if tasks.is_empty() {
+                    service("清单", field("/checklist/title/text"), 0)
+                } else {
+                    Self::Checklist {
+                        title: field("/checklist/title/text"),
+                        tasks,
+                    }
+                }
+            }
             "messageGame" => service("游戏", field("/game/title"), 0),
             _ => return None,
         }))
@@ -228,6 +265,11 @@ impl Detail {
                 Self::Contact { name, phone } => name.capacity() + phone.capacity(),
                 Self::Dice { emoji, .. } => emoji.capacity(),
                 Self::Call { .. } => 0,
+                Self::Checklist { title, tasks } => {
+                    title.capacity()
+                        + tasks.capacity() * std::mem::size_of::<ChecklistTask>()
+                        + tasks.iter().map(|t| t.text.capacity()).sum::<usize>()
+                }
                 Self::Service { subject, .. } => subject.capacity(),
             }
     }
@@ -247,6 +289,10 @@ impl Detail {
                 duration / 60,
                 duration % 60
             ),
+            Self::Checklist { title, tasks } => {
+                let done = tasks.iter().filter(|t| t.completed).count();
+                format!("[清单] {title} ({done}/{})", tasks.len())
+            }
             Self::Service { label, subject, id } => {
                 let _reference = id;
                 format!("{label} {subject}").trim_end().into()
@@ -465,4 +511,30 @@ fn rich_spoiler_survives_search_and_quote_projections() {
     assert_eq!(m.snippet(0, 100), expected);
     assert_eq!(search_message_preview(&value), expected);
     assert_eq!(m.info.extras().reply.as_ref().unwrap().excerpt, expected);
+}
+
+#[test]
+fn rich_checklist_parses_tasks_and_tracks_completion_state() {
+    let value = serde_json::json!({
+        "id": 77,
+        "content": {
+            "@type": "messageChecklist",
+            "checklist": {
+                "title": {"text": "1.0 发布清单"},
+                "tasks": [
+                    {"id": 1, "text": {"text": "补齐语音通话信令"}, "is_completed": true},
+                    {"id": 2, "text": {"text": "验证代码签名与公证"}, "is_completed": false}
+                ]
+            }
+        }
+    });
+    let m = parse_message(&value).unwrap();
+    let Some(Detail::Checklist { title, tasks }) = m.info.extras().detail.as_deref() else {
+        panic!("expected Detail::Checklist");
+    };
+    assert_eq!(title, "1.0 发布清单");
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks[0].completed);
+    assert!(!tasks[1].completed);
+    assert!(m.info.extras().detail.as_ref().unwrap().bytes() > 0);
 }

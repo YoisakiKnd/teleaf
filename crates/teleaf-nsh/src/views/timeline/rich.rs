@@ -374,7 +374,9 @@ impl Rich<'_> {
                                 .messages
                                 .iter()
                                 .find(|m| m.id == target && !s.media_hidden(m))?;
-                            let media = m.media.as_ref().filter(|m| m.kind == MediaKind::Video)?;
+                            let media = m.media.as_ref().filter(|m| {
+                                matches!(m.kind, MediaKind::Video | MediaKind::VideoNote)
+                            })?;
                             let (file, path) = media.detail_file();
                             Some((target, file, path.map(str::to_owned)))
                         })

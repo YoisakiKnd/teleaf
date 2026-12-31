@@ -153,6 +153,11 @@ pub fn dialog(b: Bridge, open: Layer, in_chat: Signal<bool>) -> Dialog {
         }
         Layer::LinkPicker => ("链接与提及", links(b)),
         Layer::InlinePicker => ("Bot 按钮", inline(b)),
+        Layer::PollCreator => ("发起投票", poll_creator(b)),
+        Layer::Contacts => ("通讯录与新建", social::contacts_panel(b, in_chat)),
+        Layer::FolderEditor => ("编辑聊天文件夹", social::folder_editor_panel(b)),
+        Layer::ScheduledMessages => ("定时消息队列", scheduled_messages_panel(b)),
+        Layer::StoryViewer => ("活跃故事", story_viewer_panel(b)),
         Layer::Help => ("快捷键与使用指南", help(b)),
         Layer::Folders => ("切换会话分组", folders(b)),
         Layer::Proxy | Layer::ActionMenu | Layer::Stickers | Layer::Preview | Layer::ChatInfo => {
@@ -160,6 +165,384 @@ pub fn dialog(b: Bridge, open: Layer, in_chat: Signal<bool>) -> Dialog {
         }
     };
     card(b, title, panel, Some(open), move || dismiss(b, open))
+}
+
+fn poll_creator(b: Bridge) -> View {
+    let initial = b.read(D::default(), |s| s.poll_creator.clone());
+    let (q0, opts0, anon0, multi0, quiz0, corr0, exp0, force_reg, force_quiz) = initial
+        .map(|p| {
+            (
+                p.question,
+                p.options,
+                p.is_anonymous,
+                p.allows_multiple_answers,
+                p.is_quiz,
+                p.correct_option,
+                p.explanation,
+                p.force_regular,
+                p.force_quiz,
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                String::new(),
+                vec![String::new(), String::new()],
+                true,
+                false,
+                false,
+                0,
+                String::new(),
+                false,
+                false,
+            )
+        });
+    let question = signal(q0);
+    let options = signal(opts0);
+    let is_anonymous = signal(anon0);
+    let allows_multiple = signal(multi0);
+    let is_quiz = signal(quiz0);
+    let correct_option = signal(corr0);
+    let explanation = signal(exp0);
+    let sync_core = move || {
+        b.dispatch(Cmd::UpdatePollCreator {
+            question: question.get_untracked(),
+            options: options.get_untracked(),
+            is_anonymous: is_anonymous.get_untracked(),
+            allows_multiple_answers: allows_multiple.get_untracked(),
+            is_quiz: is_quiz.get_untracked(),
+            correct_option: correct_option.get_untracked(),
+            explanation: explanation.get_untracked(),
+        });
+    };
+    view()
+        .flex_1()
+        .gap_2()
+        .test_id("poll-creator")
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .gap_2()
+                    .child(note("投票问题"))
+                    .child(
+                        field("输入问题…")
+                            .auto_focus(true)
+                            .max_length(255)
+                            .test_id("poll-question")
+                            .value(move || question.get())
+                            .on_change(move |v: &str| {
+                                question.set(v.to_owned());
+                                sync_core();
+                            }),
+                    )
+                    .child(note("投票选项（2–10 项）"))
+                    .child(dynamic(move || {
+                        let opts = options.get();
+                        let len = opts.len();
+                        let quiz_on = is_quiz.get();
+                        let cur_correct = correct_option.get().min(len.saturating_sub(1));
+                        let mut col = view().gap_1();
+                        for (i, val) in opts.into_iter().enumerate() {
+                            col = col.child(
+                                row()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(quiz_on.then(|| {
+                                        chip(
+                                            if cur_correct == i {
+                                                "正解"
+                                            } else {
+                                                "设正解"
+                                            },
+                                            cur_correct == i,
+                                            move || {
+                                                correct_option.set(i);
+                                                sync_core();
+                                            },
+                                        )
+                                        .test_id(&format!("poll-correct-{i}"))
+                                    }))
+                                    .child(
+                                        field(&format!("选项 {}", i + 1))
+                                            .flex_1()
+                                            .max_length(100)
+                                            .test_id(&format!("poll-opt-{i}"))
+                                            .value(val)
+                                            .on_change(move |v: &str| {
+                                                options.update(|list| {
+                                                    if let Some(slot) = list.get_mut(i) {
+                                                        *slot = v.to_owned();
+                                                    }
+                                                });
+                                                sync_core();
+                                            }),
+                                    )
+                                    .child((len > 2).then(|| {
+                                        icon_btn(Icon::Trash, "移除选项", move || {
+                                            options.update(|list| {
+                                                if list.len() > 2 && i < list.len() {
+                                                    list.remove(i);
+                                                }
+                                            });
+                                            sync_core();
+                                        })
+                                    })),
+                            );
+                        }
+                        if len < 10 {
+                            col = col.child(
+                                button("+ 添加选项", move || {
+                                    options.update(|list| {
+                                        if list.len() < 10 {
+                                            list.push(String::new());
+                                        }
+                                    });
+                                    sync_core();
+                                })
+                                .self_start()
+                                .test_id("poll-add-opt"),
+                            );
+                        }
+                        col
+                    }))
+                    .child(dynamic(move || {
+                        let anon = is_anonymous.get();
+                        let multi = allows_multiple.get();
+                        let quiz = is_quiz.get();
+                        view()
+                            .gap_1()
+                            .child(
+                                toggle_switch("匿名投票", anon, move || {
+                                    is_anonymous.set(!anon);
+                                    sync_core();
+                                })
+                                .test_id("poll-anon"),
+                            )
+                            .child((!quiz).then(|| {
+                                toggle_switch("允许多选", multi, move || {
+                                    allows_multiple.set(!multi);
+                                    sync_core();
+                                })
+                                .test_id("poll-multi")
+                            }))
+                            .child((!force_reg && !force_quiz).then(|| {
+                                toggle_switch("测验模式（Quiz）", quiz, move || {
+                                    is_quiz.set(!quiz);
+                                    if !quiz {
+                                        allows_multiple.set(false);
+                                    }
+                                    sync_core();
+                                })
+                                .test_id("poll-quiz")
+                            }))
+                    }))
+                    .child(when(
+                        move || is_quiz.get(),
+                        move || {
+                            view().gap_1().child(note("测验解析（选填）")).child(
+                                field("答错或答对后显示的说明…")
+                                    .max_length(200)
+                                    .test_id("poll-explanation")
+                                    .value(move || explanation.get())
+                                    .on_change(move |v: &str| {
+                                        explanation.set(v.to_owned());
+                                        sync_core();
+                                    }),
+                            )
+                        },
+                    )),
+            ),
+        )
+        .child(
+            row().justify_end().gap_2().child(cancel(b)).child(
+                btn_primary("发起投票", move || {
+                    sync_core();
+                    b.dispatch(Cmd::SubmitPollCreator);
+                })
+                .test_id("poll-submit"),
+            ),
+        )
+}
+
+fn scheduled_messages_panel(b: Bridge) -> View {
+    view()
+        .flex_1()
+        .gap_2()
+        .test_id("scheduled-messages")
+        .child(scroll().flex_1().child(dynamic(move || {
+            b.read(D::OVERLAY, |s| {
+                if s.security.scheduled_messages.is_empty() {
+                    return view()
+                        .py_8()
+                        .items_center()
+                        .child(note("当前会话暂无待发定时消息"));
+                }
+                view()
+                    .gap_2()
+                    .children(s.security.scheduled_messages.iter().map(|m| {
+                        let mid = m.id;
+                        let when_label = if m.when_online {
+                            "对方在线时发送".into()
+                        } else if let Some(ts) = m.send_date
+                            && let Some(st) = teleaf_core::calendar::local(i64::from(ts))
+                        {
+                            format!("定时 {} {}", st.date(), st.time())
+                        } else {
+                            "定时发送".into()
+                        };
+                        let next_hour = m
+                            .send_date
+                            .unwrap_or_else(|| teleaf_core::store::unix_now() as i32)
+                            .saturating_add(3600);
+                        view()
+                            .p_3()
+                            .rounded_xl()
+                            .bg(FIELD)
+                            .gap_1()
+                            .child(text(m.text.clone()).text_size(px(13.5)))
+                            .child(note(when_label).text_color(ACCENT))
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(btn_primary("立即发送", move || {
+                                        b.dispatch(Cmd::SendScheduledNow(mid))
+                                    }))
+                                    .child(button("推迟 1 小时", move || {
+                                        b.dispatch(Cmd::RescheduleMessage {
+                                            message_id: mid,
+                                            send_date: next_hour,
+                                        })
+                                    }))
+                                    .child(btn_danger("删除", move || {
+                                        b.dispatch(Cmd::DeleteScheduledMessage(mid))
+                                    })),
+                            )
+                    }))
+            })
+        })))
+}
+
+fn story_viewer_panel(b: Bridge) -> View {
+    view()
+        .flex_1()
+        .gap_3()
+        .test_id("story-viewer")
+        .child(dynamic(move || {
+            b.read(D::OVERLAY, |s| {
+                let Some(viewer) = &s.calls.story_viewer else {
+                    return view().child(note("故事已关闭"));
+                };
+                if viewer.loading {
+                    return view().py_8().items_center().child(note("正在加载故事…"));
+                }
+                let total = viewer.stories.len();
+                let Some(story) = viewer.stories.get(viewer.current) else {
+                    return view()
+                        .py_8()
+                        .items_center()
+                        .child(note("当前会话暂无活跃故事"));
+                };
+                let idx = viewer.current + 1;
+                let media_stage =
+                    if let (Some(fid), Some(path)) = (story.file_id, story.media_path.clone()) {
+                        let key = (
+                            fid,
+                            480,
+                            480,
+                            teleaf_core::media::View {
+                                preview: true,
+                                ..Default::default()
+                            },
+                        );
+                        let src = b.tile_source(key, path);
+                        let is_video = story.is_video;
+                        dynamic(move || match src.get() {
+                            Some(pixels) => view()
+                                .w_full()
+                                .h(px(240.))
+                                .rounded_xl()
+                                .overflow_hidden()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    image(pixels)
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(nsh_core::ResizeMode::Contain)
+                                        .test_id("story-image"),
+                                )
+                                .child(is_video.then(|| {
+                                    note("视频故事封面")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(PANEL)
+                                        .text_color(ACCENT)
+                                }))
+                                .into_element(),
+                            None => note("正在解码故事画面…").into_element(),
+                        })
+                        .into_element()
+                    } else {
+                        icon_sized(
+                            if story.is_video {
+                                Icon::Play
+                            } else {
+                                Icon::Details
+                            },
+                            32.,
+                            ACCENT,
+                        )
+                        .into_element()
+                    };
+                view()
+                    .flex_1()
+                    .gap_3()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(note(format!("第 {idx} / {total} 条")).text_color(ACCENT))
+                            .child(note(if story.viewed { "已读" } else { "未读" })),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_h(px(220.))
+                            .p_4()
+                            .rounded_2xl()
+                            .bg(FIELD)
+                            .justify_center()
+                            .items_center()
+                            .gap_2()
+                            .child(media_stage)
+                            .child(
+                                text(if story.caption.is_empty() {
+                                    "（无文字说明）".into()
+                                } else {
+                                    story.caption.clone()
+                                })
+                                .text_size(px(15.)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                button("上一条", move || b.dispatch(Cmd::StepStory(-1)))
+                                    .disabled(viewer.current == 0)
+                                    .test_id("story-prev"),
+                            )
+                            .child(
+                                button("关闭", move || b.dispatch(Cmd::CloseStoryViewer))
+                                    .test_id("story-close"),
+                            )
+                            .child(
+                                btn_primary("下一条", move || b.dispatch(Cmd::StepStory(1)))
+                                    .disabled(viewer.current + 1 >= total)
+                                    .test_id("story-next"),
+                            ),
+                    )
+            })
+        }))
 }
 
 fn help(_b: Bridge) -> View {
@@ -291,18 +674,44 @@ fn folders(b: Bridge) -> View {
         .flex_1()
         .gap_2()
         .test_id("folders")
+        .child(
+            row()
+                .justify_between()
+                .child(note("点击切换分组，自定义文件夹支持编辑与排序"))
+                .child(
+                    btn_primary("+ 新建文件夹", move || {
+                        b.dispatch(Cmd::OpenFolderEditor(None))
+                    })
+                    .test_id("folder-create-btn"),
+                ),
+        )
         .child(scroll().flex_1().child(dynamic(move || {
             b.read(D::CHAT_LIST | D::OVERLAY, |s| {
+                let folder_ids: Vec<i32> = s
+                    .store
+                    .folders
+                    .iter()
+                    .filter_map(|f| match f.list {
+                        teleaf_core::store::ChatList::Folder(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
                 view()
                     .gap_2()
                     .children(s.store.chat_lists().into_iter().enumerate().map(
                         |(i, (list, title))| {
                             let active = s.store.selected_list == list;
                             let unread = s.store.list_unread(list);
+                            let custom_id = match list {
+                                teleaf_core::store::ChatList::Folder(id) => Some(id),
+                                _ => None,
+                            };
+                            let custom_pos =
+                                custom_id.and_then(|id| folder_ids.iter().position(|&x| x == id));
                             let mut item = row()
                                 .px_3()
                                 .py_2()
-                                .gap_3()
+                                .gap_2()
                                 .rounded_xl()
                                 .bg(if active { ACTIVE } else { FIELD })
                                 .hover(|s| s.bg(SURFACE_HOVER))
@@ -320,6 +729,38 @@ fn folders(b: Bridge) -> View {
                                         .text_size(px(14.))
                                         .font_weight(FontWeight::MEDIUM),
                                 );
+                            if let (Some(fid), Some(pos)) = (custom_id, custom_pos) {
+                                let ids_up = folder_ids.clone();
+                                let ids_down = folder_ids.clone();
+                                if pos > 0 {
+                                    item = item.child(icon_btn(
+                                        Icon::ChevronUp,
+                                        "上移",
+                                        move || {
+                                            let mut next = ids_up.clone();
+                                            next.swap(pos, pos - 1);
+                                            b.dispatch(Cmd::ReorderChatFolders(next));
+                                        },
+                                    ));
+                                }
+                                if pos + 1 < folder_ids.len() {
+                                    item = item.child(icon_btn(
+                                        Icon::ChevronDown,
+                                        "下移",
+                                        move || {
+                                            let mut next = ids_down.clone();
+                                            next.swap(pos, pos + 1);
+                                            b.dispatch(Cmd::ReorderChatFolders(next));
+                                        },
+                                    ));
+                                }
+                                item = item.child(
+                                    button("编辑", move || {
+                                        b.dispatch(Cmd::OpenFolderEditor(Some(fid)))
+                                    })
+                                    .test_id(&format!("edit-folder-{fid}")),
+                                );
+                            }
                             if unread > 0 {
                                 item = item.child(
                                     note(unread.to_string())

@@ -1,17 +1,15 @@
 # Teleaf Native Shell
 
-## Desktop preview
+## Native desktop client (`teleaf`)
 
-Extract the entire archive. Launch `teleaf-nsh` on Linux (GTK 4.14+),
-`teleaf-nsh.exe` on Windows, or `Teleaf.app` on macOS. Keep the bundled
-TDLib directory next to the executable. These are test builds, not signed
-installer releases; the macOS bundle is ad-hoc signed, not notarized.
-Use `--demo` for offline testing. Use `--check` to load TDLib without a
+Extract the entire `teleaf-<version>-<platform>` archive. Launch `teleaf` on Linux (GTK 4.14+),
+`teleaf.exe` on Windows, or `Teleaf.app` on macOS. (The standalone terminal client is distributed separately as `teleaf-tui`.) Keep the bundled
+TDLib directory next to the executable. Use `--demo` for offline testing, or `--check` / `--version` without a
 display, database or login. For example:
 
 ```sh
-./teleaf-nsh --demo                         # Linux
-./Teleaf.app/Contents/MacOS/teleaf-nsh --demo  # macOS
+./teleaf --demo                         # Linux
+./Teleaf.app/Contents/MacOS/teleaf --demo  # macOS
 ```
 
 The Windows application icon is embedded in the EXE, and the macOS icon is

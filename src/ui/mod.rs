@@ -241,6 +241,83 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             DeleteConfirm => delete_confirm_dialog(frame, app, area),
             Topics => topics_dialog(frame, app, area),
             Choice => choice_dialog(frame, app, area),
+            PollCreator => {
+                let inner = modal(frame, app, centered(area, 52, 12), "发起投票");
+                let text = app
+                    .poll_creator
+                    .as_ref()
+                    .map(|p| {
+                        format!(
+                            "问题：{}\n选项数：{}\nEnter 提交 · Esc 关闭",
+                            if p.question.is_empty() {
+                                "（未填写）"
+                            } else {
+                                &p.question
+                            },
+                            p.options.iter().filter(|o| !o.trim().is_empty()).count()
+                        )
+                    })
+                    .unwrap_or_default();
+                frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+            }
+            Contacts => {
+                let inner = modal(frame, app, centered(area, 52, 14), "通讯录");
+                let list = app
+                    .contacts_list("")
+                    .into_iter()
+                    .take(10)
+                    .map(|c| format!("• {} ({})", c.name, c.user_id))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                frame.render_widget(
+                    Paragraph::new(if list.is_empty() {
+                        "暂无联系人 · Esc 关闭".into()
+                    } else {
+                        list
+                    })
+                    .wrap(Wrap { trim: false }),
+                    inner,
+                );
+            }
+            FolderEditor => {
+                let inner = modal(frame, app, centered(area, 52, 10), "编辑聊天文件夹");
+                let name = app
+                    .social
+                    .folder_editor
+                    .as_ref()
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("");
+                frame.render_widget(
+                    Paragraph::new(format!("名称：{name}\nEsc 关闭")).wrap(Wrap { trim: false }),
+                    inner,
+                );
+            }
+            ScheduledMessages => {
+                let inner = modal(frame, app, centered(area, 54, 14), "定时消息队列");
+                let text = if app.security.scheduled_messages.is_empty() {
+                    "暂无待发定时消息 · Esc 关闭".into()
+                } else {
+                    app.security
+                        .scheduled_messages
+                        .iter()
+                        .take(10)
+                        .map(|m| format!("• {}", m.text))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+            }
+            StoryViewer => {
+                let inner = modal(frame, app, centered(area, 54, 12), "活跃故事");
+                let text = app
+                    .calls
+                    .story_viewer
+                    .as_ref()
+                    .and_then(|v| v.stories.get(v.current))
+                    .map(|s| format!("{}\n\nEsc 关闭", s.caption))
+                    .unwrap_or_else(|| "暂无活跃故事 · Esc 关闭".into());
+                frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+            }
             LinkPicker => link_picker_dialog(frame, app, area),
             InlinePicker => inline_picker_dialog(frame, app, area),
             InstantView => instant_view_dialog(frame, app, area),
@@ -2147,6 +2224,8 @@ pub(crate) mod tests {
             downloaded_bytes: 1024 * 1024,
             duration_secs: 0,
             downloading: true,
+            title: String::new(),
+            performer: String::new(),
         });
         app.input_mode = InputMode::Send;
         app.draft = "第一行\n第二行\n第三行\n第四行".into();

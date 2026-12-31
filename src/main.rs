@@ -563,6 +563,18 @@ fn handle_overlay_key(app: &mut App, worker: &TdWorker, code: KeyCode, overlay: 
     use ActiveOverlay::*;
     match overlay {
         Choice => app.choice_key(worker, text::edit_key(code)),
+        PollCreator => match code {
+            KeyCode::Esc => app.dismiss_overlay(),
+            KeyCode::Enter => {
+                app.submit_poll_creator(worker);
+            }
+            _ => {}
+        },
+        Contacts | FolderEditor | ScheduledMessages | StoryViewer => {
+            if code == KeyCode::Esc {
+                app.dismiss_overlay();
+            }
+        }
         Proxy => {
             app.handle_proxy_key(worker, text::edit_key(code));
         }
@@ -1004,7 +1016,9 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
         }
         return false;
     }
-    if app.completion_key(text::edit_key(code)) || app.keyboard_key(worker, text::edit_key(code)) {
+    if app.completion_key_with_worker(worker, text::edit_key(code))
+        || app.keyboard_key(worker, text::edit_key(code))
+    {
         return false;
     }
     if !app.has_overlay()
@@ -1080,6 +1094,7 @@ fn handle_ready_key(app: &mut App, worker: &TdWorker, code: KeyCode) -> bool {
                 if !(removed && matches!(key, KeyCode::Backspace | KeyCode::Delete)) {
                     text::edit(&mut app.core.draft, &mut app.core.draft_cursor, key);
                 }
+                app.observe_completion(Instant::now());
             }
         }
         return false;
@@ -1953,6 +1968,9 @@ fn main() {
         restore_terminal();
         previous(info);
     }));
+    if let Ok(dir) = config::Config::data_dir() {
+        teleaf_core::diagnostics::install_crash_hook(dir, env!("CARGO_PKG_VERSION"));
+    }
     let demo = match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Command::DismissNotification) => return,
         Ok(cli::Command::TestNotification) => {
@@ -1970,18 +1988,18 @@ fn main() {
             return;
         }
         Ok(cli::Command::Version) => {
-            println!("Teleaf {}", env!("CARGO_PKG_VERSION"));
+            println!("Teleaf TUI {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         Ok(cli::Command::Check) => {
             match tdlib::runtime_info() {
                 Ok((version, path)) => println!(
-                    "Teleaf {}\nTDLib {version}\n{}",
+                    "Teleaf TUI {}\nTDLib {version}\n{}",
                     env!("CARGO_PKG_VERSION"),
                     path.display()
                 ),
                 Err(error) => {
-                    eprintln!("Teleaf: {error}");
+                    eprintln!("Teleaf TUI: {error}");
                     std::process::exit(1);
                 }
             }

@@ -1,20 +1,20 @@
 # Teleaf 安装与发布
 
-仓库名和命令名使用 **teleaf**。名称结合 Telegram 与 leaf，强调轻量。Cargo 包、TUI 标题和安装命令已使用新名；账号数据目录保留 `tg-tui`，兼容已有登录。
+仓库名为 **teleaf**。自 `v0.5.0` 起，**`teleaf` 代表基于 NSH 的原生桌面图形客户端**（安装包 `teleaf-<版本>-*`，可执行文件 `Teleaf.app` / `teleaf` / `teleaf.exe`），**终端 TUI 版本独立为 `teleaf-tui`**（安装包 `teleaf-tui-<版本>-*`，可执行文件 `teleaf-tui` / `teleaf-tui.exe`）；账号数据目录保留 `tg-tui`，兼容已有登录。
 
 ## 发布流程
 
-### 原生桌面版与终端版
+### 原生桌面版（`teleaf`）与终端版（`teleaf-tui`）
 
-标签触发的 **Release packages** 同时构建终端版并调用 **Native desktop preview** 构建图形版。两组各五个平台的产物全部成功后，核验运行库、凭据、SHA-256 与版本，发布到同一个 Release。标签构建为两个前端注入项目凭据；独立手动预演不注入图形版凭据。包管理器清单仍只指向终端版，预发布不替换稳定版。发布前同步三个 Cargo 包版本、Cargo.lock 与 nsh.json，在 CHANGELOG.md 新建对应版本章节作为发布说明。
+标签触发的 **Release packages** 同时调用 **Native desktop release** 构建原生桌面版（`teleaf-*`）并在矩阵任务中构建终端版（`teleaf-tui-*`）。两组各五个平台的产物全部成功后，核验运行库、凭据、SHA-256 与版本，连同自动生成的 `teleaf.rb`、`teleaf-cask.rb`、`teleaf-tui.rb`、`teleaf.json`、`teleaf-tui.json` 发布到同一个 Release。发布前同步三个 Cargo 包版本、`Cargo.lock` 与 `nsh.json`，在 `CHANGELOG.md` 新建对应版本章节作为发布说明。
 
 **公测版先验证后打标签**：在 main 上手动运行 **Release packages**，将 `prerelease` 填为与 Cargo 版本匹配且尚不存在的预发布标签，例如 `v0.5.0-beta.2`。与标签构建一样，两个前端都使用项目应用凭据。所有平台通过校验后才创建标签和 GitHub Pre-release。留空只生成 Actions artifacts。此入口不能发布稳定版。
 
 ### 原生桌面预演（不发布）
 
-手动运行 **Native desktop preview**，在 Linux、macOS（各 x64 / ARM64）和 Windows x64 原生构建机上测试并打包图形版。仅上传 Actions artifacts，不打标签、不使用项目 API Secrets、不更新稳定版、Homebrew 或 Scoop。版本读取自 `crates/teleaf-nsh/Cargo.toml`，并与 `nsh.json` 保持一致。预览包带 `teleaf-nsh-preview-` 前缀，现有 TUI 发布包名称不变。
+手动运行 **Native desktop release**（`native-preview.yml`），在 Linux、macOS（各 x64 / ARM64）和 Windows x64 原生构建机上测试并打包图形版。仅上传 Actions artifacts，不打标签、不使用项目 API Secrets、不更新稳定版、Homebrew 或 Scoop。版本读取自 `crates/teleaf-nsh/Cargo.toml`，并与 `nsh.json` 保持一致。图形版归档使用 `teleaf-` 前缀，终端 TUI 发布包使用 `teleaf-tui-` 前缀。
 
-本机先运行 `cargo build --locked --release -p teleaf-nsh`，再运行 `python3 scripts/package-release.py --native --binary target/release/teleaf-nsh --version <版本> --output target/native-preview`（Windows 添加 .exe）。保留完整目录并核对 .sha256。运行包内程序的 `--check` 验证 TDLib 路径和版本，再用 `--demo` 进行离线操作。macOS 包为临时签名的 Teleaf.app，执行文件在 Contents/MacOS/ 内。
+本机先运行 `cargo build --locked --release -p teleaf-nsh`，再运行 `python3 scripts/package-release.py --native --binary target/release/teleaf-nsh --version <版本> --output target/native-preview`（Windows 添加 .exe）。保留完整目录并核对 .sha256。运行包内程序的 `teleaf --check` 验证 TDLib 路径和版本，再用 `teleaf --demo` 进行离线操作。macOS 包为 `Teleaf.app`，执行文件在 `Contents/MacOS/teleaf`。
 
 Linux 预演会从压缩包解出程序，在独立 Xvfb 中启动 i3，检查整屏、左右分屏、上下再分屏和恢复。正式发布前仍需检查 Wayland 平铺、真实账号登录与收发、各平台通知、签名和运行库许可。通过预演不等同于正式发布；以下稳定版同步要求照常适用。
 
@@ -36,8 +36,8 @@ Telegram 官网注册错误仍需在官网解决；已有应用无需再次创�
 1. 使用 `YoisakiKnd/teleaf` 仓库，将当前源码连同 `.github/`、`packaging/` 和 `scripts/` 推送到默认分支。`target/`、本地账号数据和 `.env` 不提交。
 2. 在 Actions 页面手动运行 **Release packages**，留空 `prerelease`，先检查五个平台能否构建和加载 TDLib，不发布 Release 或修改包清单。
 3. 确认 `Cargo.toml` 的版本后，推送对应标签，例如 `v0.1.6`。标签必须与 Cargo 版本完全一致。
-4. 标签触发构建、运行库打包和加载检查；全部成功后创建 GitHub Release，发布各平台压缩包、SHA-256、Homebrew 配方和 Scoop 清单。
-5. [homebrew-tap](https://github.com/YoisakiKnd/homebrew-tap) 每小时读取主仓库最新稳定 Release，核对四个平台的 URL、`SHA256SUMS`、GitHub 资产摘要、版本和 MIT 元数据，将随包 `teleaf.rb` 同步为 `Formula/teleaf.rb`；更新后在 macOS / Linux、ARM64 / x64 上运行 Homebrew 安装和测试。[scoop-bucket](https://github.com/YoisakiKnd/scoop-bucket) 同样每小时核验 Windows 安装包并同步 Release 附带的 `teleaf.json`。主仓库不再保留有效配方，也不再由发布任务写回 `Formula/`；保留 `tap_migrations.json` 供旧 tap 用户迁移。
+4. 标签触发构建、运行库打包和加载检查；全部成功后创建 GitHub Release，发布原生桌面版（`teleaf-*`）与终端版（`teleaf-tui-*`）各平台压缩包、macOS `.dmg`、`SHA256SUMS`、Homebrew 配方/Cask（`teleaf.rb`、`teleaf-cask.rb`、`teleaf-tui.rb`）和 Scoop 清单（`teleaf.json`、`teleaf-tui.json`）。
+5. [homebrew-tap](https://github.com/YoisakiKnd/homebrew-tap) 每小时读取主仓库最新稳定 Release，核对各平台的 URL、`SHA256SUMS`、GitHub 资产摘要、版本和 MIT 元数据，将随包配方同步为 `Formula/teleaf.rb`、`Casks/teleaf.rb`（原生桌面版）与 `Formula/teleaf-tui.rb`（终端版）；更新后在 macOS / Linux、ARM64 / x64 上运行 Homebrew 安装和测试。[scoop-bucket](https://github.com/YoisakiKnd/scoop-bucket) 同样每小时核验两个 Windows 安装包并同步 Release 附带的 `bucket/teleaf.json` 与 `bucket/teleaf-tui.json`。主仓库不再保留有效配方，也不再由发布任务写回 `Formula/`；保留 `tap_migrations.json` 供旧 tap 用户迁移。
 
 主仓库、Homebrew tap 和 Scoop bucket 分别使用自己的 `GITHUB_TOKEN` 写入本仓库，无需个人访问令牌或跨仓库推送权限。Homebrew 同步工作流另有本仓库 `actions: write` 权限，在机器人提交配方后触发安装验证。默认分支需要允许 Actions 提交清单；如果分支保护拒绝自动推送，可以将已核验的 Release 配方提交到 `homebrew-tap/Formula/teleaf.rb`、Scoop 清单提交到 `scoop-bucket/bucket/teleaf.json`。
 

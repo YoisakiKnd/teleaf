@@ -544,6 +544,528 @@ pub fn read_all_chat_mentions(chat_id: i64) -> Value {
     json!({"@type":"readAllChatMentions", "chat_id":chat_id})
 }
 
+pub fn search_chat_members(chat_id: i64, query: &str, limit: usize) -> Value {
+    json!({
+        "@type": "searchChatMembers",
+        "chat_id": chat_id,
+        "query": query,
+        "limit": limit.clamp(1, 32),
+        "filter": {"@type": "chatMembersFilterMembers"}
+    })
+}
+
+pub fn get_inline_query_results(
+    bot_user_id: i64,
+    chat_id: i64,
+    query: &str,
+    offset: &str,
+) -> Value {
+    json!({
+        "@type": "getInlineQueryResults",
+        "bot_user_id": bot_user_id,
+        "chat_id": chat_id,
+        "user_location": null,
+        "query": query,
+        "offset": offset
+    })
+}
+
+pub fn send_inline_query_result_message(
+    chat_id: i64,
+    query_id: i64,
+    result_id: &str,
+    reply_to: Option<i64>,
+) -> Value {
+    let reply_to = reply_to.map(|message_id| {
+        json!({"@type": "inputMessageReplyToMessage", "message_id": message_id, "quote": null, "checklist_task_id": 0})
+    });
+    json!({
+        "@type": "sendInlineQueryResultMessage",
+        "chat_id": chat_id,
+        "topic_id": null,
+        "reply_to": reply_to,
+        "options": null,
+        "query_id": query_id.to_string(),
+        "result_id": result_id,
+        "hide_via_bot": false
+    })
+}
+
+pub fn send_contact(
+    chat_id: i64,
+    phone_number: &str,
+    first_name: &str,
+    last_name: &str,
+    user_id: i64,
+) -> Value {
+    json!({
+        "@type": "sendMessage",
+        "chat_id": chat_id,
+        "topic_id": null,
+        "reply_to": null,
+        "options": null,
+        "reply_markup": null,
+        "input_message_content": {
+            "@type": "inputMessageContact",
+            "contact": {
+                "@type": "contact",
+                "phone_number": phone_number,
+                "first_name": first_name,
+                "last_name": last_name,
+                "vcard": "",
+                "user_id": user_id
+            }
+        }
+    })
+}
+
+pub fn open_web_app(chat_id: i64, bot_user_id: i64, url: &str) -> Value {
+    json!({
+        "@type": "openWebApp",
+        "chat_id": chat_id,
+        "bot_user_id": bot_user_id,
+        "url": url,
+        "parameters": {
+            "@type": "webAppOpenParameters",
+            "theme": {"@type": "themeParameters"},
+            "application_name": "teleaf",
+            "mode": {"@type": "webAppOpenModeFullSize"}
+        }
+    })
+}
+
+pub fn get_web_app_link_url(chat_id: i64, bot_user_id: i64, web_app_short_name: &str) -> Value {
+    json!({
+        "@type": "getWebAppLinkUrl",
+        "chat_id": chat_id,
+        "bot_user_id": bot_user_id,
+        "web_app_short_name": web_app_short_name,
+        "start_parameter": "",
+        "parameters": {
+            "@type": "webAppOpenParameters",
+            "theme": {"@type": "themeParameters"},
+            "application_name": "teleaf",
+            "mode": {"@type": "webAppOpenModeFullSize"}
+        },
+        "allow_write_access": true
+    })
+}
+
+pub fn send_poll(
+    chat_id: i64,
+    question: &str,
+    options: &[String],
+    is_anonymous: bool,
+    allows_multiple_answers: bool,
+    quiz_correct_index: Option<usize>,
+    explanation: &str,
+) -> Value {
+    let poll_type = if let Some(correct) = quiz_correct_index {
+        json!({
+            "@type": "pollTypeQuiz",
+            "correct_option_id": correct,
+            "explanation": crate::markdown::formatted_text(explanation)
+        })
+    } else {
+        json!({
+            "@type": "pollTypeRegular",
+            "allow_multiple_answers": allows_multiple_answers
+        })
+    };
+    let opts: Vec<Value> = options
+        .iter()
+        .take(10)
+        .map(|o| json!({"@type": "formattedText", "text": o, "entities": []}))
+        .collect();
+    json!({
+        "@type": "sendMessage",
+        "chat_id": chat_id,
+        "topic_id": null,
+        "reply_to": null,
+        "options": null,
+        "reply_markup": null,
+        "input_message_content": {
+            "@type": "inputMessagePoll",
+            "question": {"@type": "formattedText", "text": question, "entities": []},
+            "options": opts,
+            "is_anonymous": is_anonymous,
+            "type": poll_type,
+            "open_period": 0,
+            "close_date": 0,
+            "is_closed": false
+        }
+    })
+}
+
+pub fn set_name(first_name: &str, last_name: &str) -> Value {
+    json!({"@type": "setName", "first_name": first_name, "last_name": last_name})
+}
+
+pub fn set_bio(bio: &str) -> Value {
+    json!({"@type": "setBio", "bio": bio})
+}
+
+pub fn set_username(username: &str) -> Value {
+    json!({"@type": "setUsername", "username": username})
+}
+
+pub fn set_profile_photo(path: &str) -> Value {
+    json!({
+        "@type": "setProfilePhoto",
+        "photo": {
+            "@type": "inputChatPhotoStatic",
+            "photo": {"@type": "inputFileLocal", "path": path}
+        },
+        "is_public": true
+    })
+}
+
+pub fn delete_profile_photo(profile_photo_id: i64) -> Value {
+    json!({"@type": "deleteProfilePhoto", "profile_photo_id": profile_photo_id.to_string()})
+}
+
+pub fn import_contacts(phone_number: &str, first_name: &str, last_name: &str) -> Value {
+    json!({
+        "@type": "importContacts",
+        "contacts": [{
+            "@type": "contact",
+            "phone_number": phone_number,
+            "first_name": first_name,
+            "last_name": last_name,
+            "vcard": "",
+            "user_id": 0
+        }]
+    })
+}
+
+pub fn remove_contacts(user_ids: Vec<i64>) -> Value {
+    json!({"@type": "removeContacts", "user_ids": user_ids})
+}
+
+pub fn create_new_basic_group_chat(user_ids: Vec<i64>, title: &str) -> Value {
+    json!({
+        "@type": "createNewBasicGroupChat",
+        "user_ids": user_ids,
+        "title": title,
+        "message_auto_delete_time": 0
+    })
+}
+
+pub fn create_new_supergroup_chat(
+    title: &str,
+    is_forum: bool,
+    is_channel: bool,
+    description: &str,
+) -> Value {
+    json!({
+        "@type": "createNewSupergroupChat",
+        "title": title,
+        "is_forum": is_forum,
+        "is_channel": is_channel,
+        "description": description,
+        "location": null,
+        "message_auto_delete_time": 0,
+        "for_import": false
+    })
+}
+
+pub fn create_forum_topic(chat_id: i64, name: &str) -> Value {
+    json!({
+        "@type": "createForumTopic",
+        "chat_id": chat_id,
+        "name": name,
+        "icon": null
+    })
+}
+
+pub fn edit_forum_topic(chat_id: i64, forum_topic_id: i64, name: &str) -> Value {
+    json!({
+        "@type": "editForumTopic",
+        "chat_id": chat_id,
+        "forum_topic_id": forum_topic_id,
+        "name": name,
+        "edit_icon_custom_emoji": false,
+        "icon_custom_emoji_id": "0"
+    })
+}
+
+pub fn toggle_forum_topic_closed(chat_id: i64, forum_topic_id: i64, is_closed: bool) -> Value {
+    json!({
+        "@type": "toggleForumTopicIsClosed",
+        "chat_id": chat_id,
+        "forum_topic_id": forum_topic_id,
+        "is_closed": is_closed
+    })
+}
+
+pub fn get_supergroup_members(supergroup_id: i64, offset: i32, limit: usize) -> Value {
+    json!({
+        "@type": "getSupergroupMembers",
+        "supergroup_id": supergroup_id,
+        "filter": {"@type": "supergroupMembersFilterRecent"},
+        "offset": offset.max(0),
+        "limit": limit.clamp(1, 64)
+    })
+}
+
+pub fn set_chat_member_status(chat_id: i64, user_id: i64, status: Value) -> Value {
+    json!({
+        "@type": "setChatMemberStatus",
+        "chat_id": chat_id,
+        "member_id": {"@type": "messageSenderUser", "user_id": user_id},
+        "status": status
+    })
+}
+
+pub fn set_chat_title(chat_id: i64, title: &str) -> Value {
+    json!({"@type": "setChatTitle", "chat_id": chat_id, "title": title})
+}
+
+pub fn set_chat_description(chat_id: i64, description: &str) -> Value {
+    json!({"@type": "setChatDescription", "chat_id": chat_id, "description": description})
+}
+
+pub fn set_chat_photo(chat_id: i64, path: &str) -> Value {
+    json!({
+        "@type": "setChatPhoto",
+        "chat_id": chat_id,
+        "photo": {
+            "@type": "inputChatPhotoStatic",
+            "photo": {"@type": "inputFileLocal", "path": path}
+        }
+    })
+}
+
+pub fn get_chat_invite_links(chat_id: i64, creator_user_id: i64, limit: usize) -> Value {
+    json!({
+        "@type": "getChatInviteLinks",
+        "chat_id": chat_id,
+        "creator_user_id": creator_user_id,
+        "is_revoked": false,
+        "offset_date": 0,
+        "offset_invite_link": "",
+        "limit": limit.clamp(1, 32)
+    })
+}
+
+pub fn create_chat_invite_link(chat_id: i64, name: &str, creates_join_request: bool) -> Value {
+    json!({
+        "@type": "createChatInviteLink",
+        "chat_id": chat_id,
+        "name": name,
+        "expiration_date": 0,
+        "member_limit": 0,
+        "creates_join_request": creates_join_request
+    })
+}
+
+pub fn get_chat_join_requests(chat_id: i64, limit: usize) -> Value {
+    json!({
+        "@type": "getChatJoinRequests",
+        "chat_id": chat_id,
+        "invite_link": "",
+        "query": "",
+        "offset_request": null,
+        "limit": limit.clamp(1, 32)
+    })
+}
+
+pub fn process_chat_join_request(chat_id: i64, user_id: i64, approve: bool) -> Value {
+    json!({
+        "@type": "processChatJoinRequest",
+        "chat_id": chat_id,
+        "user_id": user_id,
+        "approve": approve
+    })
+}
+
+pub fn create_chat_folder(folder: Value) -> Value {
+    json!({"@type": "createChatFolder", "folder": folder})
+}
+
+pub fn edit_chat_folder(chat_folder_id: i32, folder: Value) -> Value {
+    json!({"@type": "editChatFolder", "chat_folder_id": chat_folder_id, "folder": folder})
+}
+
+pub fn delete_chat_folder(chat_folder_id: i32) -> Value {
+    json!({"@type": "deleteChatFolder", "chat_folder_id": chat_folder_id, "leave_chat_ids": []})
+}
+
+pub fn reorder_chat_folders(chat_folder_ids: Vec<i32>) -> Value {
+    json!({
+        "@type": "reorderChatFolders",
+        "chat_folder_ids": chat_folder_ids,
+        "main_chat_list_position": 0
+    })
+}
+
+pub fn terminate_session(session_id: i64) -> Value {
+    json!({"@type": "terminateSession", "session_id": session_id.to_string()})
+}
+
+pub fn terminate_all_other_sessions() -> Value {
+    json!({"@type": "terminateAllOtherSessions"})
+}
+
+pub fn set_user_privacy_rules(setting_type: &str, rules: Value) -> Value {
+    json!({
+        "@type": "setUserPrivacySettingRules",
+        "setting": {"@type": setting_type},
+        "rules": rules
+    })
+}
+
+pub fn set_password(old_password: &str, new_password: &str, new_hint: &str) -> Value {
+    json!({
+        "@type": "setPassword",
+        "old_password": old_password,
+        "new_password": new_password,
+        "new_hint": new_hint,
+        "set_recovery_email_address": false,
+        "new_recovery_email_address": ""
+    })
+}
+
+pub fn edit_message_scheduling_state(chat_id: i64, message_id: i64, state: Value) -> Value {
+    json!({
+        "@type": "editMessageSchedulingState",
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "scheduling_state": state
+    })
+}
+
+pub fn translate_text(text: &str, to_language_code: &str) -> Value {
+    json!({
+        "@type": "translateText",
+        "text": {"@type": "formattedText", "text": text, "entities": []},
+        "to_language_code": to_language_code
+    })
+}
+
+pub fn send_voice_note(chat_id: i64, path: &str, duration: i32, waveform_b64: &str) -> Value {
+    json!({
+        "@type": "sendMessage",
+        "chat_id": chat_id,
+        "topic_id": null,
+        "reply_to": null,
+        "options": null,
+        "reply_markup": null,
+        "input_message_content": {
+            "@type": "inputMessageVoiceNote",
+            "voice_note": {"@type": "inputFileLocal", "path": path},
+            "duration": duration,
+            "waveform": waveform_b64,
+            "caption": null,
+            "self_destruct_type": null
+        }
+    })
+}
+
+pub fn create_new_secret_chat(user_id: i64) -> Value {
+    json!({"@type": "createNewSecretChat", "user_id": user_id})
+}
+
+pub fn set_chat_auto_delete_time(chat_id: i64, ttl: i32) -> Value {
+    json!({
+        "@type": "setChatMessageAutoDeleteTime",
+        "chat_id": chat_id,
+        "message_auto_delete_time": ttl
+    })
+}
+
+pub fn mark_checklist_tasks(
+    chat_id: i64,
+    message_id: i64,
+    done_ids: Vec<i32>,
+    not_done_ids: Vec<i32>,
+) -> Value {
+    json!({
+        "@type": "markChecklistTasksAsDone",
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "marked_as_done_task_ids": done_ids,
+        "marked_as_not_done_task_ids": not_done_ids
+    })
+}
+
+pub fn get_story(story_poster_chat_id: i64, story_id: i32) -> Value {
+    json!({
+        "@type": "getStory",
+        "story_poster_chat_id": story_poster_chat_id,
+        "story_sender_chat_id": story_poster_chat_id,
+        "story_id": story_id,
+        "only_local": false,
+        "@extra": format!("story-detail:{story_poster_chat_id}:{story_id}")
+    })
+}
+
+pub fn open_story(story_sender_chat_id: i64, story_id: i32) -> Value {
+    json!({
+        "@type": "openStory",
+        "story_poster_chat_id": story_sender_chat_id,
+        "story_sender_chat_id": story_sender_chat_id,
+        "story_id": story_id
+    })
+}
+
+pub fn close_story(story_sender_chat_id: i64, story_id: i32) -> Value {
+    json!({
+        "@type": "closeStory",
+        "story_poster_chat_id": story_sender_chat_id,
+        "story_sender_chat_id": story_sender_chat_id,
+        "story_id": story_id
+    })
+}
+
+pub fn call_protocol() -> Value {
+    json!({
+        "@type": "callProtocol",
+        "udp_p2p": true,
+        "udp_reflector": true,
+        "min_layer": 65,
+        "max_layer": 92,
+        "library_versions": ["4.0.0"]
+    })
+}
+
+pub fn create_call(user_id: i64, is_video: bool) -> Value {
+    json!({
+        "@type": "createCall",
+        "user_id": user_id,
+        "protocol": call_protocol(),
+        "is_video": is_video
+    })
+}
+
+pub fn accept_call(call_id: i32) -> Value {
+    json!({
+        "@type": "acceptCall",
+        "call_id": call_id,
+        "protocol": call_protocol()
+    })
+}
+
+pub fn discard_call(call_id: i32, is_disconnected: bool, duration: i32, is_video: bool) -> Value {
+    json!({
+        "@type": "discardCall",
+        "call_id": call_id,
+        "is_disconnected": is_disconnected,
+        "invite_link": "",
+        "duration": duration,
+        "is_video": is_video,
+        "connection_id": "0"
+    })
+}
+
+pub fn send_call_signaling_data(call_id: i32, data_base64: &str) -> Value {
+    json!({
+        "@type": "sendCallSignalingData",
+        "call_id": call_id,
+        "data": data_base64
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,7 +13,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
-from tdlib_runtime import checksum, extract
+from tdlib_runtime import checksum, extract, verify_mobile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -117,34 +117,55 @@ with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             for platform in packages.PLATFORMS:
                 extension = 'zip' if platform.startswith('windows-') else 'tar.gz'
-                (folder / f'teleaf-0.1.0-{platform}.{extension}').write_bytes(platform.encode())
-            formula, manifest = packages.generate('example/teleaf', '0.1.0', folder, folder / 'generated')
+                (folder / f'teleaf-0.5.0-{platform}.{extension}').write_bytes(platform.encode())
+            formula, manifest, cask, linux_desktop, deb_control = packages.generate(
+                'example/teleaf', '0.5.0', folder, folder / 'generated'
+            )
             value = json.loads(manifest.read_text())
             self.assertEqual(value['bin'], 'teleaf.exe')
+            self.assertEqual(value['shortcuts'], [['teleaf.exe', 'Teleaf']])
             self.assertEqual(value['license'], 'MIT')
-            self.assertEqual(value['architecture']['64bit']['hash'], checksum(folder / 'teleaf-0.1.0-windows-x86_64.zip'))
-            self.assertIn('example/teleaf/releases/download/v0.1.0/', value['architecture']['64bit']['url'])
+            self.assertEqual(value['architecture']['64bit']['hash'], checksum(folder / 'teleaf-0.5.0-windows-x86_64.zip'))
+            self.assertIn('example/teleaf/releases/download/v0.5.0/teleaf-0.5.0-windows-x86_64.zip', value['architecture']['64bit']['url'])
             self.assertEqual(len((folder / 'SHA256SUMS').read_text().splitlines()), 5)
             with self.assertRaises(FileNotFoundError):
-                packages.generate('example/teleaf', '0.1.0', folder, folder / 'generated', native=True)
-            for archive in folder.glob('teleaf-0.1.0-*'):
-                archive.with_name(archive.name.replace('teleaf-', 'teleaf-nsh-preview-', 1)).write_bytes(b'gui')
-            packages.generate('example/teleaf', '0.1.0', folder, folder / 'generated', native=True)
+                packages.generate('example/teleaf', '0.5.0', folder, folder / 'generated', tui=True)
+            for archive in list(folder.glob('teleaf-0.5.0-*')):
+                archive.with_name(archive.name.replace('teleaf-', 'teleaf-tui-', 1)).write_bytes(b'tui')
+            generated = packages.generate('example/teleaf', '0.5.0', folder, folder / 'generated', tui=True)
+            self.assertEqual(len(generated), 7)
+            _, _, cask, linux_desktop, deb_control, tui_formula, tui_manifest = generated
             self.assertEqual(len((folder / 'SHA256SUMS').read_text().splitlines()), 10)
             self.assertEqual(json.loads(manifest.read_text()), value)
-            self.assertIn('libexec.install', formula.read_text())
+            tui_value = json.loads(tui_manifest.read_text())
+            self.assertEqual(tui_value['bin'], 'teleaf-tui.exe')
+            self.assertEqual(tui_value['license'], 'MIT')
+            self.assertIn('teleaf-tui-0.5.0-windows-x86_64.zip', tui_value['architecture']['64bit']['url'])
+            cask_text = cask.read_text()
+            self.assertIn('cask "teleaf"', cask_text)
+            self.assertIn('app "Teleaf.app"', cask_text)
+            self.assertIn('teleaf-#{version}-macos-#{arch}.tar.gz', cask_text)
+            self.assertIn('Exec=teleaf\n', linux_desktop.read_text())
+            self.assertIn('StartupWMClass=com.yoisakiknd.teleaf', linux_desktop.read_text())
+            self.assertIn('Package: teleaf', deb_control.read_text())
+            self.assertIn('Teleaf.app/Contents/MacOS/teleaf', formula.read_text())
             self.assertEqual(formula.read_text().count('sha256 "'), 4)
+            self.assertIn('class TeleafTui < Formula', tui_formula.read_text())
+            self.assertIn('bin.install_symlink libexec/"teleaf-tui"', tui_formula.read_text())
+            self.assertEqual(tui_formula.read_text().count('sha256 "'), 4)
             if shutil.which('ruby'):
                 subprocess.run(['ruby', '-c', str(formula)], check=True, stdout=subprocess.DEVNULL)
+                subprocess.run(['ruby', '-c', str(tui_formula)], check=True, stdout=subprocess.DEVNULL)
+                subprocess.run(['ruby', '-c', str(cask)], check=True, stdout=subprocess.DEVNULL)
             with self.assertRaises(ValueError):
-                packages.generate('bad"/repo', '0.1.0', folder, folder / 'bad')
+                packages.generate('bad"/repo', '0.5.0', folder, folder / 'bad')
             with self.assertRaises(FileNotFoundError):
                 packages.generate('example/teleaf', '9.9.9', folder, folder / 'missing')
 
-    def test_macos_package_only_stages_executable_runtime_and_docs(self):
+    def test_macos_tui_package_only_stages_executable_runtime_and_docs(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
-            binary = folder / 'teleaf'
+            binary = folder / 'teleaf-tui'
             binary.write_bytes(b'executable')
             obsolete = folder / 'obsolete.app'
             obsolete.mkdir()
@@ -157,10 +178,11 @@ with tempfile.TemporaryDirectory() as folder:
             replacements = dict(current_platform=lambda: 'macos-aarch64',
                                 install=install_fixture, macos_dependencies=lambda _runtime: None)
             with patch.multiple(release, **replacements), patch.object(release.subprocess, 'run'):
-                archive = release.package(binary, 'macos-aarch64', '0.3.2', folder)
+                archive = release.package(binary, 'macos-aarch64', '0.5.0', folder)
+            self.assertEqual(archive.name, 'teleaf-tui-0.5.0-macos-aarch64.tar.gz')
             with tarfile.open(archive) as package:
                 names = package.getnames()
-                self.assertIn('teleaf', names)
+                self.assertIn('teleaf-tui', names)
                 self.assertIn('tdlib/libtdjson.dylib', names)
                 self.assertFalse(any('.app/' in name for name in names))
 
@@ -176,7 +198,7 @@ with tempfile.TemporaryDirectory() as folder:
             staging = root / 'staging'
             runtime = staging / 'tdlib'
             runtime.mkdir(parents=True)
-            exe = staging / 'teleaf-nsh.exe'
+            exe = staging / 'teleaf.exe'
             exe.touch()
             (runtime / 'tdjson.dll').touch()
             for name in ('vcruntime140.dll', 'msvcp140.dll', 'vcruntime140_1.dll', 'unused.dll'):
@@ -202,7 +224,7 @@ with tempfile.TemporaryDirectory() as folder:
             self.assertEqual({p.name for p in runtime.iterdir()},
                              {'tdjson.dll', 'msvcp140.dll', 'vcruntime140_1.dll'})
 
-    def test_native_preview_is_separate_and_relocatable(self):
+    def test_native_desktop_is_separate_and_relocatable(self):
         metadata = json.loads((ROOT / 'crates/teleaf-nsh/nsh.json').read_text(encoding='utf-8'))
         version = metadata['version']
         for platform, library in [('macos-aarch64', 'libtdjson.dylib'),
@@ -219,15 +241,21 @@ with tempfile.TemporaryDirectory() as folder:
                 replacements = dict(current_platform=lambda: platform, install=install_fixture,
                                     macos_dependencies=lambda _: None, linux_dependencies=lambda _: None,
                                     windows_crt=lambda *_: None, verify_windows_icon=lambda *_: None)
-                with patch.multiple(release, **replacements), patch.object(release.subprocess, 'run') as run:
+                clean_env = {k: v for k, v in os.environ.items()
+                             if not k.startswith(('APPLE_', 'WINDOWS_CERT_'))}
+                with patch.dict(os.environ, clean_env, clear=True), \
+                        patch.multiple(release, **replacements), \
+                        patch.object(release.subprocess, 'run') as run:
                     archive = release.package(binary, platform, version, folder, native=True)
-                self.assertTrue(archive.name.startswith(f'teleaf-nsh-preview-{version}-{platform}.'))
+                self.assertTrue(archive.name.startswith(f'teleaf-{version}-{platform}.'))
+                self.assertNotIn('preview', archive.name)
+                self.assertNotIn('desktop', archive.name)
                 self.assertEqual(archive.with_name(archive.name + '.sha256').read_bytes(),
                                  f'{checksum(archive)}  {archive.name}\n'.encode('ascii'))
                 unpacked = folder / 'unpacked'
                 shutil.unpack_archive(archive, unpacked)
                 if platform.startswith('windows-'):
-                    self.assertEqual({p.name for p in unpacked.iterdir()}, {'teleaf-nsh.exe', 'tdlib'})
+                    self.assertEqual({p.name for p in unpacked.iterdir()}, {'teleaf.exe', 'tdlib'})
                     licenses = unpacked / 'tdlib/LICENSES'
                     self.assertEqual((licenses / 'Teleaf-LICENSE.txt').read_bytes(), (ROOT / 'LICENSE').read_bytes())
                     for source in (ROOT / 'packaging/licenses').glob('*.txt'):
@@ -240,7 +268,7 @@ with tempfile.TemporaryDirectory() as folder:
                     contents = unpacked / 'Teleaf.app/Contents'
                     info = plistlib.loads((contents / 'Info.plist').read_bytes())
                     self.assertEqual(info['CFBundleIdentifier'], metadata['id'])
-                    self.assertEqual(info['CFBundleExecutable'], 'teleaf-nsh')
+                    self.assertEqual(info['CFBundleExecutable'], 'teleaf')
                     icon = contents / 'Resources' / info['CFBundleIconFile']
                     self.assertEqual(icon.read_bytes(), (ROOT / 'crates/teleaf-nsh/icons/Teleaf.icns').read_bytes())
                     self.assertEqual(icon.read_bytes()[:4], b'icns')
@@ -248,15 +276,70 @@ with tempfile.TemporaryDirectory() as folder:
                 elif platform.startswith('linux-'):
                     app_id = metadata['id']
                     desktop = unpacked / 'share/applications' / f'{app_id}.desktop'
+                    self.assertIn('Exec=teleaf\n', desktop.read_text(encoding='utf-8'))
                     self.assertIn(f'Icon={app_id}\n', desktop.read_text(encoding='utf-8'))
                     self.assertIn(f'StartupWMClass={app_id}\n', desktop.read_text(encoding='utf-8'))
                     icon = unpacked / 'share/icons/hicolor/scalable/apps' / f'{app_id}.svg'
                     self.assertEqual(icon.read_bytes(), (ROOT / 'crates/teleaf-nsh/icons/teleaf.svg').read_bytes())
-                program = 'teleaf-nsh.exe' if platform.startswith('windows-') else 'teleaf-nsh'
+                    self.assertTrue((unpacked / 'install-desktop-entry.sh').is_file())
+                program = 'teleaf.exe' if platform.startswith('windows-') else 'teleaf'
                 self.assertEqual((bindir / program).read_bytes(), b'GUI')
                 self.assertEqual((bindir / 'tdlib' / library).read_bytes(), b'runtime')
                 checked, arg = run.call_args.args[0]
                 self.assertEqual((Path(checked).name, arg), (program, '--check'))
+
+    def test_code_signing_and_notarization_with_adhoc_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'Teleaf.app'
+            target.mkdir()
+            clean_env = {k: v for k, v in os.environ.items()
+                         if not k.startswith(('APPLE_', 'WINDOWS_CERT_'))}
+            with patch.dict(os.environ, clean_env, clear=True), \
+                    patch.object(release.subprocess, 'run') as run:
+                self.assertFalse(release.sign_macos(target))
+                self.assertEqual(run.call_args.args[0], ['codesign', '--force', '--sign', '-', str(target)])
+                self.assertFalse(release.notarize_macos(target))
+                self.assertFalse(release.sign_windows(target))
+
+            signed_env = {
+                'APPLE_SIGNING_IDENTITY': 'Developer ID Application: Teleaf (TEAM123)',
+                'APPLE_NOTARY_KEY': '-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----',
+                'APPLE_NOTARY_KEY_ID': 'KEY123',
+                'APPLE_NOTARY_ISSUER': 'ISSUER123',
+                'WINDOWS_CERT_PFX': str(Path(folder) / 'cert.pfx'),
+                'WINDOWS_CERT_PASSWORD': 'secret',
+            }
+            with patch.dict(os.environ, signed_env, clear=True), \
+                    patch.object(release.subprocess, 'run') as run:
+                self.assertTrue(release.sign_macos(target))
+                self.assertIn('--options', run.call_args.args[0])
+                self.assertIn('runtime', run.call_args.args[0])
+                self.assertTrue(release.notarize_macos(target, staple_target=target))
+                cmds = [call.args[0] for call in run.call_args_list]
+                self.assertTrue(any(c[:3] == ['xcrun', 'notarytool', 'submit'] for c in cmds))
+                self.assertTrue(any(c[:3] == ['xcrun', 'stapler', 'staple'] for c in cmds))
+                self.assertTrue(release.sign_windows(target))
+                self.assertEqual(run.call_args.args[0][:2], ['signtool', 'sign'])
+
+    def test_mobile_tdlib_verification(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaises(ValueError):
+                verify_mobile(root, target='ios-xcframework')
+            (root / 'TDLib.xcframework/ios-arm64').mkdir(parents=True)
+            (root / 'TDLib.xcframework/Info.plist').write_bytes(b'plist')
+            (root / 'TDLib.xcframework/ios-arm64/libtdjson.a').write_bytes(b'static-tdlib')
+            (root / 'jniLibs/arm64-v8a').mkdir(parents=True)
+            (root / 'jniLibs/arm64-v8a/libtdjson.so').write_bytes(b'android-arm64')
+            (root / 'jniLibs/x86_64').mkdir(parents=True)
+            (root / 'jniLibs/x86_64/libtdjson.so').write_bytes(b'android-x64')
+            checked = verify_mobile(root)
+            self.assertEqual(set(checked.keys()), {'ios-xcframework', 'android-arm64-v8a', 'android-x86_64'})
+            result = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/install-tdlib.py'), '--verify-mobile', str(root)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('移动端 TDLib 校验通过 [ios-xcframework]', result.stdout)
 
     def test_archive_keeps_runtime_next_to_executable(self):
         with tempfile.TemporaryDirectory() as folder:

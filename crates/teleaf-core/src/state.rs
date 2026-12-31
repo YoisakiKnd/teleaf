@@ -93,6 +93,14 @@ pub struct CoreState {
     pub sync: sync::Sync,
     pub parity: parity::Parity,
     pub proxy: proxy::ProxyState,
+    pub language: crate::i18n::Lang,
+    pub social: crate::social::SocialState,
+    pub security: crate::security::SecurityState,
+    pub accounts: crate::accounts::AccountManager,
+    pub calls: crate::calls::CallAndStoryState,
+    pub voice_recorder: crate::voice_record::VoiceRecorder,
+    pub use_secret_chats: bool,
+    pub diagnostics: crate::diagnostics::DiagnosticsState,
     pub link_picker: Option<LinkPicker>,
     pub inline_picker: Option<InlinePicker>,
     pub instant_view: Option<instant_view::Reader>,
@@ -125,6 +133,7 @@ pub struct CoreState {
     pub confirm_delete_many: bool,
     pub forward_many: bool,
     pub choice: Option<operations::Choice>,
+    pub poll_creator: Option<operations::PollCreator>,
     pub forward: operations::Forward,
     pub silent_send: bool,
     pub action_menu: Option<usize>,
@@ -184,6 +193,11 @@ pub enum CoreOverlay {
     InstantView,
     InlinePicker,
     Choice,
+    PollCreator,
+    Contacts,
+    FolderEditor,
+    ScheduledMessages,
+    StoryViewer,
     LinkPicker,
     Topics,
     QuickSwitcher,
@@ -204,6 +218,16 @@ impl CoreState {
     pub fn active_overlay(&self) -> Option<CoreOverlay> {
         if self.choice.is_some() {
             Some(CoreOverlay::Choice)
+        } else if self.poll_creator.is_some() {
+            Some(CoreOverlay::PollCreator)
+        } else if self.social.contacts_open {
+            Some(CoreOverlay::Contacts)
+        } else if self.social.folder_editor.is_some() {
+            Some(CoreOverlay::FolderEditor)
+        } else if self.security.scheduled_open {
+            Some(CoreOverlay::ScheduledMessages)
+        } else if self.calls.story_viewer.is_some() {
+            Some(CoreOverlay::StoryViewer)
         } else if self.proxy.open {
             Some(CoreOverlay::Proxy)
         } else if self.instant_view.is_some() {
@@ -253,6 +277,13 @@ pub enum Action {
     AttachmentSpoiler,
     MoreGlobal,
     Complete(usize),
+    ToggleCommandMenu,
+    LoadMoreInlineResults,
+    TriggerInlineBotButton,
+    OpenPollCreator,
+    OpenMenuWebApp,
+    TranslateMessage,
+    OpenScheduledMessages,
     BotToggle,
     BotSend(usize),
     SaveGif,
@@ -415,6 +446,14 @@ impl CoreState {
             sync: sync::Sync::default(),
             parity: parity::Parity::default(),
             proxy: proxy::ProxyState::default(),
+            language: crate::i18n::Lang::default(),
+            social: crate::social::SocialState::default(),
+            security: crate::security::SecurityState::new(),
+            accounts: crate::accounts::AccountManager::default(),
+            calls: crate::calls::CallAndStoryState::default(),
+            voice_recorder: crate::voice_record::VoiceRecorder::default(),
+            use_secret_chats: false,
+            diagnostics: crate::diagnostics::DiagnosticsState::default(),
             link_picker: None,
             inline_picker: None,
             instant_view: None,
@@ -447,6 +486,7 @@ impl CoreState {
             confirm_delete_many: false,
             forward_many: false,
             choice: None,
+            poll_creator: None,
             forward: Default::default(),
             silent_send: false,
             action_menu: None,
@@ -608,6 +648,21 @@ impl CoreState {
                 if let Some(changed) = self.receive_parity(&value) {
                     return (None, changed || menu_changed);
                 }
+                if let Some((request, changed)) = self.receive_completion(&value) {
+                    return (request, changed || menu_changed);
+                }
+                if let Some((request, changed)) = self.receive_social(&value) {
+                    return (request, changed || menu_changed);
+                }
+                if let Some((request, changed)) = self.receive_security(&value) {
+                    return (request, changed || menu_changed);
+                }
+                if let Some((request, changed)) = self.receive_stories(&value) {
+                    return (request, changed || menu_changed);
+                }
+                if self.observe_call_update(&value) {
+                    return (None, true);
+                }
                 if let Some((request, changed)) = self.receive_sync(&value) {
                     return (request, changed || menu_changed);
                 }
@@ -654,8 +709,9 @@ impl CoreState {
                     "updateFile" => {
                         self.observe_large_file(&value["file"])
                             | self.observe_auto_download(&value["file"])
+                            | self.observe_story_file(&value)
                     }
-                    "file" => self.observe_auto_download(&value),
+                    "file" => self.observe_auto_download(&value) | self.observe_story_file(&value),
                     _ => false,
                 };
                 if self.last_update == "error" && value["@extra"].as_str() == Some("sender-name") {
@@ -914,6 +970,11 @@ impl CoreState {
             self.preview_generation = self.preview_generation.wrapping_add(1);
         }
         self.choice = None;
+        self.poll_creator = None;
+        self.social.contacts_open = false;
+        self.social.folder_editor = None;
+        self.security.scheduled_open = false;
+        self.calls.story_viewer = None;
         if self.forward.album {
             self.multi_select.clear()
         }
@@ -1087,7 +1148,10 @@ impl CoreState {
         self.suspended_input = None;
         self.draft.clear();
         self.reply_quote = None;
-        self.completion = Default::default();
+        self.clear_completion_chat();
+        self.social.clear_group_scope();
+        self.security.clear_chat_scope();
+        self.voice_recorder.cancel();
         self.input_mode = InputMode::Off;
         self.composer_focus = false;
         self.draft_cursor = usize::MAX;
@@ -1838,8 +1902,16 @@ pub fn send_request(app: &mut CoreState, worker: &TdWorker, mut request: Value) 
             return false;
         }
         app.scope_outgoing_request(&mut request);
-        if app.silent_send {
-            request["options"] = json!({"@type":"messageSendOptions","disable_notification":true});
+        let schedule = app.security.pending_schedule.take();
+        if app.silent_send || schedule.is_some() {
+            let mut opts = json!({
+                "@type": "messageSendOptions",
+                "disable_notification": app.silent_send
+            });
+            if let Some(sched) = schedule {
+                opts["scheduling_state"] = sched.to_tdlib_json();
+            }
+            request["options"] = opts;
         }
     }
     let extra = &request["@extra"];
@@ -2288,6 +2360,9 @@ impl CoreState {
         if app.service_quick_search(worker) | app.service_global_search(worker, now) {
             delta |= D::OVERLAY | D::NOTICE;
         }
+        if app.service_completion(worker, now) {
+            delta |= D::COMPOSER | D::NOTICE | D::AVATARS;
+        }
         if app.service_storage(worker) {
             delta |= D::OVERLAY | D::NOTICE | D::SETTINGS;
         }
@@ -2355,6 +2430,8 @@ impl CoreState {
         self.drafts.shrink_to_fit();
         self.draft.shrink_to_fit();
         self.multi_select.shrink_to_fit();
+        self.social.shrink_transient();
+        self.security.shrink_transient();
     }
     pub fn finish_session(&mut self, worker: &TdWorker, now: Instant) {
         if let Some(request) = self.flush_draft(now, true) {
@@ -2391,6 +2468,19 @@ impl CoreState {
         self.parallel_downloads = prefs.parallel_downloads.unwrap_or(3);
         self.notifications.enabled = prefs.notifications_enabled.unwrap_or(true);
         self.notifications.hide_body = prefs.hide_notification_body.unwrap_or(false);
+        self.language = prefs
+            .language
+            .as_deref()
+            .map(crate::i18n::Lang::from_code)
+            .unwrap_or_default();
+        self.security.translate_lang = prefs.translate_lang.unwrap_or_default();
+        self.security.passcode_salt = prefs.passcode_salt;
+        self.security.passcode_hash = prefs.passcode_hash;
+        self.security.locked = self.security.has_passcode();
+        self.use_secret_chats = prefs.use_secret_chats.unwrap_or(false);
+        if let Some(dir) = &self.preference_dir {
+            self.accounts.load(dir);
+        }
     }
 }
 

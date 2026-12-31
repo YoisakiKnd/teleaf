@@ -133,14 +133,21 @@ fn reactions(frame: &mut Frame, app: &mut App, area: Rect) {
     button(frame, app, fields[2], "[×]", Action::Cancel);
 }
 
-pub(super) fn assist_height(app: &App, available: u16, items: &[(String, String)]) -> u16 {
+pub(super) fn assist_height(
+    app: &App,
+    available: u16,
+    popup: Option<&teleaf_core::completion::ComposerPopup>,
+) -> u16 {
     if !app.multi_select.is_empty()
         || matches!(app.input_mode, InputMode::Search | InputMode::React(_))
     {
         return 0;
     }
-    if !items.is_empty() {
-        return available.min(items.len() as u16);
+    if let Some(popup) = popup {
+        let rows = popup.len().clamp(1, 8) as u16;
+        // 1 header row + up to 8 item rows (or compact single row when tiny)
+        let needed = if available <= 2 { rows } else { rows + 1 };
+        return available.min(needed);
     }
     let Some(k) = app
         .keyboard()
@@ -155,21 +162,124 @@ pub(super) fn assist_height(app: &App, available: u16, items: &[(String, String)
     };
     available.min(1 + rows as u16)
 }
-pub(super) fn assist(frame: &mut Frame, app: &mut App, area: Rect, items: &[(String, String)]) {
+pub(super) fn assist(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    popup: Option<&teleaf_core::completion::ComposerPopup>,
+) {
     if area.is_empty() {
         return;
     }
     let row = |i: usize| Rect::new(area.x, area.y + i as u16, area.width, 1);
     let visible = usize::from(area.height);
-    if !items.is_empty() {
+    if let Some(popup) = popup {
+        use teleaf_core::completion::PopupMode;
+        let show_header = visible >= 2;
+        let list_top = usize::from(show_header);
+        let list_rows = visible.saturating_sub(list_top).min(8);
+        if show_header {
+            let suffix = match &popup.mode {
+                PopupMode::InlineBot(s) if !s.next_offset.is_empty() => " · Enter 发送 · 更多",
+                PopupMode::InlineBot(_) => " · Enter 发送",
+                _ => " · Tab/Enter 选择 · Esc 关闭",
+            };
+            let title = format!(" ▸ {} ({}){}", popup.title(), popup.len(), suffix);
+            draw_line(
+                frame,
+                row(0),
+                &Line::styled(
+                    text::ellipsize(&title, area.width.into()),
+                    Style::default()
+                        .fg(palette().accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                palette().surface_base(),
+            );
+        }
+        let items: Vec<(String, String)> = match &popup.mode {
+            PopupMode::Mentions { items, .. } => items
+                .iter()
+                .map(|m| {
+                    let role = m
+                        .role
+                        .badge()
+                        .map(|b| format!(" [{b}]"))
+                        .unwrap_or_default();
+                    let handle = if !m.username.is_empty() {
+                        format!("@{}", m.username)
+                    } else {
+                        "[按姓名提及]".into()
+                    };
+                    (format!("{}{role}", m.name), handle)
+                })
+                .collect(),
+            PopupMode::InlineBot(s) => s
+                .results
+                .iter()
+                .map(|r| {
+                    let prefix = if !r.emoji.is_empty() {
+                        format!("{} ", r.emoji)
+                    } else {
+                        format!("[{}] ", r.kind.label())
+                    };
+                    (format!("{prefix}{}", r.title), r.description.clone())
+                })
+                .collect(),
+            PopupMode::Commands { items, .. } => items
+                .iter()
+                .map(|c| (c.insert.clone(), c.description.clone()))
+                .collect(),
+            PopupMode::Emoji { items, .. } => items
+                .iter()
+                .map(|e| (e.emoji.clone(), e.shortcode.clone()))
+                .collect(),
+        };
+        if items.is_empty() {
+            if list_rows > 0 {
+                let empty_hint = match &popup.mode {
+                    PopupMode::InlineBot(s) if s.loading => " 正在向机器人查询结果…",
+                    PopupMode::InlineBot(s) if s.failed => " 行内查询失败",
+                    PopupMode::Mentions { loading: true, .. } => " 正在搜索群成员…",
+                    _ => " 暂无结果",
+                };
+                draw_line(
+                    frame,
+                    row(list_top),
+                    &muted(empty_hint),
+                    palette().surface_base(),
+                );
+            }
+            return;
+        }
         let selected = app.completion.selected.min(items.len() - 1);
-        let start = (selected + 1).saturating_sub(visible);
-        for (i, (s, d)) in items.iter().enumerate().skip(start).take(visible) {
-            let r = row(i - start);
+        let start = (selected + 1).saturating_sub(list_rows.max(1));
+        let left_col = usize::from(area.width).clamp(10, 28);
+        for (i, (s, d)) in items.iter().enumerate().skip(start).take(list_rows.max(1)) {
+            let r = row(list_top + (i - start));
+            let left = text::ellipsize(s, left_col);
+            let pad = left_col.saturating_sub(text_width(&left));
+            let right_budget = usize::from(area.width).saturating_sub(left_col + 3);
+            let right = text::ellipsize(d, right_budget);
+            let line = if right.is_empty() {
+                Line::from(format!(" {left}"))
+            } else {
+                Line::from(vec![
+                    Span::raw(format!(" {left}{}", " ".repeat(pad))),
+                    Span::styled(
+                        format!("  {right}"),
+                        if i == selected {
+                            palette().muted_on_selection()
+                        } else {
+                            palette().muted_style()
+                        },
+                    ),
+                ])
+            };
             draw_line(
                 frame,
                 r,
-                &Line::from(format!(" {s}  {d}")),
+                &line,
                 if i == selected {
                     palette().selection()
                 } else {
@@ -208,12 +318,21 @@ pub(super) fn assist(frame: &mut Frame, app: &mut App, area: Rect, items: &[(Str
             buttons.len()
         ])
         .split(row(i + 1));
-        for (cell, label) in cells.iter().zip(buttons) {
+        for (cell, btn) in cells.iter().zip(buttons) {
             let selected = k.focused && index == k.selected;
+            let prefix = match &btn.kind {
+                teleaf_core::store::ReplyButtonKind::Text => "",
+                teleaf_core::store::ReplyButtonKind::RequestPhoneNumber => "📞",
+                teleaf_core::store::ReplyButtonKind::RequestPoll { .. } => "📊",
+                teleaf_core::store::ReplyButtonKind::WebApp(_) => "🌐",
+            };
             draw_line(
                 frame,
                 *cell,
-                &Line::from(text::ellipsize(&format!("[{label}]"), cell.width.into())),
+                &Line::from(text::ellipsize(
+                    &format!("[{prefix}{}]", btn.text),
+                    cell.width.into(),
+                )),
                 if selected {
                     palette().selection()
                 } else {

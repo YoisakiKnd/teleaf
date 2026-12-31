@@ -10,12 +10,14 @@ use teleaf_core::{
 pub struct Visible {
     pub chats: Signal<Vec<i32>>,
     pub senders: Signal<Vec<i32>>,
+    pub popup: Signal<Vec<i32>>,
 }
 
 pub fn track(b: Bridge, show_room: Memo<bool>) {
     let visible = Visible {
         chats: signal(vec![]),
         senders: signal(vec![]),
+        popup: signal(vec![]),
     };
     provide_context(visible);
     let active = computed(move || {
@@ -33,6 +35,7 @@ pub fn track(b: Bridge, show_room: Memo<bool>) {
                 ids.insert(0, id);
             }
             ids.extend(visible.senders.get());
+            ids.extend(visible.popup.get());
         }
         b.dispatch(Command::ReportVisibleAvatars(ids));
     });

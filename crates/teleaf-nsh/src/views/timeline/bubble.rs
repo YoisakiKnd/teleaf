@@ -53,6 +53,7 @@ pub(super) struct RowContent {
     revealed: Vec<i64>,
     revealed_media: Vec<i64>,
     checked: Vec<i64>,
+    translation: Option<String>,
 }
 
 pub(super) fn snapshot(
@@ -169,6 +170,7 @@ pub(super) fn snapshot(
             .map(|m| m.id)
             .filter(|id| s.multi_select.contains(id))
             .collect(),
+        translation: s.security.translation_for(m.id).map(str::to_owned),
         members,
     })
 }
@@ -277,9 +279,10 @@ pub(super) fn message(
         .as_ref()
         .is_some_and(|med| media::is_sticker(m, med));
     let has_photo = !sticker
-        && m.media
-            .as_ref()
-            .is_some_and(|med| med.kind.is_inline_image() || med.kind == MediaKind::Video);
+        && m.media.as_ref().is_some_and(|med| {
+            med.kind.is_inline_image()
+                || matches!(med.kind, MediaKind::Video | MediaKind::VideoNote)
+        });
     let highlight = use_context::<MessageHighlight>();
     let is_selected = if selecting {
         data.checked.contains(&id)
@@ -653,6 +656,21 @@ pub(super) fn message(
         && let Some(cap) = caption.take()
     {
         bubble = bubble.child(cap);
+    }
+
+    if let Some(translated) = &data.translation {
+        bubble = bubble.child(
+            view()
+                .mx(px(text_pad))
+                .mt_1()
+                .border_l(px(2.))
+                .border_l_color(ACCENT)
+                .pl_2()
+                .py(px(2.))
+                .test_id(&format!("translation-{id}"))
+                .child(note("译文").text_color(ACCENT))
+                .child(text(translated.clone()).text_size(px(13.5)).text_color(INK)),
+        );
     }
 
     if let Some(lp) = &extras.link_preview {
@@ -1214,6 +1232,55 @@ fn detail_card(b: Bridge, id: i64, detail: &Detail, outgoing: bool) -> Option<Vi
                         )
                         .child(note("Telegram 随机投掷")),
                 ),
+        ),
+        Detail::Checklist { title, tasks } => Some(
+            view()
+                .min_w(px(210.))
+                .p_2()
+                .gap_1()
+                .rounded_xl()
+                .bg(FIELD)
+                .test_id(&format!("checklist-{id}"))
+                .child(
+                    text(if title.is_empty() {
+                        "清单".to_owned()
+                    } else {
+                        title.clone()
+                    })
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .children(tasks.iter().map(|t| {
+                    let tid = t.id;
+                    let next = !t.completed;
+                    row()
+                        .gap_2()
+                        .py(px(2.))
+                        .items_center()
+                        .test_id(&format!("checklist-task-{id}-{tid}"))
+                        .on_press(move || {
+                            b.dispatch(Cmd::ToggleChecklistTask {
+                                message_id: id,
+                                task_id: tid,
+                                done: next,
+                            })
+                        })
+                        .child(icon_sized(
+                            if t.completed {
+                                Icon::Check
+                            } else {
+                                Icon::Select
+                            },
+                            15.,
+                            if t.completed { ACCENT } else { MUTED },
+                        ))
+                        .child(
+                            text(t.text.clone())
+                                .text_size(px(13.))
+                                .text_color(if t.completed { MUTED } else { INK })
+                                .flex_1(),
+                        )
+                })),
         ),
         Detail::Service { .. } => None,
     }

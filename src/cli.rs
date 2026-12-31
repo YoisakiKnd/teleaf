@@ -9,17 +9,18 @@ pub enum Command {
     TestNotification,
 }
 
-pub const HELP: &str = "Teleaf — Telegram 终端客户端
+pub const HELP: &str = "Teleaf TUI — Telegram 终端客户端
 
-用法：teleaf [选项]
+用法：teleaf-tui [选项]
   --demo       离线演示，不读取账号配置
   --check      检查随附 TDLib 能否加载，不登录或打开数据库
   --test-notification  测试系统桌面通知，无需登录
   --version    显示版本
   --help       显示帮助
 
-直接运行 teleaf 开始登录；可用 TG_DATA_DIR 指定账号数据目录，
-TDLIB_PATH 指定自备 TDLib。界面内按 ? 查看快捷键。";
+直接运行 teleaf-tui 开始登录；可用 TG_DATA_DIR 指定账号数据目录，
+TDLIB_PATH 指定自备 TDLib。界面内按 ? 查看快捷键。
+（原生桌面图形版请下载并使用 `teleaf`。）";
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let args: Vec<_> = args.into_iter().collect();
@@ -33,9 +34,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             // A fixed Windows toast protocol handler; never opens a second TDLib session.
             "--dismiss-notification" => Ok(Command::DismissNotification),
             "--test-notification" => Ok(Command::TestNotification),
-            _ => Err(format!("未知参数：{arg}；运行 teleaf --help 查看用法")),
+            _ => Err(format!("未知参数：{arg}；运行 teleaf-tui --help 查看用法")),
         },
-        _ => Err("每次只支持一个选项；运行 teleaf --help 查看用法".into()),
+        _ => Err("每次只支持一个选项；运行 teleaf-tui --help 查看用法".into()),
     }
 }
 

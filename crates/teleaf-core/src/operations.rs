@@ -30,6 +30,38 @@ pub enum Dialog {
     Block(i64, bool),
     Invite(String),
     Logout,
+    SharePhoneNumber,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollCreator {
+    pub chat_id: i64,
+    pub question: String,
+    pub options: Vec<String>,
+    pub is_anonymous: bool,
+    pub allows_multiple_answers: bool,
+    pub is_quiz: bool,
+    pub correct_option: usize,
+    pub explanation: String,
+    pub force_regular: bool,
+    pub force_quiz: bool,
+}
+
+impl PollCreator {
+    pub fn new(chat_id: i64, force_regular: bool, force_quiz: bool) -> Self {
+        Self {
+            chat_id,
+            question: String::new(),
+            options: vec![String::new(), String::new()],
+            is_anonymous: true,
+            allows_multiple_answers: false,
+            is_quiz: force_quiz && !force_regular,
+            correct_option: 0,
+            explanation: String::new(),
+            force_regular,
+            force_quiz,
+        }
+    }
 }
 pub struct Choice {
     pub kind: Dialog,
@@ -132,6 +164,61 @@ impl CoreState {
             })
             .collect()
     }
+    pub fn open_poll_creator(&mut self, force_regular: bool, force_quiz: bool) {
+        let Some(chat_id) = self.store.active_chat else {
+            self.notice = Some("请先打开一个会话".into());
+            return;
+        };
+        self.close_overlays();
+        self.poll_creator = Some(PollCreator::new(chat_id, force_regular, force_quiz));
+    }
+
+    pub fn submit_poll_creator(&mut self, worker: &TdWorker) -> bool {
+        let Some(creator) = self.poll_creator.clone() else {
+            return false;
+        };
+        let question = creator.question.trim();
+        let options: Vec<String> = creator
+            .options
+            .iter()
+            .map(|o| o.trim().chars().take(100).collect::<String>())
+            .filter(|o| !o.is_empty())
+            .take(10)
+            .collect();
+        if question.is_empty() {
+            self.notice = Some("请输入投票问题".into());
+            self.notice_error = true;
+            return false;
+        }
+        if options.len() < 2 {
+            self.notice = Some("请至少填写 2 个有效选项".into());
+            self.notice_error = true;
+            return false;
+        }
+        let quiz_correct = if creator.is_quiz {
+            Some(creator.correct_option.min(options.len() - 1))
+        } else {
+            None
+        };
+        let req = actions::send_poll(
+            creator.chat_id,
+            &question.chars().take(255).collect::<String>(),
+            &options,
+            creator.is_anonymous,
+            !creator.is_quiz && creator.allows_multiple_answers,
+            quiz_correct,
+            &creator.explanation.chars().take(200).collect::<String>(),
+        );
+        if send_request(self, worker, req) {
+            self.poll_creator = None;
+            self.notice = Some("投票已发送".into());
+            self.notice_error = false;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn prompt(&mut self, kind: Dialog, title: String) {
         self.close_overlays();
         if matches!(kind, Dialog::Pack { .. }) {
@@ -192,6 +279,10 @@ impl CoreState {
             (Dialog::Block(user, on), Pick::Confirm) => actions::block_user(*user, *on),
             (Dialog::Logout, Pick::Confirm) if self.auth.state == "authorizationStateReady" => {
                 json!({"@type":"logOut"})
+            }
+            (Dialog::SharePhoneNumber, Pick::Confirm) => {
+                self.share_own_phone_number(worker, chat);
+                return;
             }
             (Dialog::Invite(link), Pick::Confirm) => {
                 self.start_link(

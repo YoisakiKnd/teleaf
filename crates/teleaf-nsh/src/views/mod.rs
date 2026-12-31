@@ -15,6 +15,7 @@ mod proxy;
 mod quick_switcher;
 mod search;
 mod settings;
+mod social;
 mod stickers;
 pub(crate) mod timeline;
 mod topics;

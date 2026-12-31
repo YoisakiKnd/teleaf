@@ -114,7 +114,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group()
     target.add_argument('--pid', type=int, help='Read only; does not send input or stop the process')
-    target.add_argument('--binary', type=Path, default=ROOT/'target/release/teleaf')
+    target.add_argument('--binary', type=Path, default=ROOT/'target/release/teleaf-tui')
     parser.add_argument('--cycles', type=int, default=50, help='Demo preview cycles')
     parser.add_argument('--seconds', type=int, default=70, help='Idle or PID observation duration')
     parser.add_argument('--interval', type=int, default=10, help='Seconds between observations')

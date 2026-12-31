@@ -25,7 +25,9 @@ pub(super) fn result_preview(m: &Message, limit: usize) -> (Option<&'static str>
         MediaKind::Animation if media::is_sticker(m, med) => "贴纸",
         MediaKind::Animation => "GIF",
         MediaKind::Voice => "语音",
+        MediaKind::Audio => "音乐",
         MediaKind::Video => "视频",
+        MediaKind::VideoNote => "圆形视频",
         MediaKind::Document => "文件",
     });
     // Uncaptioned round videos also have a synthetic body, but no caption offset.
@@ -100,7 +102,7 @@ type Range = Option<(usize, usize)>;
 fn current_playback(
     b: Bridge,
     chat: i64,
-    kind: MediaKind,
+    kinds: &'static [MediaKind],
     selected: Signal<Option<Playback>>,
     blocked: Memo<bool>,
 ) -> Memo<Option<Playback>> {
@@ -108,7 +110,9 @@ fn current_playback(
         let source = selected.get()?;
         let valid = !blocked.get()
             && b.read(D::ACTIVE_CHAT | D::FILES | D::TIMELINE, |s| {
-                s.playback_path(chat, source.id, source.file, kind) == Some(source.path.as_str())
+                kinds.iter().any(|&k| {
+                    s.playback_path(chat, source.id, source.file, k) == Some(source.path.as_str())
+                })
             });
         valid.then_some(source)
     });
@@ -139,7 +143,13 @@ pub fn timeline(b: Bridge, chat: i64, hidden: Memo<bool>, selection: Memo<bool>)
     let blocked = computed(move || {
         hidden.get() || !b.read(D::MEDIA_READY | D::ACTIVE_CHAT, |s| s.window_focused)
     });
-    let video = current_playback(b, chat, MediaKind::Video, player.0, blocked);
+    let video = current_playback(
+        b,
+        chat,
+        &[MediaKind::Video, MediaKind::VideoNote],
+        player.0,
+        blocked,
+    );
     let voice = voice::install(
         b,
         chat,

@@ -77,7 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group()
     target.add_argument('--pid', type=int, help='Measure an existing process without controlling it')
-    target.add_argument('--binary', type=Path, default=ROOT/'target/debug/teleaf')
+    target.add_argument('--binary', type=Path, default=ROOT/'target/debug/teleaf-tui')
     parser.add_argument('--protocol', choices=['halfblocks', 'kitty', 'sixel', 'iterm2'], default='halfblocks')
     parser.add_argument('--cell-size', default='20x40')
     parser.add_argument('--large-image', action='store_true', help='Replace the isolated demo detail with a 4000x3000 PNG')

@@ -319,6 +319,16 @@ impl Config {
         let files_dir = directory.join("files");
         create_private_dir(&database_dir)?;
         create_private_dir(&files_dir)?;
+        let saved_settings = read_settings(&self.data_dir).ok();
+        let saved_lang = saved_settings
+            .as_ref()
+            .and_then(|v| v["language"].as_str().map(str::to_owned))
+            .map(|code| crate::i18n::Lang::from_code(&code).code())
+            .unwrap_or("zh-CN");
+        let saved_secret_chats = saved_settings
+            .as_ref()
+            .and_then(|v| v["use_secret_chats"].as_bool())
+            .unwrap_or(false);
         let mut parameters = json!({
             "use_test_dc": false,
             "database_directory": database_dir,
@@ -326,11 +336,11 @@ impl Config {
             "use_file_database": true,
             "use_chat_info_database": true,
             "use_message_database": true,
-            "use_secret_chats": false,
+            "use_secret_chats": saved_secret_chats,
             "enable_storage_optimizer": true,
             "api_id": self.api_id,
             "api_hash": self.api_hash,
-            "system_language_code": "zh-CN",
+            "system_language_code": saved_lang,
             "device_model": "Teleaf",
             "system_version": env::consts::OS,
             "application_version": env!("CARGO_PKG_VERSION")
@@ -475,6 +485,11 @@ pub struct Preferences {
     pub notifications_enabled: Option<bool>,
     pub download_dir: Option<String>,
     pub parallel_downloads: Option<u8>,
+    pub language: Option<String>,
+    pub translate_lang: Option<String>,
+    pub passcode_salt: Option<String>,
+    pub passcode_hash: Option<String>,
+    pub use_secret_chats: Option<bool>,
 }
 impl Preferences {
     pub fn load() -> Self {
@@ -510,6 +525,23 @@ impl Preferences {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            language: v["language"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            translate_lang: v["translate_lang"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            passcode_salt: v["passcode_salt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            passcode_hash: v["passcode_hash"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            use_secret_chats: v["use_secret_chats"].as_bool(),
         }
     }
     // Only patch the fields explicitly changed by the user.
@@ -548,6 +580,21 @@ impl Preferences {
         }
         if let Some(value) = self.parallel_downloads {
             v["parallel_downloads"] = json!(value);
+        }
+        if let Some(value) = &self.language {
+            v["language"] = json!(value);
+        }
+        if let Some(value) = &self.translate_lang {
+            v["translate_lang"] = json!(value);
+        }
+        if let Some(value) = &self.passcode_salt {
+            v["passcode_salt"] = json!(value);
+        }
+        if let Some(value) = &self.passcode_hash {
+            v["passcode_hash"] = json!(value);
+        }
+        if let Some(value) = self.use_secret_chats {
+            v["use_secret_chats"] = json!(value);
         }
         write_settings(dir, &v)
     }

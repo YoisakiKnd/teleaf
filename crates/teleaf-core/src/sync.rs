@@ -1741,6 +1741,7 @@ impl CoreState {
             self.sync.draft.deadline,
             self.sync.recovery.next_deadline(),
             self.global_search_deadline(),
+            self.completion_deadline(),
             self.proxy_deadline(),
             read.deadline
                 .filter(|_| include_viewport && read.pending.is_none()),
@@ -1816,17 +1817,19 @@ impl CoreState {
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok());
             }
-            (ChatPeer::Private(_), "userFullInfo") => {
-                chat.cache_commands(value);
+            (ChatPeer::Private(uid), "userFullInfo") => {
+                chat.cache_commands(value, uid);
                 chat.bio = limited(value["bio"]["text"].as_str(), 512);
             }
             (ChatPeer::BasicGroup(_), "basicGroupFullInfo") => {
+                chat.cache_group_commands(value);
                 chat.bio = limited(value["description"].as_str(), 512);
                 if let Some(members) = value["members"].as_array() {
                     chat.member_count = u32::try_from(members.len()).ok();
                 }
             }
             (ChatPeer::Supergroup(_), "supergroupFullInfo") => {
+                chat.cache_group_commands(value);
                 chat.bio = limited(value["description"].as_str(), 512);
                 if let Some(count) = value["member_count"].as_i64().filter(|count| *count > 0) {
                     chat.member_count = u32::try_from(count).ok();

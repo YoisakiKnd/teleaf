@@ -2,6 +2,7 @@
 pub mod bridge;
 mod components;
 pub mod host;
+pub mod push_bridge;
 #[cfg(test)]
 mod tests;
 mod theme;

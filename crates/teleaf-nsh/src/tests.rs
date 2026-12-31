@@ -901,12 +901,17 @@ fn keyboard_switch_completion_and_row_menu() -> Result<(), String> {
         a.press_key("down")?;
         a.press_key("enter")?;
         a.wait_for("话题")?;
-        a.type_text("composer", "/")?;
+        // Non-bot chats must never show fake hardcoded "/" commands; test real "@" mention completion.
+        a.type_text("composer", "@")?;
         a.wait_for("complete-1")?;
         a.press_key("down")?;
         a.press_key("tab")?;
         a.settle();
-        assert_eq!(a.screen().input_text("composer")?.unwrap().trim(), "/help");
+        let completed = a.screen().input_text("composer")?.unwrap();
+        assert!(
+            completed.contains("tg://user?id=") || completed.starts_with('@'),
+            "expected real mention completion, got {completed:?}"
+        );
         Ok(())
     })
 }

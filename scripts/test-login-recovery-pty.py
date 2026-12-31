@@ -73,7 +73,7 @@ class Terminal:
             env.update(environment or {})
             for key in ('TG_API_ID', 'TG_API_HASH', 'TG_DB_KEY'):
                 env.pop(key, None)
-            os.execve(str(executable or ROOT / 'target/debug/teleaf'), ['teleaf', *args], env)
+            os.execve(str(executable or ROOT / 'target/debug/teleaf-tui'), ['teleaf-tui', *args], env)
         self.output = bytearray()
         self.done = False
 

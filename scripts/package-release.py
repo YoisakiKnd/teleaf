@@ -19,6 +19,73 @@ def command(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
+def sign_macos(target, identity=None):
+    ident = (identity if identity is not None else os.environ.get('APPLE_SIGNING_IDENTITY', '')).strip()
+    if ident:
+        subprocess.run(
+            ['codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', ident, str(target)],
+            check=True,
+        )
+        return True
+    subprocess.run(['codesign', '--force', '--sign', '-', str(target)], check=True)
+    return False
+
+
+def notarize_macos(artifact, staple_target=None):
+    ident = os.environ.get('APPLE_SIGNING_IDENTITY', '').strip()
+    key_id = os.environ.get('APPLE_NOTARY_KEY_ID', '').strip()
+    issuer = os.environ.get('APPLE_NOTARY_ISSUER', '').strip()
+    key_path = os.environ.get('APPLE_NOTARY_KEY_PATH', '').strip()
+    key_inline = os.environ.get('APPLE_NOTARY_KEY', '').strip()
+    if not (ident and key_id and issuer and (key_path or key_inline)):
+        return False
+    temp_key = None
+    try:
+        if not key_path:
+            fd, temp_key = tempfile.mkstemp(prefix='teleaf-notary-', suffix='.p8')
+            os.chmod(temp_key, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                handle.write(key_inline)
+            key_path = temp_key
+        subprocess.run(
+            [
+                'xcrun', 'notarytool', 'submit', str(artifact),
+                '--key', key_path,
+                '--key-id', key_id,
+                '--issuer', issuer,
+                '--wait',
+            ],
+            check=True,
+        )
+        if staple_target is not None:
+            subprocess.run(['xcrun', 'stapler', 'staple', str(staple_target)], check=True)
+        return True
+    finally:
+        if temp_key:
+            Path(temp_key).unlink(missing_ok=True)
+
+
+def sign_windows(executable):
+    pfx = os.environ.get('WINDOWS_CERT_PFX', '').strip()
+    password = os.environ.get('WINDOWS_CERT_PASSWORD', '').strip()
+    if not (pfx and password):
+        return False
+    timestamp_url = os.environ.get('WINDOWS_TIMESTAMP_URL', 'http://timestamp.digicert.com').strip()
+    subprocess.run(
+        [
+            'signtool', 'sign',
+            '/f', pfx,
+            '/p', password,
+            '/fd', 'SHA256',
+            '/tr', timestamp_url,
+            '/td', 'SHA256',
+            str(executable),
+        ],
+        check=True,
+    )
+    return True
+
+
 def macos_dependencies(folder):
     pending = list(folder.glob('*.dylib'))
     visited = set()
@@ -44,7 +111,7 @@ def macos_dependencies(folder):
             subprocess.run(['install_name_tool', '-change', original, '@loader_path/' + target.name, str(library)], check=True)
         subprocess.run(['install_name_tool', '-id', '@loader_path/' + library.name, str(library)], check=True)
     for library in folder.glob('*.dylib'):
-        subprocess.run(['codesign', '--force', '--sign', '-', str(library)], check=True)
+        sign_macos(library)
 
 
 def linux_dependencies(folder):
@@ -130,7 +197,7 @@ def write_archive(staging, archive):
             for path in paths:
                 info = zipfile.ZipInfo(path.relative_to(staging).as_posix())
                 info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = (0o755 if path.name in ('teleaf.exe', 'teleaf-nsh.exe') else 0o644) << 16
+                info.external_attr = (0o755 if path.name in ('teleaf.exe', 'teleaf-tui.exe') else 0o644) << 16
                 with path.open('rb') as source, output.open(info, 'w') as target:
                     shutil.copyfileobj(source, target, 1024 * 1024)
     else:
@@ -154,7 +221,7 @@ def macos_app(staging, version):
     shutil.copyfile(ROOT / 'crates/teleaf-nsh/icons/Teleaf.icns', contents / 'Resources/Teleaf.icns')
     (contents / 'Info.plist').write_bytes(plistlib.dumps({
         'CFBundleName': metadata['name'], 'CFBundleIdentifier': metadata['id'],
-        'CFBundleExecutable': 'teleaf-nsh', 'CFBundlePackageType': 'APPL',
+        'CFBundleExecutable': 'teleaf', 'CFBundlePackageType': 'APPL',
         'CFBundleIconFile': 'Teleaf.icns',
         'CFBundleShortVersionString': version.split('-')[0],
         'CFBundleVersion': str(metadata['build']), 'NSHighResolutionCapable': True,
@@ -172,11 +239,24 @@ def linux_desktop(staging):
         folder.mkdir(parents=True)
     shutil.copyfile(ROOT / 'crates/teleaf-nsh/icons/teleaf.svg', icons / f'{app_id}.svg')
     (apps / f'{app_id}.desktop').write_text(
-        '[Desktop Entry]\nType=Application\nName=Teleaf\nExec=teleaf-nsh\nTerminal=false\n'
+        '[Desktop Entry]\nType=Application\nName=Teleaf\nExec=teleaf\nTerminal=false\n'
         f'Icon={app_id}\nStartupWMClass={app_id}\nCategories=Network;InstantMessaging;\n', encoding='utf-8')
+    installer = staging / 'install-desktop-entry.sh'
+    installer.write_text(
+        '#!/usr/bin/env sh\n'
+        'set -eu\n'
+        'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+        'DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"\n'
+        'mkdir -p "$DATA_HOME/applications" "$DATA_HOME/icons/hicolor/scalable/apps"\n'
+        f'sed "s|^Exec=teleaf$|Exec=$DIR/teleaf|" "$DIR/share/applications/{app_id}.desktop" > "$DATA_HOME/applications/{app_id}.desktop"\n'
+        f'cp "$DIR/share/icons/hicolor/scalable/apps/{app_id}.svg" "$DATA_HOME/icons/hicolor/scalable/apps/{app_id}.svg"\n'
+        'echo "Installed Teleaf desktop entry to $DATA_HOME/applications"\n',
+        encoding='utf-8',
+    )
+    installer.chmod(0o755)
 
 
-def package(binary, name, version, output, archive=None, *, native=False):
+def package(binary, name, version, output, archive=None, *, native=False, create_dmg=False):
     if name != current_platform():
         raise ValueError('运行库打包和加载测试必须在同架构的本机构建机运行')
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?', version):
@@ -189,13 +269,14 @@ def package(binary, name, version, output, archive=None, *, native=False):
         bindir = app / 'Contents/MacOS' if app else staging
         runtime = bindir / 'tdlib'
         install(runtime, name, archive=archive)
-        program = 'teleaf-nsh' if native else 'teleaf'
+        program = 'teleaf' if native else 'teleaf-tui'
         executable = bindir / (program + ('.exe' if name.startswith('windows-') else ''))
         shutil.copyfile(binary, executable)
         executable.chmod(0o755)
+        signed_developer_id = False
         if name.startswith('macos-'):
             macos_dependencies(runtime)
-            subprocess.run(['codesign', '--force', '--sign', '-', str(app or executable)], check=True)
+            signed_developer_id = sign_macos(app or executable)
             if app:
                 subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
         elif name.startswith('linux-'):
@@ -206,6 +287,7 @@ def package(binary, name, version, output, archive=None, *, native=False):
             windows_crt(staging, executable if native else None)
             if native:
                 verify_windows_icon(executable)
+            sign_windows(executable)
         compact = native and name.startswith('windows-')
         if native and not compact:
             for document in ('README.md', 'FRONTEND_REVIEW.md'):
@@ -223,9 +305,28 @@ def package(binary, name, version, output, archive=None, *, native=False):
             environment.pop(key, None)
         subprocess.run([str(executable), '--check'], cwd=staging, env=environment, check=True, timeout=30)
         extension = 'zip' if name.startswith('windows-') else 'tar.gz'
-        prefix = 'teleaf-nsh-preview' if native else 'teleaf'
+        prefix = 'teleaf' if native else 'teleaf-tui'
         result = output / f'{prefix}-{version}-{name}.{extension}'
         write_archive(staging, result)
+        if app and signed_developer_id:
+            notarize_zip = staging / 'notarize.zip'
+            subprocess.run(['ditto', '-c', '-k', '--keepParent', str(app), str(notarize_zip)], check=True)
+            if notarize_macos(notarize_zip, staple_target=app):
+                write_archive(staging, result)
+        if app and create_dmg:
+            dmg_root = staging / 'dmg-root'
+            dmg_root.mkdir()
+            shutil.copytree(app, dmg_root / 'Teleaf.app', symlinks=True)
+            (dmg_root / 'Applications').symlink_to('/Applications')
+            dmg = output / f'{prefix}-{version}-{name}.dmg'
+            subprocess.run(
+                ['hdiutil', 'create', '-volname', f'Teleaf {version}', '-srcfolder', str(dmg_root), '-ov', '-format', 'UDZO', str(dmg)],
+                check=True,
+            )
+            if signed_developer_id:
+                sign_macos(dmg)
+                notarize_macos(dmg, staple_target=dmg)
+            dmg.with_name(dmg.name + '.sha256').write_bytes(f'{checksum(dmg)}  {dmg.name}\n'.encode('ascii'))
     # macOS shasum treats the CR in Windows line endings as part of the filename.
     result.with_name(result.name + '.sha256').write_bytes(f'{checksum(result)}  {result.name}\n'.encode('ascii'))
     print(result)
@@ -236,10 +337,11 @@ if __name__ == '__main__':
     configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
-    parser.add_argument('--native', action='store_true', help='Package the desktop GUI preview instead of the TUI')
+    parser.add_argument('--native', action='store_true', help='Package the desktop GUI application instead of the TUI')
+    parser.add_argument('--dmg', action='store_true', help='Also build a macOS DMG image when packaging native desktop')
     parser.add_argument('--platform', choices=METADATA['sha256'], default=current_platform())
     parser.add_argument('--version', required=True)
     parser.add_argument('--output', type=Path, default=ROOT / 'target/dist')
     parser.add_argument('--archive', type=Path)
     args = parser.parse_args()
-    package(args.binary, args.platform, args.version, args.output, args.archive, native=args.native)
+    package(args.binary, args.platform, args.version, args.output, args.archive, native=args.native, create_dmg=args.dmg)

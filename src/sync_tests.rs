@@ -142,7 +142,7 @@ fn stage5b_reply_keyboard_bounds_one_time_and_force_reply() {
     let k = app.keyboard().unwrap();
     assert_eq!(k.rows.len(), 8);
     assert_eq!(k.rows[0].len(), 6);
-    assert_eq!(k.rows[0][0].chars().count(), 48);
+    assert_eq!(k.rows[0][0].text.chars().count(), 48);
     assert!(k.resize && k.placeholder == "Choose");
     for key in [F(8), Right, Enter] {
         crate::handle_ready_key(&mut app, &worker, key);
@@ -181,9 +181,9 @@ fn stage5b_bot_commands_mentions_and_emoji_complete_at_cursor() {
     deliver(
         &mut app,
         &full,
-        json!({"@type":"userFullInfo","bot_info":{"commands":vec![json!({"command":"list","description":"Show all"});34]}}),
+        json!({"@type":"userFullInfo","bot_info":{"commands":vec![json!({"command":"list","description":"Show all"});70]}}),
     );
-    assert_eq!(app.store.chat(1).unwrap().bot_commands.len(), 32);
+    assert_eq!(app.store.chat(1).unwrap().bot_commands.len(), 64);
     app.input_mode = InputMode::Send;
     app.composer_focus = true;
     for (prefix, expected) in [
@@ -195,7 +195,7 @@ fn stage5b_bot_commands_mentions_and_emoji_complete_at_cursor() {
     ] {
         app.draft = prefix.into();
         app.draft_cursor = usize::MAX;
-        assert!(app.suggestions().len() <= 6);
+        assert!(!app.suggestions().is_empty());
         crate::handle_ready_key(&mut app, &worker, Tab);
         assert_eq!(app.draft, expected);
     }

@@ -221,11 +221,11 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
                 message_area,
             );
         }
-        let suggestions = app.suggestions();
+        let popup = app.composer_popup();
         let extra = assist_height(
             app,
             message_area.height.saturating_sub(ch + 3),
-            &suggestions,
+            popup.as_ref(),
         );
         let rows = Layout::vertical([
             Constraint::Min(3),
@@ -409,7 +409,7 @@ pub(super) fn chat_page(frame: &mut Frame, app: &mut App, area: Rect) {
                 width: chrome_width,
                 ..rows[1]
             },
-            &suggestions,
+            popup.as_ref(),
         );
         let bottom = Rect {
             width: chrome_width,
@@ -455,7 +455,9 @@ pub(super) fn message_body(message: &Message) -> &str {
         MediaKind::Sticker => return &message.text,
         MediaKind::Document if message.text.starts_with("[音频]") => "[音频]",
         MediaKind::Document => "[文件]",
+        MediaKind::Audio => "[音频]",
         MediaKind::Video => "[视频]",
+        MediaKind::VideoNote => "[圆形视频]",
         MediaKind::Voice => "[语音消息]",
     };
     message
@@ -474,7 +476,9 @@ pub(super) fn album_captions(group: &[Message]) -> impl Iterator<Item = (&Messag
 
 pub(super) fn inline_media(message: &Message) -> Option<&MediaRef> {
     message.media.as_ref().filter(|media| {
-        media.kind.is_inline_image() || (media.kind == MediaKind::Video && media.detail.is_some())
+        media.kind.is_inline_image()
+            || (matches!(media.kind, MediaKind::Video | MediaKind::VideoNote)
+                && media.detail.is_some())
     })
 }
 
@@ -483,7 +487,11 @@ pub(super) fn has_media_card(message: &Message) -> bool {
         && message.media.as_ref().is_some_and(|media| {
             matches!(
                 media.kind,
-                MediaKind::Document | MediaKind::Video | MediaKind::Voice
+                MediaKind::Document
+                    | MediaKind::Audio
+                    | MediaKind::Video
+                    | MediaKind::VideoNote
+                    | MediaKind::Voice
             )
         })
 }
@@ -1289,12 +1297,18 @@ pub(super) fn message_list(frame: &mut Frame, app: &mut App, area: Rect) {
             if let (Some(media), Some(meta)) = (&message.media, &message.info.extras().media_meta)
                 && matches!(
                     media.kind,
-                    MediaKind::Document | MediaKind::Video | MediaKind::Voice
+                    MediaKind::Document
+                        | MediaKind::Audio
+                        | MediaKind::Video
+                        | MediaKind::VideoNote
+                        | MediaKind::Voice
                 )
             {
                 let icon = match media.kind {
                     MediaKind::Voice => "▸ 语音",
+                    MediaKind::Audio => "▸ 音乐",
                     MediaKind::Video => "▸ 视频",
+                    MediaKind::VideoNote => "▸ 圆形视频",
                     _ => "▸ 文件",
                 };
                 let mut detail_parts = Vec::new();

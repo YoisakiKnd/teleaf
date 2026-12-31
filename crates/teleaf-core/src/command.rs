@@ -68,6 +68,27 @@ pub enum Command {
     ReportVisibleAvatars(Vec<i32>),
     SetInputMode(InputMode),
     SetDraft(String),
+    ToggleCommandMenu,
+    RunBotCommand {
+        index: usize,
+        send_now: bool,
+    },
+    DismissCompletion,
+    SendInlineResult(usize),
+    LoadMoreInlineResults,
+    TriggerInlineBotButton,
+    OpenMenuWebApp,
+    OpenPollCreator,
+    UpdatePollCreator {
+        question: String,
+        options: Vec<String>,
+        is_anonymous: bool,
+        allows_multiple_answers: bool,
+        is_quiz: bool,
+        correct_option: usize,
+        explanation: String,
+    },
+    SubmitPollCreator,
     SendText,
     RetryMessage(i64),
     ToggleReaction {
@@ -177,6 +198,126 @@ pub enum Command {
     OpenStorageStats,
     SetDownloadDirectory(PathBuf),
     SetParallelDownloads(u8),
+    SetLanguage(crate::i18n::Lang),
+    LoadProfile,
+    UpdateProfileName {
+        first_name: String,
+        last_name: String,
+    },
+    UpdateProfileBio(String),
+    UpdateProfileUsername(String),
+    SetProfilePhoto(PathBuf),
+    DeleteProfilePhoto,
+    OpenContacts,
+    ImportContact {
+        phone: String,
+        first_name: String,
+        last_name: String,
+    },
+    RemoveContact(i64),
+    StartPrivateChat(i64),
+    CreateBasicGroup {
+        title: String,
+        user_ids: Vec<i64>,
+    },
+    CreateSupergroup {
+        title: String,
+        description: String,
+        is_channel: bool,
+        is_forum: bool,
+    },
+    CreateForumTopic(String),
+    EditForumTopic {
+        topic_id: i64,
+        name: String,
+    },
+    ToggleForumTopicClosed {
+        topic_id: i64,
+        closed: bool,
+    },
+    LoadGroupMembers {
+        more: bool,
+    },
+    SetGroupMemberAction {
+        user_id: i64,
+        action: crate::social::MemberAction,
+    },
+    UpdateChatInfo {
+        title: Option<String>,
+        description: Option<String>,
+        photo: Option<PathBuf>,
+    },
+    LoadInviteLinks,
+    CreateInviteLink {
+        name: String,
+        creates_join_request: bool,
+    },
+    LoadJoinRequests,
+    ProcessJoinRequest {
+        user_id: i64,
+        approve: bool,
+    },
+    OpenFolderEditor(Option<i32>),
+    SaveChatFolder(crate::social::FolderDraft),
+    DeleteChatFolder(i32),
+    ReorderChatFolders(Vec<i32>),
+    LoadSecurityCenter,
+    TerminateSession(i64),
+    TerminateAllOtherSessions,
+    SetPrivacyRule {
+        kind: crate::security::PrivacyKind,
+        level: crate::security::PrivacyLevel,
+    },
+    SetCloudPassword {
+        old_password: String,
+        new_password: String,
+        hint: String,
+    },
+    SetLocalPasscode {
+        current: String,
+        new_passcode: String,
+    },
+    LockApp,
+    UnlockApp(String),
+    LoadAccounts,
+    AddAccount(String),
+    SwitchAccount(String),
+    RemoveAccount(String),
+    SetScheduleMode(Option<crate::security::SchedulingMode>),
+    OpenScheduledMessages,
+    SendScheduledNow(i64),
+    RescheduleMessage {
+        message_id: i64,
+        send_date: i32,
+    },
+    DeleteScheduledMessage(i64),
+    TranslateMessage(i64),
+    SetTranslateLang(String),
+    StartVoiceRecording,
+    StopVoiceRecording,
+    CancelVoiceRecording,
+    SendRecordedVoice,
+    SetUseSecretChats(bool),
+    CreateSecretChat(i64),
+    SetAutoDeleteTime {
+        chat_id: i64,
+        ttl: i32,
+    },
+    ToggleChecklistTask {
+        message_id: i64,
+        task_id: i32,
+        done: bool,
+    },
+    OpenChatStories(i64),
+    StepStory(isize),
+    CloseStoryViewer,
+    StartVoiceCall(i64),
+    AcceptVoiceCall,
+    DiscardVoiceCall,
+    ToggleCallMute,
+    CheckForUpdates,
+    FinishUpdateCheck(crate::diagnostics::UpdateStatus),
+    ExportCrashReport(Option<PathBuf>),
     HideNotificationBody(bool),
     OptimizeStorage,
     OpenUrl(String),
@@ -271,8 +412,16 @@ impl CoreState {
                                 | "animations"
                                 | "updateNewChat"
                                 | "updateChatFolders"
+                                | "updateUserFullInfo"
+                                | "updateBasicGroupFullInfo"
+                                | "updateSupergroupFullInfo"
+                                | "updateUser"
                                 | "stickers"
                                 | "stickerSet"
+                                | "chatMembers"
+                                | "inlineQueryResults"
+                                | "webAppOpenInfo"
+                                | "updateCall"
                         )
                     ) {
                         self.apply(crate::tdlib::TdEvent::Update(value));
@@ -539,9 +688,17 @@ impl CoreState {
                 file_id,
             } => {
                 if !self.demo
-                    && self
+                    && (self
                         .playback_path(chat_id, message_id, file_id, crate::store::MediaKind::Voice)
                         .is_some()
+                        || self
+                            .playback_path(
+                                chat_id,
+                                message_id,
+                                file_id,
+                                crate::store::MediaKind::Audio,
+                            )
+                            .is_some())
                 {
                     send_request(
                         self,
@@ -618,10 +775,88 @@ impl CoreState {
                 }
                 self.draft = text.chars().take(65536).collect();
                 self.draft_cursor = self.draft.len();
-                self.completion = Default::default();
+                self.completion.dismissed = false;
+                self.completion.selected = 0;
+                if self.draft.starts_with('/') && !self.chat_has_commands() && !self.demo {
+                    self.request_chat_info(worker);
+                }
+                self.observe_completion(now);
                 // The active row's draft preview observes the composer. Editing
                 // does not change folder counts, chat order or the other rows.
                 D::COMPOSER
+            }
+            ToggleCommandMenu => {
+                self.toggle_command_menu(worker);
+                D::COMPOSER | D::NOTICE
+            }
+            RunBotCommand { index, send_now } => {
+                self.execute_bot_command(worker, index, send_now);
+                D::COMPOSER | D::TIMELINE | D::NOTICE
+            }
+            DismissCompletion => {
+                self.completion.dismissed = true;
+                self.completion.command_menu_open = false;
+                D::COMPOSER
+            }
+            SendInlineResult(index) => {
+                self.send_inline_result(worker, index);
+                D::COMPOSER | D::TIMELINE | D::NOTICE
+            }
+            LoadMoreInlineResults => {
+                self.load_more_inline_results(worker);
+                D::COMPOSER | D::NOTICE
+            }
+            TriggerInlineBotButton => {
+                self.trigger_inline_bot_button(worker);
+                navigation
+            }
+            OpenMenuWebApp => {
+                if let Some(app_btn) = self
+                    .store
+                    .active_chat
+                    .and_then(|id| self.store.chat(id))
+                    .and_then(|c| c.menu_web_app.clone())
+                {
+                    self.open_web_app(worker, app_btn.bot_user_id, &app_btn.url);
+                }
+                D::NOTICE | D::OVERLAY
+            }
+            OpenPollCreator => {
+                self.open_poll_creator(false, false);
+                overlay
+            }
+            UpdatePollCreator {
+                question,
+                options,
+                is_anonymous,
+                allows_multiple_answers,
+                is_quiz,
+                correct_option,
+                explanation,
+            } => {
+                if let Some(p) = &mut self.poll_creator {
+                    p.question = question.chars().take(255).collect();
+                    p.options = options
+                        .into_iter()
+                        .take(10)
+                        .map(|o| o.chars().take(100).collect())
+                        .collect();
+                    if p.options.len() < 2 {
+                        p.options.resize(2, String::new());
+                    }
+                    p.is_anonymous = is_anonymous;
+                    if !p.force_quiz && !p.force_regular {
+                        p.is_quiz = is_quiz;
+                    }
+                    p.allows_multiple_answers = !p.is_quiz && allows_multiple_answers;
+                    p.correct_option = correct_option.min(p.options.len() - 1);
+                    p.explanation = explanation.chars().take(200).collect();
+                }
+                overlay
+            }
+            SubmitPollCreator => {
+                self.submit_poll_creator(worker);
+                overlay | timeline
             }
             SendText => {
                 if self.input_mode == InputMode::Off {
@@ -1006,6 +1241,474 @@ impl CoreState {
                     }
                 }
                 overlay
+            }
+            SetLanguage(lang) => {
+                self.language = lang;
+                self.persist(crate::config::Preferences {
+                    language: Some(lang.code().into()),
+                    ..Default::default()
+                });
+                if self.auth.state == "authorizationStateReady" && !self.demo {
+                    send_request(
+                        self,
+                        worker,
+                        serde_json::json!({
+                            "@type": "setOption",
+                            "name": "language_pack_id",
+                            "value": {"@type": "optionValueString", "value": lang.code()},
+                            "@extra": "lightweight-option"
+                        }),
+                    );
+                }
+                D::SETTINGS | D::CHAT_LIST | D::ACTIVE_CHAT | D::CHAT_INFO | D::COMPOSER
+            }
+            LoadProfile => {
+                self.load_my_profile(worker);
+                D::SETTINGS | D::NOTICE
+            }
+            UpdateProfileName {
+                first_name,
+                last_name,
+            } => {
+                self.update_profile_name(worker, &first_name, &last_name);
+                D::SETTINGS | D::NOTICE
+            }
+            UpdateProfileBio(bio) => {
+                self.update_profile_bio(worker, &bio);
+                D::SETTINGS | D::NOTICE
+            }
+            UpdateProfileUsername(username) => {
+                self.update_profile_username(worker, &username);
+                D::SETTINGS | D::NOTICE
+            }
+            SetProfilePhoto(path) => {
+                self.update_profile_photo(worker, &path);
+                D::SETTINGS | D::NOTICE | D::AVATARS
+            }
+            DeleteProfilePhoto => {
+                self.delete_profile_photo(worker);
+                D::SETTINGS | D::NOTICE | D::AVATARS
+            }
+            OpenContacts => {
+                self.open_contacts(worker);
+                overlay
+            }
+            ImportContact {
+                phone,
+                first_name,
+                last_name,
+            } => {
+                self.import_contact(worker, &phone, &first_name, &last_name);
+                overlay
+            }
+            RemoveContact(user_id) => {
+                self.remove_contact(worker, user_id);
+                overlay
+            }
+            StartPrivateChat(user_id) => {
+                self.start_private_chat(worker, user_id);
+                navigation
+            }
+            CreateBasicGroup { title, user_ids } => {
+                self.create_basic_group(worker, &title, user_ids);
+                navigation
+            }
+            CreateSupergroup {
+                title,
+                description,
+                is_channel,
+                is_forum,
+            } => {
+                self.create_supergroup(worker, &title, &description, is_channel, is_forum);
+                navigation
+            }
+            CreateForumTopic(name) => {
+                self.create_forum_topic(worker, &name);
+                overlay | D::CHAT_INFO
+            }
+            EditForumTopic { topic_id, name } => {
+                self.edit_forum_topic(worker, topic_id, &name);
+                overlay | D::CHAT_INFO
+            }
+            ToggleForumTopicClosed { topic_id, closed } => {
+                self.toggle_forum_topic_closed(worker, topic_id, closed);
+                overlay | D::CHAT_INFO
+            }
+            LoadGroupMembers { more } => {
+                self.load_group_members(worker, more);
+                D::CHAT_INFO | D::NOTICE
+            }
+            SetGroupMemberAction { user_id, action } => {
+                self.set_group_member_action(worker, user_id, action);
+                D::CHAT_INFO | D::NOTICE
+            }
+            UpdateChatInfo {
+                title,
+                description,
+                photo,
+            } => {
+                self.update_chat_info(
+                    worker,
+                    title.as_deref(),
+                    description.as_deref(),
+                    photo.as_deref(),
+                );
+                D::CHAT_INFO | D::CHAT_LIST | D::NOTICE
+            }
+            LoadInviteLinks => {
+                self.load_invite_links(worker);
+                D::CHAT_INFO | D::NOTICE
+            }
+            CreateInviteLink {
+                name,
+                creates_join_request,
+            } => {
+                self.create_invite_link(worker, &name, creates_join_request);
+                D::CHAT_INFO | D::NOTICE
+            }
+            LoadJoinRequests => {
+                self.load_join_requests(worker);
+                D::CHAT_INFO | D::NOTICE
+            }
+            ProcessJoinRequest { user_id, approve } => {
+                self.process_join_request(worker, user_id, approve);
+                D::CHAT_INFO | D::NOTICE
+            }
+            OpenFolderEditor(folder_id) => {
+                self.open_folder_editor(worker, folder_id);
+                overlay
+            }
+            SaveChatFolder(draft) => {
+                self.save_chat_folder(worker, draft);
+                overlay | D::CHAT_LIST
+            }
+            DeleteChatFolder(folder_id) => {
+                self.delete_chat_folder(worker, folder_id);
+                overlay | D::CHAT_LIST
+            }
+            ReorderChatFolders(ids) => {
+                self.reorder_chat_folders(worker, ids);
+                overlay | D::CHAT_LIST
+            }
+            LoadSecurityCenter => {
+                self.load_security_center(worker);
+                D::SETTINGS | D::NOTICE
+            }
+            TerminateSession(id) => {
+                self.terminate_session(worker, id);
+                D::SETTINGS | D::NOTICE
+            }
+            TerminateAllOtherSessions => {
+                self.terminate_other_sessions(worker);
+                D::SETTINGS | D::NOTICE
+            }
+            SetPrivacyRule { kind, level } => {
+                self.set_privacy_rule(worker, kind, level);
+                D::SETTINGS | D::NOTICE
+            }
+            SetCloudPassword {
+                old_password,
+                new_password,
+                hint,
+            } => {
+                self.set_cloud_password(worker, &old_password, &new_password, &hint);
+                D::SETTINGS | D::NOTICE
+            }
+            SetLocalPasscode {
+                current,
+                new_passcode,
+            } => {
+                self.set_local_passcode(&current, &new_passcode);
+                D::SETTINGS | D::NOTICE | D::AUTH
+            }
+            LockApp => {
+                self.lock_app();
+                D::AUTH | D::OVERLAY | D::NOTICE
+            }
+            UnlockApp(code) => {
+                self.unlock_app(&code);
+                D::AUTH | D::NOTICE
+            }
+            LoadAccounts => {
+                if let Some(dir) = self.preference_dir.clone() {
+                    self.accounts.load(&dir);
+                    if let Some(uid) = self.store.me_user_id {
+                        let name =
+                            format!("{} {}", self.store.me_first_name, self.store.me_last_name);
+                        self.accounts.sync_current_identity(
+                            &dir,
+                            uid,
+                            &name,
+                            &self.store.me_username,
+                        );
+                    }
+                } else if self.demo && self.accounts.slots.is_empty() {
+                    self.accounts.slots.push(crate::accounts::AccountSlot {
+                        session_id: String::new(),
+                        label: "演示账号".into(),
+                        username: "teleaf_demo".into(),
+                        user_id: 999,
+                    });
+                }
+                D::SETTINGS
+            }
+            AddAccount(label) => {
+                if let Some(dir) = self.preference_dir.clone() {
+                    match self.accounts.add_account(&dir, &label) {
+                        Ok(_) => {
+                            self.auth.request_restart();
+                            self.notice = Some("已创建新账号并切换会话".into());
+                            self.notice_error = false;
+                        }
+                        Err(e) => {
+                            self.notice = Some(e);
+                            self.notice_error = true;
+                        }
+                    }
+                } else if self.demo && self.accounts.slots.len() < crate::accounts::MAX_ACCOUNTS {
+                    let idx = self.accounts.slots.len() + 1;
+                    self.accounts.slots.push(crate::accounts::AccountSlot {
+                        session_id: format!("demo-{idx}"),
+                        label: if label.trim().is_empty() {
+                            format!("演示账号 {idx}")
+                        } else {
+                            label.trim().chars().take(64).collect()
+                        },
+                        username: String::new(),
+                        user_id: idx as i64,
+                    });
+                }
+                D::SETTINGS | D::AUTH | D::NOTICE
+            }
+            SwitchAccount(session_id) => {
+                if let Some(dir) = self.preference_dir.clone() {
+                    match self.accounts.switch_to(&dir, &session_id) {
+                        Ok(true) => {
+                            self.auth.request_restart();
+                            self.notice = Some("正在切换账号…".into());
+                            self.notice_error = false;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.notice = Some(e);
+                            self.notice_error = true;
+                        }
+                    }
+                } else if self.demo {
+                    self.accounts.active_session = session_id;
+                    self.notice = Some("已切换演示账号".into());
+                }
+                D::SETTINGS | D::AUTH | D::NOTICE
+            }
+            RemoveAccount(session_id) => {
+                if let Some(dir) = self.preference_dir.clone() {
+                    if let Err(e) = self.accounts.remove_account(&dir, &session_id) {
+                        self.notice = Some(e);
+                        self.notice_error = true;
+                    } else {
+                        self.notice = Some("已移除该账号记录".into());
+                        self.notice_error = false;
+                    }
+                } else if self.demo && self.accounts.active_session != session_id {
+                    self.accounts.slots.retain(|s| s.session_id != session_id);
+                }
+                D::SETTINGS | D::NOTICE
+            }
+            SetScheduleMode(mode) => {
+                self.set_schedule_mode(mode);
+                D::COMPOSER | D::NOTICE
+            }
+            OpenScheduledMessages => {
+                self.open_scheduled_messages(worker);
+                overlay
+            }
+            SendScheduledNow(id) => {
+                self.send_scheduled_now(worker, id);
+                overlay | timeline
+            }
+            RescheduleMessage {
+                message_id,
+                send_date,
+            } => {
+                self.reschedule_message(worker, message_id, send_date);
+                overlay
+            }
+            DeleteScheduledMessage(id) => {
+                self.delete_scheduled_message(worker, id);
+                overlay
+            }
+            TranslateMessage(id) => {
+                self.translate_message(worker, id);
+                timeline
+            }
+            SetTranslateLang(lang) => {
+                let clean: String = lang.trim().chars().take(16).collect();
+                self.security.translate_lang = clean.clone();
+                self.persist(crate::config::Preferences {
+                    translate_lang: Some(clean),
+                    ..Default::default()
+                });
+                D::SETTINGS | D::NOTICE
+            }
+            StartVoiceRecording => {
+                self.start_voice_recording(now);
+                D::COMPOSER | D::NOTICE
+            }
+            StopVoiceRecording => {
+                self.stop_voice_recording(now, None);
+                D::COMPOSER | D::NOTICE
+            }
+            CancelVoiceRecording => {
+                self.cancel_voice_recording();
+                D::COMPOSER | D::NOTICE
+            }
+            SendRecordedVoice => {
+                self.send_recorded_voice(worker);
+                D::COMPOSER | timeline
+            }
+            SetUseSecretChats(enabled) => {
+                self.use_secret_chats = enabled;
+                self.persist(crate::config::Preferences {
+                    use_secret_chats: Some(enabled),
+                    ..Default::default()
+                });
+                self.notice = Some(if enabled {
+                    "已启用秘密聊天支持（重新连接后生效）".into()
+                } else {
+                    "已关闭秘密聊天支持".into()
+                });
+                self.notice_error = false;
+                D::SETTINGS | D::NOTICE
+            }
+            CreateSecretChat(user_id) => {
+                if !self.use_secret_chats && !self.demo {
+                    self.notice = Some("请先在「设置 → 通知与隐私」中开启秘密聊天".into());
+                    self.notice_error = true;
+                } else if send_request(self, worker, actions::create_new_secret_chat(user_id)) {
+                    self.notice = Some("正在创建端到端加密秘密聊天…".into());
+                    self.notice_error = false;
+                }
+                D::CHAT_LIST | D::NOTICE
+            }
+            SetAutoDeleteTime { chat_id, ttl } => {
+                if send_request(
+                    self,
+                    worker,
+                    actions::set_chat_auto_delete_time(chat_id, ttl),
+                ) {
+                    self.notice = Some(if ttl == 0 {
+                        "已关闭消息自动删除".into()
+                    } else {
+                        format!("已设置消息在 {} 天后自动删除", ttl / 86400)
+                    });
+                    self.notice_error = false;
+                }
+                D::CHAT_INFO | D::NOTICE
+            }
+            ToggleChecklistTask {
+                message_id,
+                task_id,
+                done,
+            } => {
+                if let Some(chat_id) = chat {
+                    let (done_ids, not_done_ids) = if done {
+                        (vec![task_id], vec![])
+                    } else {
+                        (vec![], vec![task_id])
+                    };
+                    if send_request(
+                        self,
+                        worker,
+                        actions::mark_checklist_tasks(chat_id, message_id, done_ids, not_done_ids),
+                    ) {
+                        for m in self
+                            .store
+                            .messages
+                            .iter_mut()
+                            .filter(|m| m.id == message_id)
+                        {
+                            if let Some(crate::store::Detail::Checklist { tasks, .. }) =
+                                m.info.extras_mut().detail.as_deref_mut()
+                                && let Some(t) = tasks.iter_mut().find(|t| t.id == task_id)
+                            {
+                                t.completed = done;
+                            }
+                        }
+                        self.invalidate_timeline();
+                    }
+                }
+                timeline
+            }
+            OpenChatStories(chat_id) => {
+                self.open_chat_stories(worker, chat_id);
+                overlay
+            }
+            StepStory(delta) => {
+                self.step_story(worker, delta);
+                overlay
+            }
+            CloseStoryViewer => {
+                self.close_story_viewer(worker);
+                overlay
+            }
+            StartVoiceCall(user_id) => {
+                self.start_voice_call(worker, user_id);
+                D::NOTICE | D::ACTIVE_CHAT | D::OVERLAY
+            }
+            AcceptVoiceCall => {
+                self.accept_voice_call(worker);
+                D::NOTICE | D::ACTIVE_CHAT | D::OVERLAY
+            }
+            DiscardVoiceCall => {
+                self.discard_voice_call(worker);
+                D::NOTICE | D::ACTIVE_CHAT | D::OVERLAY
+            }
+            ToggleCallMute => {
+                self.toggle_call_mute();
+                D::ACTIVE_CHAT | D::OVERLAY
+            }
+            CheckForUpdates => {
+                if self.demo {
+                    self.diagnostics.update_status = crate::diagnostics::UpdateStatus::UpToDate {
+                        current: env!("CARGO_PKG_VERSION").into(),
+                    };
+                    self.notice = Some(self.diagnostics.update_status.label());
+                    self.notice_error = false;
+                } else {
+                    self.diagnostics.update_status = crate::diagnostics::UpdateStatus::Checking;
+                }
+                D::SETTINGS | D::NOTICE
+            }
+            FinishUpdateCheck(status) => {
+                let msg = status.label();
+                let is_err = matches!(status, crate::diagnostics::UpdateStatus::Error(_));
+                self.diagnostics.update_status = status;
+                self.notice = Some(msg);
+                self.notice_error = is_err;
+                D::SETTINGS | D::NOTICE
+            }
+            ExportCrashReport(target_dir) => {
+                let dest_dir = target_dir
+                    .or_else(|| self.download_dir.as_ref().map(PathBuf::from))
+                    .or_else(|| self.preference_dir.clone())
+                    .unwrap_or_else(std::env::temp_dir);
+                match crate::diagnostics::export_crash_report(
+                    self.preference_dir.as_deref(),
+                    &dest_dir,
+                    env!("CARGO_PKG_VERSION"),
+                ) {
+                    Ok(path) => {
+                        let shown = path.display().to_string();
+                        self.diagnostics.last_exported_report = Some(shown.clone());
+                        self.notice = Some(format!("已导出脱敏崩溃报告：{shown}"));
+                        self.notice_error = false;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                        self.notice_error = true;
+                    }
+                }
+                D::SETTINGS | D::NOTICE
             }
             HideNotificationBody(hide) => {
                 self.notifications.hide_body = hide;
