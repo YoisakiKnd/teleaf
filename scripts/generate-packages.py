@@ -127,7 +127,7 @@ def generate(repository, version, assets, destination, *, tui=False):
         '    strategy :github_latest',
         '  end',
         '',
-        '  depends_on macos: ">= :sequoia"',
+        '  depends_on macos: :sequoia',
         '',
         '  app "Teleaf.app"',
         '  binary "#{appdir}/Teleaf.app/Contents/MacOS/teleaf", target: "teleaf"',

@@ -238,20 +238,51 @@ Windows CI 在一次性桌面写入合成剪贴板，ConPTY 验证 CF_DIB 截图
 - 核对草稿的 23 个附件后手动公开为 Pre-release，并取消标签触发的重复打包。已从公开链接重新下载全部附件，核对 GitHub 摘要、[SHA256SUMS](https://github.com/YoisakiKnd/teleaf/releases/download/v0.5.0-beta.2/SHA256SUMS)、十份独立校验文件、程序架构、运行库和许可证。Windows 两份校验文件统一使用 LF，避免 macOS `shasum` 把回车识别为文件名的一部分。ZIP 内容未更改。
 - 随包 `teleaf.rb` 和 `teleaf.json` 已核对终端版 URL、版本、哈希与 MIT 元数据。GitHub Latest 仍为 `v0.4.1`。发布后复核 [Homebrew](https://github.com/YoisakiKnd/homebrew-tap/blob/main/Formula/teleaf.rb) 与 [Scoop](https://github.com/YoisakiKnd/scoop-bucket/blob/main/bucket/teleaf.json) 仍与该稳定版附件逐字节一致，未向安装源推送公测版。
 
+## 0.5.0 发布验证
+
+2026-12-31（北京时间）已发布 [v0.5.0](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0)，标签对应 `cfe5a322d846c6d0d5b5b2a0bd04fd17ee2bc623`（功能提交 `c2bf40f4055e4e617983fad49e7262ada886879d`）。本版为首个原生桌面与终端双端正式稳定版，并正式在 GitHub Releases、Homebrew（`YoisakiKnd/tap`）与 Scoop（`YoisakiKnd/scoop-bucket`）中拆分为 **`teleaf`（NSH 原生桌面图形客户端）** 与 **`teleaf-tui`（独立终端 TUI 客户端）** 两个独立软件包发布（详见 `README.md` 与 `CHANGELOG.md`）。
+
+[分支 CI 52905132063](https://github.com/YoisakiKnd/teleaf/actions/runs/52905132063)、[标签 CI 52905132415](https://github.com/YoisakiKnd/teleaf/actions/runs/52905132415) 与 [正式发布 52905132414](https://github.com/YoisakiKnd/teleaf/actions/runs/52905132414) 全部十个双端平台矩阵（5 平台 `teleaf` 原生桌面版 + 5 平台 `teleaf-tui` 终端版，含 macOS `.dmg`、Linux GTK 4 / i3 平铺分屏冒烟测试、Windows ConPTY / `CF_DIB` 剪贴板 / WinRT 通知回归与发布前内置凭据登录启动门禁）全部通过。本机 macOS ARM64 另独立下载核验正式 `teleaf-0.5.0-macos-aarch64.tar.gz` 与 `teleaf-tui-0.5.0-macos-aarch64.tar.gz`（SHA-256 精确一致，`teleaf --version` / `--check` 与 `teleaf-tui --version` / `--check` 均正常加载随包 `TDLib 1.8.61`）。
+
+已核对 `v0.5.0` Release 全部平台归档、GitHub 资产摘要、`SHA256SUMS`、`teleaf.rb`、`teleaf-cask.rb`、`teleaf-tui.rb`、`teleaf.json`、`teleaf-tui.json` 与 MIT 许可证元数据：
+- **Homebrew 分发（`YoisakiKnd/homebrew-tap`）**：提交 `dca606f0b2a6e2cea93581ae81e29934209f1469` 拆分为 `Formula/teleaf.rb`、`Casks/teleaf.rb`（原生桌面版）与 `Formula/teleaf-tui.rb`（终端版），通过 [同步校验任务 52910293041](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/52910293041) 与全部四平台（`macos-15`、`macos-15-intel`、`ubuntu-24.04`、`ubuntu-24.04-arm`）[安装与测试任务 52910293111](https://github.com/YoisakiKnd/homebrew-tap/actions/runs/52910293111)（含两个 Formula 的 `brew install` / `brew test` 及 macOS Cask `/Applications/Teleaf.app` 与 `teleaf` CLI 校验）。
+- **Scoop 分发（`YoisakiKnd/scoop-bucket`）**：提交 `7de6ada24275266a4f412254745ecbe0fd009e9d` 拆分为 `bucket/teleaf.json`（原生桌面版 `teleaf.exe` + 开始菜单快捷方式 `Teleaf`）与 `bucket/teleaf-tui.json`（终端版 `teleaf-tui.exe`），通过 [同步校验任务 52910287765](https://github.com/YoisakiKnd/scoop-bucket/actions/runs/52910287765)。主仓库继续不保存有效 `Formula/` 并保留 `tap_migrations.json`，未在 `Mythos-404/eimer` 创建或更新 PR。
+
+- `teleaf-0.5.0-macos-aarch64.tar.gz` SHA-256：`af8f76bab4514d2ac7761101bc90714077626f187ba9ddffb4ab32e74d9f4f5c`
+- `teleaf-0.5.0-macos-aarch64.dmg` SHA-256：`3ab185fff31d5e64558b19a10c8fd719442ceed78e70397d944ac81f9231ec5a`
+- `teleaf-0.5.0-macos-x86_64.tar.gz` SHA-256：`00fa85e0082a5ab28ba3e56e96cac88bcfcef7074a7890e3c56eb32e66f7a429`
+- `teleaf-0.5.0-macos-x86_64.dmg` SHA-256：`6186dcd91c926cfd7c4a3ed226ac19d95253931354adb11d12d40b8f89628a66`
+- `teleaf-0.5.0-linux-aarch64.tar.gz` SHA-256：`2bda5405d12c0884378c9d42265b3860f3e54becaf5e5155b299ff01cb575a8b`
+- `teleaf-0.5.0-linux-x86_64.tar.gz` SHA-256：`1d0bac44a9143f724186bddc3c03c419899c4396e1f0d578ac9f5c1b0803c1e0`
+- `teleaf-0.5.0-windows-x86_64.zip` SHA-256：`519368e07a480583d8ad6ae772cd24d13a660e8c34a0ac4e96d8b09be2d83ecb`
+- `teleaf-tui-0.5.0-macos-aarch64.tar.gz` SHA-256：`28d0a43343c23308329ca1a9f5189ca8ed0032237ceea732f21b8fd034b5d2b7`
+- `teleaf-tui-0.5.0-macos-x86_64.tar.gz` SHA-256：`081caa25d205121e28e31b2e45aebc9d69f58548f4f9724f42d9d7f064d273aa`
+- `teleaf-tui-0.5.0-linux-aarch64.tar.gz` SHA-256：`ec9922795bb214ece130085e04aabc1f63ccb30fee417032ec5235a5ccf64d92`
+- `teleaf-tui-0.5.0-linux-x86_64.tar.gz` SHA-256：`60bb155a4eec537f985c65e226bc639ab690207346cfcaf3462df7fa3a9f3b98`
+- `teleaf-tui-0.5.0-windows-x86_64.zip` SHA-256：`f422ed4dd75ef381c6a078ff8fc1580f07891ad511a2661548d208eacb14d527`
+
 ## 用户安装
 
-[v0.4.1](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.4.1) 及安装清单已发布：
+[v0.5.0](https://github.com/YoisakiKnd/teleaf/releases/tag/v0.5.0) 及双端安装清单已发布：
 
 ```sh
 brew tap YoisakiKnd/tap
-brew install YoisakiKnd/tap/teleaf
+# 原生桌面版（macOS 推荐 --cask，Linux/macOS 亦可用 Formula）
+brew install --cask YoisakiKnd/tap/teleaf
 teleaf --check
+# 独立终端 TUI 版
+brew install YoisakiKnd/tap/teleaf-tui
+teleaf-tui --check
 ```
 
 ```powershell
 scoop bucket add teleaf https://github.com/YoisakiKnd/scoop-bucket
+# 原生桌面版
 scoop install teleaf/teleaf
 teleaf --check
+# 独立终端 TUI 版
+scoop install teleaf/teleaf-tui
+teleaf-tui --check
 ```
 
 这是项目自己的安装源；尚未加入 Homebrew core 或 Scoop main。升级：`brew upgrade teleaf`；Windows 执行 `scoop update`、`scoop update teleaf`。账号配置放在程序目录之外，不被包管理器升级替换。
