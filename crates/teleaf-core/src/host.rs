@@ -58,6 +58,9 @@ pub trait PlatformHost: Send + Sync + 'static {
     }
     fn write_clipboard_text(&self, text: &str) -> Result<(), String>;
     fn send_notification(&self, cmd: NotifyCommand);
+    fn take_notification_error(&self) -> Option<String> {
+        None
+    }
     fn waker(&self) -> Arc<dyn WakeHandle>;
 }
 

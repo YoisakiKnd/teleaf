@@ -150,7 +150,7 @@ impl CoreEngine {
             delta = D::ALL;
         }
         self.state.sync_notification_view();
-        self.flush_notifications();
+        delta |= self.flush_notifications();
         self.update_media();
         if !self.background {
             self.state.service_downloads(&self.worker);
@@ -246,7 +246,7 @@ impl CoreEngine {
         if !self.background && (self.animation.poll(now) | self.inline.poll(now)) {
             delta |= D::MEDIA_READY;
         }
-        self.flush_notifications();
+        delta |= self.flush_notifications();
         delta | self.pump_avatars()
     }
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -307,15 +307,22 @@ impl CoreEngine {
                     self.animation.stop();
                     self.inline.stop_all();
                 }
-                self.flush_notifications();
-                D::MEDIA_READY | D::ACTIVE_CHAT
+                let notify_delta = self.flush_notifications();
+                D::MEDIA_READY | D::ACTIVE_CHAT | notify_delta
             }
         }
     }
-    fn flush_notifications(&mut self) {
+    fn flush_notifications(&mut self) -> D {
         for cmd in self.state.notifications.drain() {
             self.host.send_notification(cmd);
         }
+        if let Some(error) = self.host.take_notification_error() {
+            self.state.diagnostics.last_notification_status = Some(Err(error.clone()));
+            self.state.notice = Some(error);
+            self.state.notice_error = true;
+            return D::NOTICE | D::SETTINGS;
+        }
+        D::default()
     }
     fn clear_media(&mut self) {
         self.animation.stop();
@@ -478,5 +485,79 @@ impl CoreState {
             (state, Some(lock), TdWorker::spawn_with_waker(host.waker()))
         };
         Ok((state, session_lock, worker))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{ClipboardPayload, NoopWaker, NotifyCommand, WakeHandle};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct ErrorHost {
+        err: Mutex<Option<String>>,
+    }
+
+    impl PlatformHost for ErrorHost {
+        fn data_dir(&self) -> Result<PathBuf, String> {
+            Err("no test directory".into())
+        }
+        fn open_url(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_file(&self, _: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_clipboard(&self) -> Result<ClipboardPayload, String> {
+            Err("empty".into())
+        }
+        fn write_clipboard_text(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_notification(&self, _: NotifyCommand) {}
+        fn take_notification_error(&self) -> Option<String> {
+            self.err.lock().unwrap().take()
+        }
+        fn waker(&self) -> Arc<dyn WakeHandle> {
+            Arc::new(NoopWaker)
+        }
+    }
+
+    #[test]
+    fn host_notification_errors_and_test_status_surface_in_notices_and_diagnostics() {
+        let host = Arc::new(ErrorHost {
+            err: Mutex::new(Some(
+                "桌面通知不可用：Windows 阻止了 Teleaf 弹出通知".into(),
+            )),
+        });
+        let mut engine = CoreEngine::new(true, host).unwrap();
+        let delta = engine.tick(Instant::now());
+        assert!(delta.contains(D::NOTICE | D::SETTINGS));
+        assert!(engine.state().notice_error);
+        assert_eq!(
+            engine.state().notice.as_deref(),
+            Some("桌面通知不可用：Windows 阻止了 Teleaf 弹出通知")
+        );
+        assert_eq!(
+            engine.state().diagnostics.last_notification_status,
+            Some(Err("桌面通知不可用：Windows 阻止了 Teleaf 弹出通知".into()))
+        );
+
+        let ok_delta = engine.dispatch(
+            Command::ReportNotificationStatus(Ok("已发送测试通知（Windows Toast）".into())),
+            Instant::now(),
+        );
+        assert!(ok_delta.contains(D::NOTICE | D::SETTINGS));
+        assert!(!engine.state().notice_error);
+        assert_eq!(
+            engine.state().notice.as_deref(),
+            Some("已发送测试通知（Windows Toast）")
+        );
+        assert_eq!(
+            engine.state().diagnostics.last_notification_status,
+            Some(Ok("已发送测试通知（Windows Toast）".into()))
+        );
     }
 }

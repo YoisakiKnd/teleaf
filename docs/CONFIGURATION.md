@@ -81,6 +81,6 @@ Linux / WSL 使用 `libtdjson.so`，macOS 使用 `libtdjson.dylib`；`TDLIB_PATH
 
 可在数据目录的 `config.json` 中添加 `"notify_command": ["/path/to/notify-handler", "--profile", "teleaf"]`，或用 `TG_NOTIFY_CMD` 指定 JSON argv 或单个可执行路径。环境变量优先，空值可覆盖文件配置。配置命令后，`auto` 会选用该命令，也可显式设为 `command`。命令通过 stdin 接收一行 JSON，字段为 `op`（`show` 或 `remove`）、`chat_id`、`title`、`body` 和 `silent`。argv 直接执行，消息内容只进 stdin。每次执行限时 2 秒，输入最多 4 KiB。
 
-运行 `teleaf --test-notification` 可无需登录发送样例并查看所选通道。macOS 的权限归属终端应用，Windows 和 Linux 的原生通知沿用各自通知中心的权限与勿扰设置。
+原生桌面版可在「设置 -> 消息提醒 -> 发送测试通知」或 Windows 命令行运行 `teleaf --test-notification` 校验并发送测试提醒；终端版运行 `teleaf-tui --test-notification` 可无需登录发送样例并查看所选通道。macOS 终端版的权限归属终端应用（原生桌面版归属 `Teleaf.app`），Windows 和 Linux 的原生通知沿用各自通知中心的权限与勿扰设置。
 
-Windows 从 v0.1.6 起会在当前用户注册自己的 `AppUserModelId` 元数据和通知快捷方式；不需要管理员权限。首次发送之前，Windows 可能还没有该应用的通知设置项，查询会返回 `0x80070490`（找不到元素）；此时继续提交第一条实际通知，由系统按权限决定显示，不生成额外的占位通知。遇到旧版本的这个错误时，先确认 `teleaf --version` 并升级，重新运行通知测试。其他错误会注明发生在注册、创建发送器、读取设置或发送阶段；系统关闭通知时也会区分应用、当前用户或组策略。若仍失败，反馈完整错误和 Windows 版本即可。首次查询行为参考 [Microsoft 通知工具包](https://github.com/CommunityToolkit/WindowsCommunityToolkit/blob/main/Microsoft.Toolkit.Uwp.Notifications/Toasts/Compat/ToastNotifierCompat.cs)。
+Windows 在当前用户注册 `AppUserModelId` 元数据、COM 激活器与开始菜单通知快捷方式（原生桌面版使用 `com.yoisakiknd.teleaf` 并自动补齐 Scoop `Teleaf.lnk` 通知属性，终端版使用 `org.teleaf.client`）；均不需要管理员权限。首次发送之前，Windows 可能还没有该应用的通知设置项，查询会返回 `0x80070490`（找不到元素）；此时继续提交第一条实际通知，由系统按权限决定显示，不生成额外的占位通知。遇到旧版通知异常时，先执行 `scoop update teleaf` 升级至 `v0.5.1+` 并运行 `teleaf --test-notification`。其他错误会注明发生在注册、创建发送器、读取设置或发送阶段；系统关闭通知时也会区分应用、当前用户或组策略。若仍失败，反馈完整错误和 Windows 版本即可。首次查询行为参考 [Microsoft 通知工具包](https://github.com/CommunityToolkit/WindowsCommunityToolkit/blob/main/Microsoft.Toolkit.Uwp.Notifications/Toasts/Compat/ToastNotifierCompat.cs)。

@@ -7,6 +7,7 @@ pub mod push_bridge;
 mod tests;
 mod theme;
 mod views;
+pub mod win_notify;
 
 use nsh_core::prelude::*;
 
@@ -88,6 +89,8 @@ pub fn App() -> impl IntoElement {
             .id("adaptive-workspace")
             .title("Teleaf")
             .content(move || {
+                let win = nsh_core::element::desktop::current_window();
+                nsh_core::element::desktop::on_reopen(move || win.focus());
                 provide_context(desktop);
                 surface()
             })

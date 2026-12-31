@@ -233,6 +233,51 @@ impl CoreBridge {
         self.dispatch(Command::PerformAction(action));
     }
 
+    pub fn send_test_notification(self) {
+        let is_demo = self.read(D::default(), |s| s.demo);
+        if is_demo {
+            self.dispatch(Command::ReportNotificationStatus(Ok(
+                "已发送测试通知（离线演示模式）".into(),
+            )));
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let data_dir = teleaf_core::config::Config::data_dir().ok();
+            let (tx, rx) = async_channel::bounded(1);
+            let _ = std::thread::Builder::new()
+                .name("teleaf-test-notify".into())
+                .spawn(move || {
+                    let res = crate::win_notify::send_test_notification(data_dir.as_deref())
+                        .map(|backend| format!("已发送测试通知（{backend}）"));
+                    let _ = tx.try_send(res);
+                });
+            self.spawn(async move {
+                if let Ok(status) = rx.recv().await {
+                    self.dispatch(Command::ReportNotificationStatus(status));
+                }
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.spawn(async move {
+                let _ = nsh_core::prelude::request_notification_permission().await;
+                let item = nsh_core::notifications::Notification::new(
+                    "0:0",
+                    "Teleaf 通知测试",
+                    "系统通知已连接。",
+                );
+                let shown = nsh_core::prelude::show_notification(item).await;
+                let status = if shown {
+                    Ok("已发送测试通知".into())
+                } else {
+                    Err("系统未显示通知，请检查操作系统的通知权限设置".into())
+                };
+                self.dispatch(Command::ReportNotificationStatus(status));
+            });
+        }
+    }
+
     pub fn check_for_updates(self) {
         let (is_demo, proxy_url) =
             self.read(D::default(), |s| (s.demo, s.proxy.active_curl_proxy_url()));

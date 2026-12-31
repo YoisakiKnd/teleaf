@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.5.1 · 2026-12-31
+
+**原生桌面版 Windows 系统通知修复与自检补丁版。** 修复 `v0.5.0` 拆分独立原生桌面版 `teleaf` 后 Windows 10/11 系统通知无法弹出或被静默丢弃的问题，并新增命令行与设置页一键通知自检。
+
+### Windows 原生通知修复与桌面单实例
+
+- **修复注册表空 `IconUri` 与应用图标落地**：在数据目录自动生成永久 `teleaf.ico` 并注入 `AppOptions::icon` 与 `HKCU\Software\Classes\AppUserModelId\com.yoisakiknd.teleaf\IconUri`（自动清理旧版遗留的空字符串 `IconUri = ""`），同时将 COM `LocalServer32` 稳定指向 Scoop `current\teleaf.exe`，跨版本升级后点击历史通知仍可直达对应会话。
+- **补齐开始菜单 `.lnk` 快捷方式通知属性**：在独立 STA 线程自动为 Scoop 创建的 `Scoop Apps\Teleaf.lnk` 原地幂等写入 `System.AppUserModel.ID` 与 `System.AppUserModel.ToastActivatorCLSID`（便携 ZIP 版自动维护 `Teleaf.lnk`），消除未标记快捷方式导致的 Windows Shell AUMID 冲突与通知拦截。
+- **独立 MTA WinRT 通知工作线程与可见诊断**：原生桌面版 Windows 通知改由有界、空闲 30 秒自动退出的专属 MTA 线程驱动，不再因首次查询 `ToastNotifier::Setting()` 未初始化而提前拦截发送，且与 NSH COM 点击回调（跳转目标聊天）完全兼容；当系统设置或组策略关闭通知时，向界面底部提示条与设置页回传明确的中文原因。
+- **单实例唤醒与通知测试入口**：Windows 原生桌面版默认开启 `single_instance` 与 `on_reopen` 窗口聚焦（兼容旧协议 `--dismiss-notification` 安全退出，避免多开触发会话锁冲突）；新增 `teleaf --test-notification` 命令行自检及「设置 -> 消息提醒 -> 发送测试通知」按钮。
+
 ## 0.5.0 · 2026-12-31
 
 **首个原生桌面与终端双端正式稳定版，并正式拆分下载包名。** 自本版本起，**`teleaf` 默认提供 NSH 原生桌面图形客户端**（归档 `teleaf-0.5.0-*` / `.dmg`，程序 `Teleaf.app` / `teleaf` / `teleaf.exe`），原终端客户端独立为 **`teleaf-tui`** 下载（归档 `teleaf-tui-0.5.0-*`，程序 `teleaf-tui` / `teleaf-tui.exe`）。在 `0.5.0-rc.1`–`rc.3` 基础上全面重做 `@` / `@bot` / `/` 行内生态，补齐个人资料与群组管理、聊天文件夹规则编辑器、安全与隐私中心、本地密码锁、单实例多账号热切换、投票创建器、定时/在线发送与内联翻译。

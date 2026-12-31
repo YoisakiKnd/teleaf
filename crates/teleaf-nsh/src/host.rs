@@ -19,6 +19,10 @@ impl WakeHandle for Wake {
 pub struct NativeHost {
     #[cfg(test)]
     pub(crate) paste: Arc<std::sync::Mutex<Option<ClipboardPayload>>>,
+    #[cfg(all(target_os = "windows", test))]
+    pub(crate) native_win_toast: bool,
+    #[cfg(target_os = "windows")]
+    win_notifier: crate::win_notify::WinNotifier,
     directory: Option<PathBuf>,
     #[cfg(any(target_os = "ios", target_os = "android"))]
     clipboard: async_channel::Sender<platform::Reply>,
@@ -31,6 +35,10 @@ impl NativeHost {
             Self {
                 #[cfg(test)]
                 paste: Default::default(),
+                #[cfg(all(target_os = "windows", test))]
+                native_win_toast: false,
+                #[cfg(target_os = "windows")]
+                win_notifier: crate::win_notify::WinNotifier::default(),
                 directory,
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 clipboard: platform::clipboard(),
@@ -38,6 +46,18 @@ impl NativeHost {
             },
             rx,
         )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn use_win_notifier(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.native_win_toast
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 }
 
@@ -99,6 +119,11 @@ impl PlatformHost for NativeHost {
         platform::write(text)
     }
     fn send_notification(&self, cmd: NotifyCommand) {
+        #[cfg(target_os = "windows")]
+        if self.use_win_notifier() {
+            self.win_notifier.dispatch(cmd, &self.wake);
+            return;
+        }
         match cmd {
             NotifyCommand::Show {
                 group,
@@ -113,6 +138,13 @@ impl PlatformHost for NativeHost {
             NotifyCommand::Remove { group, chat } => close_notification(format!("{group}:{chat}")),
             NotifyCommand::Clear => close_all_notifications(),
         }
+    }
+    fn take_notification_error(&self) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        if self.use_win_notifier() {
+            return self.win_notifier.take_error();
+        }
+        None
     }
 }
 

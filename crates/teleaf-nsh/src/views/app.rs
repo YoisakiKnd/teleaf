@@ -106,7 +106,8 @@ pub fn shell(b: Bridge) -> AnyElement {
 }
 
 fn workspace(b: Bridge, options: settings::Options) -> AnyElement {
-    if b.read(D::default(), |s| !s.demo && s.notifications.enabled) {
+    if !cfg!(target_os = "windows") && b.read(D::default(), |s| !s.demo && s.notifications.enabled)
+    {
         drop(request_notification_permission());
     }
     let desktop = use_context::<DesktopWindow>();

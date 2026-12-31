@@ -1,6 +1,6 @@
 [package]
 name = "teleaf"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Lightweight Telegram client (native desktop teleaf and terminal teleaf-tui)"
 repository = "https://github.com/YoisakiKnd/teleaf"

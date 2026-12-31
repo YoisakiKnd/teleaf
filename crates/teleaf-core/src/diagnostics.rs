@@ -48,6 +48,7 @@ impl UpdateStatus {
 pub struct DiagnosticsState {
     pub update_status: UpdateStatus,
     pub last_exported_report: Option<String>,
+    pub last_notification_status: Option<Result<String, String>>,
 }
 
 /// Redacts home paths, phone numbers, long numeric IDs, and secret-like tokens.

@@ -318,6 +318,7 @@ pub enum Command {
     CheckForUpdates,
     FinishUpdateCheck(crate::diagnostics::UpdateStatus),
     ExportCrashReport(Option<PathBuf>),
+    ReportNotificationStatus(Result<String, String>),
     HideNotificationBody(bool),
     OptimizeStorage,
     OpenUrl(String),
@@ -1775,6 +1776,20 @@ impl CoreState {
                 self.show_settings = true;
                 self.service_storage(worker);
                 overlay | D::SETTINGS
+            }
+            ReportNotificationStatus(status) => {
+                self.diagnostics.last_notification_status = Some(status.clone());
+                match status {
+                    Ok(msg) => {
+                        self.notice = Some(msg);
+                        self.notice_error = false;
+                    }
+                    Err(err) => {
+                        self.notice = Some(err);
+                        self.notice_error = true;
+                    }
+                }
+                D::SETTINGS | D::NOTICE
             }
             OptimizeStorage => {
                 if self.show_settings && self.auth.state == "authorizationStateReady" {

@@ -358,8 +358,13 @@ fn notifications(b: Bridge) -> View {
     view()
         .gap_4()
         .child(dynamic(move || {
-            let (enabled, hidden, demo) = b.read(D::SETTINGS, |s| {
-                (s.notifications.enabled, s.notifications.hide_body, s.demo)
+            let (enabled, hidden, demo, status) = b.read(D::SETTINGS, |s| {
+                (
+                    s.notifications.enabled,
+                    s.notifications.hide_body,
+                    s.demo,
+                    s.diagnostics.last_notification_status.clone(),
+                )
             });
             view()
                 .gap_4()
@@ -393,7 +398,7 @@ fn notifications(b: Bridge) -> View {
                             "notify-switch",
                             enabled,
                             move || {
-                                if !enabled && !demo {
+                                if !enabled && !demo && !cfg!(target_os = "windows") {
                                     drop(request_notification_permission());
                                 }
                                 b.action(Action::ToggleNotifications);
@@ -412,6 +417,23 @@ fn notifications(b: Bridge) -> View {
                                 "secret-chats-switch",
                                 use_secret,
                                 move || b.dispatch(Cmd::SetUseSecretChats(!use_secret)),
+                            )
+                        }))
+                        .child(
+                            link(Icon::Bell, "发送测试通知", move || {
+                                b.send_test_notification()
+                            })
+                            .test_id("test-notification-btn"),
+                        )
+                        .child(status.map(|res| {
+                            let (msg, color) = match res {
+                                Ok(msg) => (msg, ACCENT),
+                                Err(err) => (err, DANGER),
+                            };
+                            view().px_4().pb_3().child(
+                                note(msg)
+                                    .text_color(color)
+                                    .test_id("notification-status"),
                             )
                         })),
                 ))

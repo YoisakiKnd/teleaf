@@ -27,6 +27,8 @@ fn settings_expose_state_and_keep_cleanup_explicit() -> Result<(), String> {
         a.wait_for("消息通知已关闭")?;
         a.press("notify-switch")?;
         a.wait_for("收到一条新消息")?;
+        a.press("test-notification-btn")?;
+        a.wait_for("notification-status")?;
         a.press("settings-up")?;
         a.press("storage")?;
         a.wait_for("清理缓存")?;
